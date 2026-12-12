@@ -1789,6 +1789,8 @@ Claude의 [`--teleport <session-id>`](https://code.claude.com/docs/en/claude-cod
 
 **클라우드 작업:** Tokscale은 Codex 클라우드(`chatgpt.com/codex`)의 작업 이력을 자동으로 가져오지 않습니다. 로컬 rollout이 없는 작업은 로컬 합계·보고서·내보내기·제출·리더보드에 포함되지 않습니다. `tokscale codex activity` 또는 `tokscale codex activity --json`을 실행하면 설치된 Codex app-server의 현재 인증으로 조회 시각이 표시된 계정 활동 스냅샷을 확인할 수 있습니다. 이 조회는 명시적으로 실행할 때만 이루어지며, `tokscale clients`는 로컬 수집 범위만 안내합니다.
 
+활성 워크스페이스에서 특정 스레드의 사용량을 확인하려면 `tokscale codex activity --thread <UUID>`를 실행하세요. 로컬 rollout에서는 `session_meta` 레코드의 `payload.id`를 확인하세요. 클라우드 작업 URL이나 `task_…` ID로는 조회할 수 없습니다. `--json`을 추가하면 `codexThreadActivity.groups`에 Codex가 반환한 모델, 추론 강도, 속도, 토큰 수가 표시됩니다. 누락된 수치는 `null`로 유지됩니다. Codex 버전이나 요금제에서 스레드별 토큰 수를 제공하지 않으면 상태는 `unavailable`입니다. 실행 위치와 토큰 사용 시점을 확인할 수 없으므로 조회 결과는 합계나 제출에 반영되지 않습니다.
+
 계정 활동에는 이 기기에 남은 rollout 밖의 사용량이 포함될 수 있지만, 토큰 계산 방식과 날짜 경계가 로컬 파싱과 동일하다는 보장은 없습니다. 계정 값에서 로컬 합계를 빼도 클라우드 사용량이 되지는 않습니다. 다른 기기, 계정 차이, 누락된 로컬 이력도 차이를 만들 수 있습니다. 스냅샷은 로컬 합계·보고서·내보내기·제출·리더보드와 분리되며 비용은 확인할 수 없음(`N/A`)으로 표시됩니다.
 
 ### Copilot CLI

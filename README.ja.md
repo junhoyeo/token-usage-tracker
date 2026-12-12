@@ -1752,6 +1752,8 @@ Claude の [`--teleport <session-id>`](https://code.claude.com/docs/en/claude-co
 
 **クラウドタスク:** Tokscale は Codex cloud (`chatgpt.com/codex`) のタスク履歴を自動取得しません。ローカルの rollout がないタスクは、ローカル合計、レポート、エクスポート、送信、リーダーボードに含まれません。`tokscale codex activity` または `tokscale codex activity --json` を実行すると、インストール済み Codex app-server の現在の認証で、取得時刻付きのアカウント活動スナップショットを確認できます。この取得は明示的に実行した場合のみ行われ、`tokscale clients` はローカルの収集範囲だけを案内します。
 
+現在のワークスペースで特定のスレッドの使用量を確認するには、`tokscale codex activity --thread <UUID>` を実行します。ローカルの rollout では、`session_meta` レコードの `payload.id` を参照してください。クラウドタスクの URL や `task_…` ID は使用できません。`--json` を付けると、Codex が返したモデル、推論強度、速度、トークン数が `codexThreadActivity.groups` に表示されます。欠損値は `null` のままです。Codex のバージョンやプランがスレッドごとのトークン数を提供しない場合、ステータスは `unavailable` になります。実行場所やトークンの使用日時は特定できないため、集計や送信には含まれません。
+
 アカウント活動にはこの端末に保持された rollout 以外の使用量が含まれる場合がありますが、トークンの計算方法と日付の境界がローカル解析と同じとは保証されていません。アカウント値からローカル合計を引いてもクラウド使用量にはなりません。他の端末、アカウントの違い、欠落したローカル履歴も差の原因になります。スナップショットはローカル合計、レポート、エクスポート、送信、リーダーボードから分離され、費用は取得不可 (`N/A`) と表示されます。
 
 ### Copilot CLI
