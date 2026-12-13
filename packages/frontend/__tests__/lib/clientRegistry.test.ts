@@ -107,6 +107,15 @@ describe("frontend client registry", () => {
     expect(result.errors).toEqual([]);
   });
 
+  it("accepts fidaryn-code submissions (Claude parser client stamp)", () => {
+    // The Claude parser stamps FIDARYN Code's lines with client="fidaryn-code";
+    // like 9router it has no scan root of its own.
+    const result = validateSubmission(payloadForClient("fidaryn-code"));
+
+    expect(result.valid).toBe(true);
+    expect(result.errors).toEqual([]);
+  });
+
   it("accepts every core client id in submission validation", () => {
     const rejected = coreClientIds().filter((client) => {
       const result = validateSubmission(payloadForClient(client));

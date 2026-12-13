@@ -1343,6 +1343,8 @@ fn main() -> Result<()> {
 pub enum ClientFilter {
     Opencode,
     Claude,
+    #[value(name = "fidaryn-code")]
+    FidarynCode,
     Codex,
     Cursor,
     Gemini,
@@ -1430,6 +1432,7 @@ impl ClientFilter {
         match self {
             Self::Opencode => "opencode",
             Self::Claude => "claude",
+            Self::FidarynCode => "fidaryn-code",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
             Self::Gemini => "gemini",
@@ -1509,6 +1512,7 @@ impl ClientFilter {
         match self {
             Self::Opencode => Some(ClientId::OpenCode),
             Self::Claude => Some(ClientId::Claude),
+            Self::FidarynCode => Some(ClientId::Claude),
             Self::Codex => Some(ClientId::Codex),
             Self::Cursor => Some(ClientId::Cursor),
             Self::Gemini => Some(ClientId::Gemini),
@@ -1683,7 +1687,7 @@ impl ClientFilter {
         Self::value_variants()
             .iter()
             .copied()
-            .filter(|f| !matches!(f, Self::Synthetic | Self::NineRouter))
+            .filter(|f| !matches!(f, Self::Synthetic | Self::NineRouter | Self::FidarynCode))
             .collect()
     }
 }
@@ -4956,6 +4960,8 @@ fn capitalize_client(client: &str) -> String {
             // 9Router is a gjc-compatible source alias, not a separately
             // scannable client, so it intentionally remains outside ClientDef.
             "9router" => "9Router".to_string(),
+            // FIDARYN Code shares Claude Code's scan root (see ClientFilter).
+            "fidaryn-code" => "FIDARYN Code".to_string(),
             "synthetic" => "Synthetic".to_string(),
             other => other.to_string(),
         })
@@ -9434,7 +9440,10 @@ mod tests {
         // consistent.  NineRouter is a filter-only alias that maps to
         // ClientId::Gjc and intentionally has no matching ClientId of its own.
         for filter in ClientFilter::value_variants() {
-            if matches!(filter, ClientFilter::Synthetic | ClientFilter::NineRouter) {
+            if matches!(
+                filter,
+                ClientFilter::Synthetic | ClientFilter::NineRouter | ClientFilter::FidarynCode
+            ) {
                 continue;
             }
             let id = filter.as_filter_str();
@@ -9457,7 +9466,7 @@ mod tests {
                 Some(id) => {
                     // NineRouter is a filter-only alias that maps to Gjc's
                     // scan root; it intentionally does not round-trip.
-                    if !matches!(filter, ClientFilter::NineRouter) {
+                    if !matches!(filter, ClientFilter::NineRouter | ClientFilter::FidarynCode) {
                         assert_eq!(
                             ClientFilter::from_client_id(id),
                             *filter,
@@ -9502,6 +9511,22 @@ mod tests {
     }
 
     #[test]
+    fn test_client_filter_fidaryn_code_scans_claude_root() {
+        use tokscale_core::ClientId;
+        assert_eq!(ClientFilter::FidarynCode.as_filter_str(), "fidaryn-code");
+        assert_eq!(
+            ClientFilter::FidarynCode.to_client_id(),
+            Some(ClientId::Claude)
+        );
+        assert_eq!(
+            ClientFilter::from_client_id(ClientId::Claude),
+            ClientFilter::Claude
+        );
+        assert!(!ClientFilter::default_set().contains(&ClientFilter::FidarynCode));
+        assert_eq!(capitalize_client("fidaryn-code"), "FIDARYN Code");
+    }
+
+    #[test]
     fn test_client_filter_order_matches_client_id_all() {
         // Picker rendering, --help possible-values listing, and any
         // future iteration over `ClientFilter::value_variants()` all
@@ -9510,7 +9535,12 @@ mod tests {
         let filters: Vec<ClientFilter> = ClientFilter::value_variants()
             .iter()
             .copied()
-            .filter(|f| !matches!(f, ClientFilter::Synthetic | ClientFilter::NineRouter))
+            .filter(|f| {
+                !matches!(
+                    f,
+                    ClientFilter::Synthetic | ClientFilter::NineRouter | ClientFilter::FidarynCode
+                )
+            })
             .collect();
         let ids: Vec<tokscale_core::ClientId> = tokscale_core::ClientId::ALL.to_vec();
         assert_eq!(filters.len(), ids.len());
@@ -9563,16 +9593,19 @@ mod tests {
         // Every real, non-alias client must be present so first-launch
         // reports cover every integration the binary knows about.
         for filter in ClientFilter::value_variants() {
-            if matches!(filter, ClientFilter::Synthetic | ClientFilter::NineRouter) {
+            if matches!(
+                filter,
+                ClientFilter::Synthetic | ClientFilter::NineRouter | ClientFilter::FidarynCode
+            ) {
                 continue;
             }
             assert!(default.contains(filter), "default_set() missing {filter:?}");
         }
-        // Size sanity: every variant minus Synthetic and the NineRouter alias.
+        // Size sanity: every variant minus Synthetic and the two aliases.
         assert_eq!(
             default.len(),
-            ClientFilter::value_variants().len() - 2,
-            "default_set() size drifted from value_variants() - 2"
+            ClientFilter::value_variants().len() - 3,
+            "default_set() size drifted from value_variants() - 3"
         );
     }
 

@@ -52,6 +52,25 @@ pub struct ClaudeEntry {
     /// The entry's own id. Agent SDK hosts record it as a turn checkpoint.
     #[serde(default)]
     pub uuid: Option<String>,
+    /// Which host wrote the line: `cli` for the Claude Code CLI, or the name
+    /// an Agent SDK host such as FIDARYN Code passes as its entrypoint.
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+}
+
+/// Client id for lines FIDARYN Code writes through the Claude Agent SDK.
+pub const FIDARYN_CODE_CLIENT_ID: &str = "fidaryn-code";
+
+/// FIDARYN Code writes ordinary Claude Code transcripts into the same
+/// projects directory, marked only by `"entrypoint":"fidaryn-code"` on each
+/// line, so its usage is told apart per entry rather than per scan root.
+/// cc-mirror variants keep their own id: they own their config directory.
+fn client_for_entrypoint<'a>(client_id: &'a str, entrypoint: Option<&str>) -> &'a str {
+    if client_id == "claude" && entrypoint == Some(FIDARYN_CODE_CLIENT_ID) {
+        FIDARYN_CODE_CLIENT_ID
+    } else {
+        client_id
+    }
 }
 
 /// Meta sidecar written next to nested-layout sidechain transcripts.
@@ -1028,6 +1047,7 @@ fn parse_claude_lines(
                 }
             }
 
+            let client_id = client_for_entrypoint(client_id, entry.entrypoint.as_deref());
             if entry.entry_type == "user" || entry.entry_type == "tool_result" {
                 let tool_result_message = extract_claude_tool_result_message(
                     trimmed,
@@ -1255,7 +1275,7 @@ fn parse_claude_lines(
                     });
 
                     let mut unified = UnifiedMessage::new_with_dedup(
-                        client_id.clone(),
+                        client_id,
                         model,
                         provider_choice.id,
                         session_id.clone(),
@@ -2933,6 +2953,33 @@ mod tests {
     }
 
     #[test]
+    fn test_fidaryn_code_entrypoint_is_its_own_client() {
+        let content = r#"{"type":"user","entrypoint":"fidaryn-code","timestamp":"2026-11-01T10:00:00.000Z","sessionId":"s1","message":{"role":"user","content":"hi"}}
+{"type":"assistant","entrypoint":"fidaryn-code","timestamp":"2026-11-01T10:00:01.000Z","requestId":"req_f","sessionId":"s1","message":{"id":"msg_f","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}
+{"type":"assistant","entrypoint":"cli","timestamp":"2026-11-01T10:00:02.000Z","requestId":"req_c","sessionId":"s1","message":{"id":"msg_c","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":5}}}
+{"type":"assistant","timestamp":"2026-11-01T10:00:03.000Z","requestId":"req_n","sessionId":"s1","message":{"id":"msg_n","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":1,"output_tokens":1}}}"#;
+        let (_dir, path) = create_project_file(content, "proj", "s1.jsonl");
+
+        let messages = parse_claude_file(&path);
+
+        let clients: Vec<_> = messages.iter().map(|m| m.client.as_str()).collect();
+        assert_eq!(clients, ["fidaryn-code", "claude", "claude"]);
+        assert_eq!(messages[0].tokens.input, 100);
+    }
+
+    #[test]
+    fn test_fidaryn_code_entrypoint_does_not_claim_cc_mirror_variants() {
+        let content = r#"{"type":"assistant","entrypoint":"fidaryn-code","timestamp":"2026-11-01T10:00:01.000Z","requestId":"req_f","sessionId":"s1","message":{"id":"msg_f","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}"#;
+        let (dir, path) =
+            create_cc_mirror_project_file(content, "kimi-code", "kimi", "proj", "s1.jsonl");
+
+        let messages = parse_claude_file_with_home(&path, Some(dir.path()));
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].client, "cc-mirror/kimi-code");
+    }
+
+    #[test]
     fn test_1h_split_before_the_summed_total_survives_duplicate_assembly() {
         // A streaming snapshot can record the nested cache_creation split
         // before the summed cache_creation_input_tokens arrives on the
@@ -3556,6 +3603,7 @@ mod tests {
                 session_id: None,
                 provider_id: None,
                 uuid: None,
+                entrypoint: None,
             },
             last_model: Some("<synthetic>"),
             last_provider_hint: None,

@@ -309,7 +309,7 @@ pub fn extract_session_content(
 ) -> SessionContent {
     let extractor: fn(&Path, &str) -> Option<SessionContent> = match client {
         "opencode" => extract_opencode_content,
-        "claude" => extract_claudecode_content,
+        "claude" | "fidaryn-code" => extract_claudecode_content,
         "codex" => extract_codex_content,
         "gemini" => extract_gemini_content,
         // Unknown/unsupported client: no dedicated extractor.

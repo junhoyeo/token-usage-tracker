@@ -2657,6 +2657,10 @@ fn scan_all_clients_with_env_strategy_inner(
                     // discovers files under gjc scan roots.
                     if s.eq_ignore_ascii_case("9router") {
                         Some(ClientId::Gjc)
+                    } else if s == crate::sessions::claudecode::FIDARYN_CODE_CLIENT_ID {
+                        // FIDARYN Code's sessions live in Claude Code's projects
+                        // directory and are told apart per line by the parser.
+                        Some(ClientId::Claude)
                     } else {
                         None
                     }

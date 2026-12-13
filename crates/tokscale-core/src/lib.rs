@@ -251,6 +251,10 @@ fn retain_for_requested_clients(
 ) -> bool {
     requested.contains(client)
         || (requested.contains("claude") && client.starts_with("cc-mirror/"))
+        // FIDARYN Code runs Claude Code through the Agent SDK, so "claude"
+        // keeps its sessions the way it keeps cc-mirror variants, while
+        // `--client fidaryn-code` retains only FIDARYN Code's own.
+        || (requested.contains("claude") && client == sessions::claudecode::FIDARYN_CODE_CLIENT_ID)
         // "gjc" is a superset request: 9Router bridge data IS gjc-format, so
         // requesting gjc retains 9router-stamped messages too. The reverse is
         // intentionally NOT true — `--client 9router` must retain only
@@ -3775,7 +3779,12 @@ fn parse_all_messages_streaming<S: MessageSink>(
             outcome
         })
         .collect();
-    if include_all || include_synthetic || clients.iter().any(|client| client == "claude") {
+    if include_all
+        || include_synthetic
+        || clients.iter().any(|client| {
+            client == "claude" || client == sessions::claudecode::FIDARYN_CODE_CLIENT_ID
+        })
+    {
         let enabled = HashSet::from([ClientId::Claude]);
         let mut history_roots = vec![PathBuf::from(
             ClientId::Claude
@@ -30545,6 +30554,31 @@ mod tests {
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].message_count, 3);
         assert_eq!(parsed.counts.get(ClientId::Reasonix), 3);
+    }
+
+    #[test]
+    fn test_retain_for_requested_clients_claude_superset_of_fidaryn_code() {
+        let model = "claude-sonnet-4-5";
+        let claude: HashSet<&str> = HashSet::from(["claude"]);
+        let fidaryn: HashSet<&str> = HashSet::from(["fidaryn-code"]);
+        assert!(retain_for_requested_clients(
+            "fidaryn-code",
+            model,
+            "anthropic",
+            &claude
+        ));
+        assert!(retain_for_requested_clients(
+            "fidaryn-code",
+            model,
+            "anthropic",
+            &fidaryn
+        ));
+        assert!(!retain_for_requested_clients(
+            "claude",
+            model,
+            "anthropic",
+            &fidaryn
+        ));
     }
 
     #[test]

@@ -1528,6 +1528,12 @@ impl SessionPathIndex {
         if client == "opencode" {
             return self.opencode_dbs.clone();
         }
+        // FIDARYN Code sessions are Claude Code transcripts on disk.
+        let client = if client == tokscale_core::sessions::claudecode::FIDARYN_CODE_CLIENT_ID {
+            "claude"
+        } else {
+            client
+        };
         self.by_client_session
             .get(&(client.to_string(), session_id.to_string()))
             .cloned()

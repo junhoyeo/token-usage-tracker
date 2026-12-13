@@ -1424,6 +1424,7 @@ fn client_display_name(client: &str) -> Option<&'static str> {
     ClientId::from_str(client)
         .map(|client| client.display_name())
         .or_else(|| (client == "9router").then_some("9Router"))
+        .or_else(|| (client == "fidaryn-code").then_some("FIDARYN Code"))
         .or_else(|| (client == "synthetic").then_some("Synthetic"))
 }
 
@@ -1433,6 +1434,11 @@ fn client_logo_url(client_name: &str) -> Option<&'static str> {
         .and_then(|client| client.logo_url())
         .or_else(|| {
             (client_name == "Synthetic").then_some("https://tokscale.ai/assets/logos/synthetic.png")
+        })
+        .or_else(|| {
+            (client_name == "FIDARYN Code").then_some(
+                "https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-fidaryn-code.png",
+            )
         })
 }
 

@@ -27,12 +27,12 @@ export const WITHHOLDING_MAX_TOKENS_PER_MESSAGE = 100_000_000;
  * message when only total usage is available, and Trae exports session totals.
  * BB falls back to the cumulative `tokenUsage.total` when `last` is absent or
  * zero, so its first such snapshot is one message carrying accumulated tokens.
- * Claude and cc-mirror variants merge count-neutral advisor/tool-result tokens
- * into model buckets that can also contain counted assistant messages. Devin
- * Cloud Analytics rows are grouped by UTC day, session, and model, and Factory
- * Cloud Analytics rows by UTC day and model, rather than by individual
- * inference. Once aggregated, those supplementary tokens cannot be subtracted
- * reliably.
+ * Claude, FIDARYN Code, and cc-mirror variants merge count-neutral
+ * advisor/tool-result tokens into model buckets that can also contain counted
+ * assistant messages. Devin Cloud Analytics rows are grouped by UTC day,
+ * session, and model, and Factory Cloud Analytics rows by UTC day and model,
+ * rather than by individual inference. Once aggregated, those supplementary
+ * tokens cannot be subtracted reliably.
  *
  * Daily and lifetime token ceilings still apply to these clients, but dividing
  * their cumulative token bucket by `messages` does not measure a single LLM
@@ -50,6 +50,7 @@ export const NON_PER_INFERENCE_MESSAGE_CLIENTS = [
   "devin-desktop",
   "droid",
   "factory-cloud",
+  "fidaryn-code",
   "fx",
   "goose",
   "grok",

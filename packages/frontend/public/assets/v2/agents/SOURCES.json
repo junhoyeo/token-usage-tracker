@@ -433,6 +433,14 @@
       "source": ".github/assets/client-empryo.png",
       "readme_row": "Empryo",
       "retrieved": "2026-11-18"
+    },
+    "client-fidaryn-code.webp": {
+      "clients": [
+        "fidaryn-code"
+      ],
+      "source": ".github/assets/client-fidaryn-code.png",
+      "readme_row": "FIDARYN Code",
+      "retrieved": "2026-12-03"
     }
   }
 }
