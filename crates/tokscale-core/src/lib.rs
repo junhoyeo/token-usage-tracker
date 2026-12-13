@@ -3749,7 +3749,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     );
                     SourceParse {
                         messages: parsed.messages,
-                        cacheable: true,
+                        cacheable: parsed.cacheable,
                         claude_checkpoint: parsed.checkpoint,
                     }
                 },
@@ -16247,6 +16247,53 @@ mod tests {
             assert!(messages[0].has_authoritative_cost());
             assert!(validate_priced_messages(&messages, Some(&pricing)).is_ok());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_claude_compressed_transcript_matches_plain_and_counts_once() {
+        let fixture = tempfile::TempDir::new().unwrap();
+        let scan_home = fixture.path().join("home");
+        let project = client_scan_root(&scan_home, ClientId::Claude).join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let plain = project.join("conversation.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        // Omit the optional IDs so cross-file message dedup cannot hide a
+        // duplicate or an altered filename-based session identity.
+        let content = concat!(
+            r#"{"type":"assistant","timestamp":"2024-12-01T10:00:00Z","message":{"model":"claude-3-5-sonnet","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n"
+        );
+        let cache = fixture.path().join("profile");
+        std::fs::create_dir(&cache).unwrap();
+        let _cache_env = redirect_cache_home(&cache);
+        let clients = [String::from("claude")];
+        let scan = || {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                scan_home.to_str().unwrap(),
+                &clients,
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].session_id, "conversation");
+            assert_eq!(messages[0].tokens.input, 100);
+            assert_eq!(messages[0].tokens.output, 50);
+        };
+        std::fs::write(&plain, content).unwrap();
+        scan();
+        std::fs::write(
+            &compressed,
+            zstd::encode_all(content.as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+        scan();
+        std::fs::remove_file(&plain).unwrap();
+        scan();
+        scan();
+        std::fs::write(project.join("invalid.jsonl.zst"), b"not a zstd frame").unwrap();
+        scan();
     }
 
     /// Claude Code rewrites a session transcript in place on resume/compact:

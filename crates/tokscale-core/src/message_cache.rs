@@ -395,7 +395,7 @@ impl SourceFingerprint {
     ) -> Option<Self> {
         let mut related = Vec::new();
 
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
             let meta_filename = format!("{}.meta.json", stem);
             related.push((".meta.json".to_string(), path.with_file_name(meta_filename)));
         }
@@ -404,13 +404,9 @@ impl SourceFingerprint {
         {
             related.push(("cc-mirror/variant.json".to_string(), variant_path));
         }
-        for (index, parent_path) in
-            crate::sessions::claudecode::parent_session_paths_for_cache(path)
-                .into_iter()
-                .enumerate()
-        {
-            related.push((format!("parent-session-{index}.jsonl"), parent_path));
-        }
+        related.extend(claude_parent_paths_for_fingerprint(
+            crate::sessions::claudecode::parent_session_paths_for_cache(path),
+        ));
 
         Self::from_path_with_related(path, related)
     }
@@ -846,7 +842,7 @@ impl SourceFingerprint {
     ) -> Option<FingerprintStatus> {
         let mut related = Vec::new();
 
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
             let meta_filename = format!("{}.meta.json", stem);
             related.push((".meta.json".to_string(), path.with_file_name(meta_filename)));
         }
@@ -862,13 +858,9 @@ impl SourceFingerprint {
             .filter(|_| primary_matches == Some(true))
             .map(cached_claude_parent_paths)
             .unwrap_or_else(|| {
-                crate::sessions::claudecode::parent_session_paths_for_cache(path)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, parent_path)| {
-                        (format!("parent-session-{index}.jsonl"), parent_path)
-                    })
-                    .collect()
+                claude_parent_paths_for_fingerprint(
+                    crate::sessions::claudecode::parent_session_paths_for_cache(path),
+                )
             });
         related.extend(parent_paths);
 
@@ -1158,11 +1150,32 @@ fn fx_related_paths(path: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn cached_claude_parent_paths(cached: &SourceFingerprint) -> Vec<(String, PathBuf)> {
-    cached
-        .related_files
-        .iter()
-        .filter(|related| related.suffix.starts_with("parent-session-"))
-        .map(|related| (related.suffix.clone(), related.path.to_path_buf()))
+    claude_parent_paths_for_fingerprint(
+        cached
+            .related_files
+            .iter()
+            .filter(|related| {
+                related.suffix.starts_with("parent-session-") && related.suffix.ends_with(".jsonl")
+            })
+            .map(|related| related.path.to_path_buf()),
+    )
+}
+
+fn claude_parent_paths_for_fingerprint(
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Vec<(String, PathBuf)> {
+    // Include an archive even when it is missing so compressing a parent
+    // invalidates a child's cached attribution without a parser-version bump.
+    paths
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, plain)| {
+            let archive = plain.with_extension("jsonl.zst");
+            [
+                (format!("parent-session-{index}.jsonl"), plain),
+                (format!("parent-session-{index}.jsonl.zst"), archive),
+            ]
+        })
         .collect()
 }
 

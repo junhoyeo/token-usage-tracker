@@ -615,6 +615,12 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
                                     && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
                             })
                 }
+                "*.jsonl|*.jsonl.zst" => {
+                    file_name.ends_with(".jsonl")
+                        // Prefer the live copy, even for rows without a dedup key.
+                        || (file_name.ends_with(".jsonl.zst")
+                            && !path.with_extension("").is_file())
+                }
                 "proma-session" => {
                     file_name.ends_with(".jsonl")
                         && file_type.is_file()
