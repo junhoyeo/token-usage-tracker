@@ -74,10 +74,40 @@ fn spawn_stdout_holder() {
     }
 }
 
+fn thread_activity() {
+    use serde_json::{json, Value};
+    use std::io::BufRead;
+
+    let mut lines = std::io::stdin().lock().lines();
+    let mut read = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    let init = read();
+    assert_eq!(init["method"], "initialize");
+    println!("{}", json!({"id": init["id"], "result": {}}));
+    assert_eq!(read()["method"], "initialized");
+    let request = read();
+    assert_eq!(request["method"], "account/usage/read");
+    println!(
+        "{}",
+        json!({"id": request["id"], "result": {
+            "summary": {"lifetimeTokens": 9999},
+            "threadUsage": {
+                "threadId": request["params"]["threadId"],
+                "groups": [
+                    {"model": "gpt-5.4", "reasoningEffort": "high", "speed": "fast",
+                     "inputTokens": 100, "cachedInputTokens": 20, "netNewInputTokens": 80,
+                     "outputTokens": 40, "totalTokens": 140, "estimatedUsageCreditsMicros": 999},
+                    {"model": "gpt-5.4", "inputTokens": 0, "totalTokens": null}
+                ]
+            }
+        }})
+    );
+}
+
 fn main() {
     let mode = std::env::var("TOKSCALE_FAKE_CODEX_MODE").unwrap_or_default();
 
     match mode.as_str() {
+        "thread-activity" => thread_activity(),
         "success" => emit("captured ok"),
         "args" => emit(&std::env::args().skip(1).collect::<Vec<_>>().join("\n")),
         "record-invocation" => {

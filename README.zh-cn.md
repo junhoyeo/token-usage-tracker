@@ -1789,6 +1789,8 @@ Claude 的 [`--teleport <session-id>`](https://code.claude.com/docs/en/claude-co
 
 **云端任务：** Tokscale 不会自动获取 Codex cloud (`chatgpt.com/codex`) 的任务历史。没有本地 rollout 的任务不会计入本地总量、报告、导出、提交或排行榜。运行 `tokscale codex activity` 或 `tokscale codex activity --json`，可通过已安装的 Codex app-server 的当前认证查看带有获取时间的账号活动快照。此查询仅在显式运行时进行；`tokscale clients` 只显示本地收集范围。
 
+运行 `tokscale codex activity --thread <UUID>` 可查看当前工作区中某个线程的用量。本地 rollout 的线程 UUID 位于 `session_meta` 记录的 `payload.id` 字段。云端任务网址或 `task_…` ID 不能替代线程 UUID。添加 `--json` 后，`codexThreadActivity.groups` 会保留 Codex 返回的模型、推理强度、速度和 token 数，缺失的计数仍为 `null`。如果 Codex 版本或套餐不提供线程 token 数，状态为 `unavailable`。查询结果无法确定运行位置和 token 使用时间，因此不会计入总量或提交。
+
 账号活动可能涵盖本机保留的 rollout 之外的用量，但其 Token 计算方式和日期边界并不保证与本地解析相同。账号值减去本地总量并不能确定云端用量：其他设备、账号差异以及缺失的本地历史也会造成差值。快照与本地总量、报告、导出、提交及排行榜保持分离，费用显示为不可用 (`N/A`)。
 
 ### Copilot CLI

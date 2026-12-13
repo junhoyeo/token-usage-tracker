@@ -971,6 +971,9 @@ tokscale codex status --name personal --json
 # Fetch the active Codex app-server account activity separately from local totals
 tokscale codex activity
 tokscale codex activity --json
+
+# Inspect one thread by its Codex UUID
+tokscale codex activity --thread 019fc8ab-1fb2-7000-8000-000000000123 --json
 ```
 
 When saved Codex accounts exist, `tokscale usage --json` includes structured account metadata for each Codex entry and the TUI displays those entries under one Codex group. Without saved accounts, Tokscale falls back to the current Codex auth discovery path (`CODEX_HOME/auth.json`, `~/.config/codex/auth.json`, `~/.codex/auth.json`, then macOS Keychain).
@@ -1873,6 +1876,8 @@ Event-based format with `token_count` events:
 Copies of one rollout are counted once, so a session that exists in both directories, or as both a plain and a compressed file, does not double its usage.
 
 **Cloud tasks:** Tokscale does not automatically fetch task history from Codex cloud (`chatgpt.com/codex`). Tasks without locally available rollouts are absent from local totals, reports, exports, submissions, and leaderboards. Run `tokscale codex activity` or `tokscale codex activity --json` for a timestamped account-activity snapshot using the installed Codex app-server's active authentication. This lookup is opt-in; `tokscale clients` only displays local coverage information.
+
+Use `tokscale codex activity --thread <UUID>` to inspect one known thread in the active workspace. For a local rollout, look for `payload.id` in the `session_meta` record. A cloud task URL or `task_…` ID cannot be used in place of a thread UUID. Add `--json` for `codexThreadActivity.groups`, which preserves the model, reasoning effort, speed, and token counts returned by Codex. Missing counts remain `null`. If your Codex version or plan provides no thread counts, the status is `unavailable`. The lookup does not establish where a thread ran or when its tokens were used, so it never changes totals or submissions.
 
 Account activity may cover usage outside this device's retained rollouts, but its token accounting and day boundaries are not established as equivalent to local parsing. Subtracting local totals does not identify cloud usage: other devices, account differences, and missing local history can also contribute to the gap. The snapshot remains separate from local totals, reports, exports, submissions, and leaderboards; its cost is unavailable (`N/A`).
 
