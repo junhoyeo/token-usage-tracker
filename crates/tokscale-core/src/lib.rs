@@ -2709,8 +2709,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         F: Fn(&Path) -> Vec<UnifiedMessage> + Sync,
     {
         let cache_identity = message_cache::CacheIdentity::for_client(scan_client);
-        let outcomes: Vec<CachedParseOutcome> = scan_result
-            .get(scan_client)
+        let paths = scan_result.get(scan_client);
+        source_cache.preload_namespace(scan_client.as_str(), paths);
+        let outcomes: Vec<CachedParseOutcome> = paths
             .par_iter()
             .map(|path| {
                 let mut outcome =
@@ -3609,6 +3610,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // suppress legacy JSON overlap by message identity.
     let mut opencode_seen: HashSet<String> = HashSet::new();
     let mut opencode_sqlite_locations: HashMap<String, HashSet<String>> = HashMap::new();
+    source_cache.preload_namespace(
+        ClientId::OpenCode.as_str(),
+        scan_result
+            .opencode_dbs
+            .iter()
+            .chain(scan_result.get(ClientId::OpenCode)),
+    );
 
     for db_path in &scan_result.opencode_dbs {
         let CachedParseOutcome {
@@ -3726,8 +3734,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let bb_claude_sessions = sessions::bb::claude_sessions_named(&bb_messages);
 
     let claude_home = PathBuf::from(home_dir);
-    let mut claude_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Claude)
+    let claude_paths = scan_result.get(ClientId::Claude);
+    source_cache.preload_namespace(ClientId::Claude.as_str(), claude_paths);
+    let mut claude_outcomes: Vec<CachedParseOutcome> = claude_paths
         .par_iter()
         .map(|path| {
             // Claude Code rewrites a transcript in place on resume/compact,
@@ -3897,8 +3906,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // and the flush filter decides — a `synthetic` request keeps the ones a
     // synthetic gateway served, whether or not codex was asked for by name.
     let mut recorded_codex_turns = RecordedCodexTurns::default();
-    let codex_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = scan_result
-        .get(ClientId::Codex)
+    let codex_paths = scan_result.get(ClientId::Codex);
+    source_cache.preload_namespace(ClientId::Codex.as_str(), codex_paths);
+    let codex_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = codex_paths
         .par_iter()
         .map(|path| {
             let mut outcome =
@@ -4096,8 +4106,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         );
     }
 
-    let gemini_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
-        .get(ClientId::Gemini)
+    let gemini_paths = scan_result.get(ClientId::Gemini);
+    source_cache.preload_namespace(ClientId::Gemini.as_str(), gemini_paths);
+    let gemini_outcomes: Vec<(PathBuf, CachedParseOutcome)> = gemini_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
@@ -4135,6 +4146,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // so cold and warm scans can build the same proof from the same messages.
     if include_synthetic || clients.iter().any(|client| client == "cursor") {
         let cursor_paths = scan_result.get(ClientId::Cursor);
+        source_cache.preload_namespace(ClientId::Cursor.as_str(), cursor_paths);
         // Readability comes from the lane's own parse. A warm cache hit serves
         // the rows of an unchanged file, so no history is missing there; only a
         // parse can find a source that no longer reads. Probing every source
@@ -4394,8 +4406,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    let droid_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Droid)
+    let droid_paths = scan_result.get(ClientId::Droid);
+    source_cache.preload_namespace(ClientId::Droid.as_str(), droid_paths);
+    let droid_outcomes: Vec<CachedParseOutcome> = droid_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint(
@@ -4456,6 +4469,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
+        source_cache.preload_namespace(
+            ClientId::Codex.as_str(),
+            openclaw_codex_rollouts.iter().copied(),
+        );
         let rollout_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = openclaw_codex_rollouts
             .par_iter()
             .map(|path| {
@@ -4499,6 +4516,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
+        source_cache.preload_namespace(
+            ClientId::OpenClaw.as_str(),
+            scan_result
+                .openclaw_dbs
+                .iter()
+                .chain(openclaw_transcripts.iter().copied()),
+        );
         let openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
             .openclaw_dbs
             .par_iter()
@@ -5388,6 +5412,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
+    sessions::fx::prefer_native_sessions(&mut fx_lane);
     sessions::fx::apply_session_titles(&mut fx_lane);
     for (_, messages) in fx_lane {
         all_messages.extend(messages);
@@ -9304,17 +9329,18 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     // here: `ParsedMessage` has no title field, so the shared
     // `sessions/index.json` lookup the submit lane runs would have nothing to
     // write to.
-    let fx_msgs: Vec<ParsedMessage> = scan_result
+    let mut fx_sources: Vec<_> = scan_result
         .get(ClientId::Fx)
         .par_iter()
-        .flat_map(|path| {
-            sessions::fx::parse_fx_file(path)
-                .into_iter()
-                .map(|mut msg| {
-                    msg.refresh_derived_fields();
-                    unified_to_parsed(&msg)
-                })
-                .collect::<Vec<_>>()
+        .map(|path| (path.clone(), sessions::fx::parse_fx_file(path)))
+        .collect();
+    sessions::fx::prefer_native_sessions(&mut fx_sources);
+    let fx_msgs: Vec<ParsedMessage> = fx_sources
+        .into_iter()
+        .flat_map(|(_, messages)| messages)
+        .map(|mut msg| {
+            msg.refresh_derived_fields();
+            unified_to_parsed(&msg)
         })
         .collect();
     let fx_count = summed_parsed_message_count(&fx_msgs);
@@ -18334,6 +18360,53 @@ mod tests {
         // fx records `request_count` as the row's message count, so the client
         // count is the summed count and not the row count.
         assert_eq!(parsed.counts.get(ClientId::Fx), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn local_fx_report_prefers_native_store_without_double_counting() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let root = home.path().join(".fx/sessions");
+        let legacy = root.join("same");
+        let native = root.join("v2/same");
+        let other = root.join("unrelated");
+        for dir in [&legacy, &native, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            legacy.join("usage-v2.json"),
+            r#"{"session_id":"same","snapshot":{"models":[{"model":"legacy-model","input_tokens":3}]}}"#,
+        )
+        .unwrap();
+        let log = concat!(
+            r#"{"v":1,"seq":1,"ts":1780000000000,"kind":"session_created","workspace":"/tmp/project"}"#,
+            "\n",
+            r#"{"v":1,"seq":2,"ts":1780000000100,"kind":"snapshot","state":{"usage":{"input_tokens":4,"output_tokens":2}}}"#,
+            "\n",
+            r#"{"v":1,"seq":3,"ts":1780000000200,"kind":"set","key":"usage","value":{"input_tokens":11,"output_tokens":5,"cache_read_tokens":7,"reasoning_tokens":2}}"#,
+            "\n",
+            r#"{"v":1,"seq":4,"ts":1780000000300,"kind":"set","key":"usage","value":"#,
+        );
+        std::fs::write(native.join("log.jsonl"), log).unwrap();
+        std::fs::write(other.join("log.jsonl"), log).unwrap();
+
+        let parsed = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(vec!["fx".to_string()]),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: scanner::ScannerSettings::default(),
+        })
+        .unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        let message = &parsed.messages[0];
+        assert_eq!(message.client, "fx");
+        assert_eq!(message.input, 11);
+        assert_eq!(message.output, 5);
     }
 
     #[test]
