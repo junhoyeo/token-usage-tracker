@@ -1045,6 +1045,7 @@ mod tests {
 
     fn session(id: &str, client: &str, cost: f64, last_ms: i64) -> SessionUsage {
         SessionUsage {
+            stats_models: Vec::new(),
             session_id: id.to_string(),
             client: client.to_string(),
             title: None,

@@ -130,6 +130,210 @@ async fn factory_cloud_cache_is_discovered_parsed_and_priced() {
 
 #[tokio::test]
 #[serial]
+async fn session_scoped_cache_requires_matching_active_identity() {
+    let _guard = isolate_factory_cloud_environment();
+    let home_dir = common::temp_home();
+    let home = home_dir.path();
+    // A real session-only cache carries subscription rows and an empty `items`
+    // section: the CLI prefers the analytics fingerprint whenever both sources
+    // exist, so a `user:` identity means no analytics key was present. This
+    // cache deliberately omits `subscriptionIdentity` to exercise the fallback
+    // for caches written before the field existed.
+    let cache = serde_json::json!({
+        "version": 1,
+        "syncedAt": "2026-11-14T12:00:00.000Z",
+        "identity": "user:user-a:org:org-1",
+        "items": [],
+        "subscriptionItems": [
+            {"date": "2026-11-14", "billable_tokens": 5000}
+        ]
+    });
+    let cache_path = write_factory_cloud_cache(home, &serde_json::to_string(&cache).unwrap());
+    let cache_dir = cache_path.parent().unwrap();
+
+    // No sidecar at all: the session cache must not be trusted.
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(
+        messages.is_empty(),
+        "no sidecar means no active session proof"
+    );
+
+    // A sidecar for a different user or org excludes the cache.
+    fs::write(cache_dir.join("active-identity"), "user:user-b:org:org-1").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(messages.is_empty(), "another user's cache must not count");
+    fs::write(cache_dir.join("active-identity"), "user:user-a:org:org-2").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(messages.is_empty(), "another org's cache must not count");
+
+    // An empty sidecar (signed out) excludes it too.
+    fs::write(cache_dir.join("active-identity"), "").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(messages.is_empty(), "signed-out session must not count");
+
+    // The matching identity admits it again.
+    fs::write(cache_dir.join("active-identity"), "user:user-a:org:org-1").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].session_id.as_ref(),
+        "factory-cloud-subscription-2026-11-14"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn mixed_cache_sections_are_gated_independently() {
+    let _guard = isolate_factory_cloud_environment();
+    let home_dir = common::temp_home();
+    let home = home_dir.path();
+    let credentials = FactoryCloudCredentials {
+        api_key: "devin_test_key".to_string(),
+        user_ids: vec!["devin@example.com".to_string()],
+        created_at: "2026-11-14T00:00:00Z".to_string(),
+    };
+    // The mixed shape: analytics rows scoped by the key fingerprint,
+    // subscription rows stamped with the session that fetched them.
+    let mut cache: serde_json::Value = serde_json::from_str(CACHE).unwrap();
+    cache["identity"] = serde_json::json!(credentials_identity(&credentials));
+    cache["subscriptionIdentity"] = serde_json::json!("user:user-a:org:org-1");
+    cache["subscriptionItems"] =
+        serde_json::json!([{"date": "2026-11-14", "billable_tokens": 5000}]);
+    let cache_path = write_factory_cloud_cache(home, &serde_json::to_string(&cache).unwrap());
+    let cache_dir = cache_path.parent().unwrap();
+    fs::write(
+        cache_dir.join("credentials.json"),
+        r#"{"apiKey":"devin_test_key","userIds":["devin@example.com"],"createdAt":"2026-11-14T00:00:00Z"}"#,
+    )
+    .unwrap();
+
+    let parse = |home: &Path| {
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+    };
+
+    // Without a sidecar — or with a wrong or empty one — the analytics rows
+    // still count: the key fingerprint gates them, not the session.
+    let messages = parse(home).await.unwrap();
+    assert_eq!(messages.len(), 1, "no sidecar keeps only analytics rows");
+    assert_eq!(messages[0].model_id.as_ref(), "claude-opus-4-6");
+
+    fs::write(cache_dir.join("active-identity"), "user:user-b:org:org-1").unwrap();
+    let messages = parse(home).await.unwrap();
+    assert_eq!(
+        messages.len(),
+        1,
+        "another user's session must not admit the subscription rows"
+    );
+    assert_eq!(messages[0].model_id.as_ref(), "claude-opus-4-6");
+
+    fs::write(cache_dir.join("active-identity"), "").unwrap();
+    let messages = parse(home).await.unwrap();
+    assert_eq!(
+        messages.len(),
+        1,
+        "signed-out session must not admit the subscription rows"
+    );
+    assert_eq!(messages[0].model_id.as_ref(), "claude-opus-4-6");
+
+    // The matching session admits the subscription rows alongside analytics.
+    fs::write(cache_dir.join("active-identity"), "user:user-a:org:org-1").unwrap();
+    let messages = parse(home).await.unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "both sections count for the active session"
+    );
+
+    // Rotating to a different API key rejects the analytics rows while the
+    // session-gated subscription rows keep counting.
+    fs::write(
+        cache_dir.join("credentials.json"),
+        r#"{"apiKey":"devin_other_key","userIds":["devin@example.com"],"createdAt":"2026-11-14T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let messages = parse(home).await.unwrap();
+    assert_eq!(
+        messages.len(),
+        1,
+        "rotated credentials reject only the analytics rows"
+    );
+    assert_eq!(messages[0].model_id.as_ref(), "factory-subscription");
+
+    // Removing the credentials entirely re-admits the analytics rows through
+    // the legacy no-credential path.
+    fs::remove_file(cache_dir.join("credentials.json")).unwrap();
+    let messages = parse(home).await.unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "legacy caches without credentials parse fully"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn sessionless_analytics_only_cache_parses_as_before() {
+    let _guard = isolate_factory_cloud_environment();
+    let home_dir = common::temp_home();
+    let home = home_dir.path();
+    let credentials = FactoryCloudCredentials {
+        api_key: "devin_test_key".to_string(),
+        user_ids: vec!["devin@example.com".to_string()],
+        created_at: "2026-11-14T00:00:00Z".to_string(),
+    };
+    let mut cache: serde_json::Value = serde_json::from_str(CACHE).unwrap();
+    cache["identity"] = serde_json::json!(credentials_identity(&credentials));
+    let cache_path = write_factory_cloud_cache(home, &serde_json::to_string(&cache).unwrap());
+    let cache_dir = cache_path.parent().unwrap();
+    fs::write(
+        cache_dir.join("credentials.json"),
+        r#"{"apiKey":"devin_test_key","userIds":["devin@example.com"],"createdAt":"2026-11-14T00:00:00Z"}"#,
+    )
+    .unwrap();
+
+    let parse = |home: &Path| {
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+    };
+
+    // No Droid session was ever involved: nothing about the session sidecar
+    // may influence a cache that carries no subscription rows.
+    let messages = parse(home).await.unwrap();
+    assert_eq!(messages.len(), 1, "no sidecar parses exactly as before");
+
+    fs::write(cache_dir.join("active-identity"), "").unwrap();
+    let messages = parse(home).await.unwrap();
+    assert_eq!(
+        messages.len(),
+        1,
+        "an empty sidecar is irrelevant to analytics rows"
+    );
+
+    fs::write(cache_dir.join("active-identity"), "user:user-a:org:org-1").unwrap();
+    let messages = parse(home).await.unwrap();
+    assert_eq!(
+        messages.len(),
+        1,
+        "an active session is irrelevant to analytics rows"
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn factory_cloud_cache_requires_matching_credential_scope() {
     let _guard = isolate_factory_cloud_environment();
     let home_dir = common::temp_home();

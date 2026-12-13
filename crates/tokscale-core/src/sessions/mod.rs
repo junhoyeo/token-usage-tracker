@@ -221,6 +221,10 @@ pub struct UnifiedMessage {
     /// digest. See [`ClaudeEntryUuid`].
     #[serde(skip)]
     pub claude_entry_uuid: ClaudeEntryUuid,
+    /// Response evidence for a confirmed Codex token_count. Kept separate
+    /// from replay identity and persisted only in the Codex cache envelope.
+    #[serde(skip)]
+    pub codex_response_id: Option<String>,
 }
 
 /// The `uuid` of the last Claude Code transcript entry a Claude row covers.
@@ -568,6 +572,7 @@ impl UnifiedMessage {
             copilot_context: None,
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             billing_identity: BillingIdentity::Unknown,

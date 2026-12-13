@@ -44,6 +44,8 @@ dirs = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true }
 fs2 = { workspace = true }
+# Bounded-concurrency fan-out for the one-POST-per-day Factory subscription fetch.
+futures = { workspace = true }
 # Only the codecs `wrapped` actually touches: it saves PNG and decodes the
 # PNG/JPEG/WebP logo and avatar assets it downloads. `image`'s default
 # feature set additionally links AVIF, BMP, DDS, EXR, Farbfeld, GIF, HDR,
@@ -82,8 +84,11 @@ aes = { workspace = true }
 cbc = { workspace = true }
 base64 = { workspace = true }
 
+# Factory auth.v2 session blob decryption (Droid AES-256-GCM credentials)
+aes-gcm = { workspace = true }
+
 # Cursor desktop state.vscdb accessToken import
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["limits"] }
 
 # Two unrelated Android exclusions share this table because TOML allows a
 # target only one `dependencies` table.

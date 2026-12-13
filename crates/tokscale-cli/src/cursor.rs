@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod desktop;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -783,6 +786,8 @@ pub fn read_access_token_from_state_vscdb(db_path: &Path) -> Result<String> {
     if token.trim().is_empty() {
         anyhow::bail!("cursorAuth/accessToken is empty");
     }
+    #[cfg(target_os = "macos")]
+    let token = desktop::decode(token)?;
     Ok(token)
 }
 
@@ -2086,7 +2091,10 @@ async fn fetch_cursor_usage_events_json_merging(
     let watermark = usage_events_watermark_ms(&existing_events, max_timestamp);
     let sync_start =
         watermark.map(|ms| ms.saturating_sub(CURSOR_USAGE_CORRECTION_WINDOW_MS).max(0));
-    let client = build_cursor_http_client()?;
+    let client = cursor_http_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("Failed to build Cursor HTTP client")?;
     let mut fresh_events: Vec<serde_json::Value> = Vec::new();
     let mut total_count: Option<u64> = None;
     let mut bytes_read: usize = 0;
@@ -2167,6 +2175,7 @@ async fn fetch_cursor_usage_events_json_merging(
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             || response.status() == reqwest::StatusCode::FORBIDDEN
+            || response.status().is_redirection()
         {
             anyhow::bail!(
                 "Cursor session expired. Please run 'bunx tokscale@latest cursor login' to re-authenticate."
@@ -3418,6 +3427,21 @@ mod tests {
     }
 
     #[test]
+    fn test_upsert_replaces_saved_token_for_same_cursor_user() -> Result<()> {
+        let home = TempDir::new()?;
+        let stale = "user_REFRESH123%3A%3Astale-token";
+        let fresh = "user_REFRESH123%3A%3Afresh-token";
+
+        upsert_credentials_in_home(home.path(), stale, None)?;
+        upsert_credentials_in_home(home.path(), fresh, None)?;
+
+        let store = load_credentials_store_from_home(home.path()).unwrap();
+        assert_eq!(store.accounts.len(), 1);
+        assert_eq!(store.accounts["user_REFRESH123"].session_token, fresh);
+        Ok(())
+    }
+
+    #[test]
     fn test_read_access_token_from_state_vscdb() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let db_path = temp_dir.path().join("state.vscdb");
@@ -3889,6 +3913,23 @@ mod tests {
         )
     }
 
+    /// Serve one raw HTTP response. Redirect tests need exact status lines,
+    /// unlike the JSON-page queue above which always answers 200.
+    fn serve_http_once(response: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 8192];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        format!("http://{addr}/")
+    }
+
     fn json_page(total: u64, events: &[&str]) -> Vec<u8> {
         let events = events.join(",");
         format!(r#"{{"totalUsageEventsCount":{total},"usageEventsDisplay":[{events}]}}"#)
@@ -3899,6 +3940,41 @@ mod tests {
         format!(
             r#"{{"conversationId":"{conversation_id}","timestamp":"{ts_ms}","model":"gpt-5","chargedCents":1,"tokenUsage":{{"inputTokens":10,"outputTokens":5}}}}"#
         )
+    }
+
+    #[test]
+    fn test_usage_events_json_307_redirect_is_session_expired() {
+        let redirected = serve_http_once(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let redirect = serve_http_once(
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirected}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+        );
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let err = runtime
+            .block_on(fetch_cursor_usage_events_json_from(
+                &redirect,
+                "session-token",
+                None,
+                false,
+                TEST_JSON_CAP,
+                500,
+            ))
+            .expect_err("an auth redirect must not be followed into a misleading 404");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("Cursor session expired"),
+            "307 must classify as an expired session: {message}"
+        );
+        assert!(
+            !message.contains("404"),
+            "the redirect target must not define the error: {message}"
+        );
     }
 
     #[test]

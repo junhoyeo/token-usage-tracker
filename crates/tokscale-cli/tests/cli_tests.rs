@@ -1129,6 +1129,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1179,6 +1180,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1845,6 +1847,60 @@ fn test_codex_activity_command_help() {
         .stdout(predicate::str::contains(
             "opt-in Codex account-activity snapshot",
         ));
+}
+
+#[test]
+fn test_codex_activity_thread_is_supplemental() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let id = "019fc8ab-1fb2-7000-8000-000000000123";
+    let mut cmd = cmd_with_home(home.path());
+    cmd.env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "thread-activity")
+        .args([
+            "--no-spinner",
+            "codex",
+            "activity",
+            "--thread",
+            &id.to_uppercase(),
+        ]);
+
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("Total: 140"))
+        .stdout(predicate::str::contains("Total: N/A"))
+        .stdout(predicate::str::contains("Lifetime tokens").not());
+
+    let output = cmd.arg("--json").assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert!(json.get("codexAccountActivity").is_none());
+    let thread = &json["codexThreadActivity"];
+    assert_eq!(thread["status"], "available");
+    assert_eq!(thread["threadId"], id);
+    assert!(thread["fetchedAt"].is_string());
+    assert!(thread.get("lifetimeTokens").is_none());
+    let groups = &thread["groups"];
+    assert_eq!(groups[0]["totalTokens"], 140);
+    assert_eq!(groups[0]["cachedInputTokens"], 20);
+    assert!(groups[0].get("estimatedUsageCreditsMicros").is_none());
+    assert_eq!(groups[1]["inputTokens"], 0);
+    assert!(groups[1]["totalTokens"].is_null());
+}
+
+#[test]
+fn test_codex_activity_rejects_task_id_before_launching_codex() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let marker = home.path().join("invoked");
+    cmd_with_home(home.path())
+        .env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "record-invocation")
+        .env("TOKSCALE_FAKE_CODEX_INVOCATION_FILE", &marker)
+        .args(["--no-spinner", "codex", "activity", "--thread", "task_123"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--thread"));
+    assert!(!marker.exists());
 }
 
 #[test]
