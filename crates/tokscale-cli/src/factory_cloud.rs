@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tokscale_core::sessions::factory_cloud::{credentials_identity, FactoryCloudCredentials};
+use tokscale_core::sessions::factory_cloud::{
+    credentials_identity, subscription_provenance, FactoryCloudCredentials,
+};
 
 const API_BASE: &str = "https://api.factory.ai/api/v1/analytics/tokens";
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -443,6 +445,57 @@ fn merge_subscription_rows(previous: &[Value], mut fresh: Vec<Value>) -> Vec<Val
     rows
 }
 
+fn merge_subscription_cache(
+    previous: Option<&FactoryCloudUsageCache>,
+    fresh: Option<(String, Vec<Value>)>,
+) -> (Option<String>, Vec<Value>) {
+    match fresh {
+        Some((identity, rows)) => {
+            // The outer cache identity can match on the analytics key alone.
+            // A partial fetch may only carry history from the same session.
+            let previous_rows = previous
+                .filter(|cache| {
+                    subscription_provenance(
+                        cache.identity.as_deref(),
+                        cache.subscription_identity.as_deref(),
+                    ) == Some(identity.as_str())
+                })
+                .map_or(&[][..], |cache| cache.subscription_items.as_slice());
+            (Some(identity), merge_subscription_rows(previous_rows, rows))
+        }
+        // Keep the original provenance even when the outer identity changes.
+        None => previous.map_or((None, Vec::new()), |cache| {
+            let provenance = subscription_provenance(
+                cache.identity.as_deref(),
+                cache.subscription_identity.as_deref(),
+            );
+            (
+                provenance.map(str::to_owned),
+                cache.subscription_items.clone(),
+            )
+        }),
+    }
+}
+
+fn merge_usage_sections(
+    previous: Option<&FactoryCloudUsageCache>,
+    identity: &str,
+    analytics: Option<Vec<Value>>,
+    subscription: Option<(String, Vec<Value>)>,
+    refresh_start: NaiveDate,
+) -> (Vec<Value>, Option<String>, Vec<Value>) {
+    let previous_items = previous
+        .filter(|cache| cache.identity.as_deref() == Some(identity))
+        .map_or(&[][..], |cache| cache.items.as_slice());
+    let items = match analytics {
+        Some(fresh) => merge_rows(previous_items, fresh, refresh_start),
+        None => previous_items.to_vec(),
+    };
+    let (subscription_identity, subscription_items) =
+        merge_subscription_cache(previous, subscription);
+    (items, subscription_identity, subscription_items)
+}
+
 fn row_date(row: &Value) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(row.get("date")?.as_str()?.trim(), "%Y-%m-%d").ok()
 }
@@ -629,7 +682,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     // same window bounds the merge so `--full` never drops accumulated
     // history it cannot re-fetch.
     let subscription_start = end - Duration::days(REFRESH_WINDOW_DAYS);
-    let mut subscription_rows: Option<Vec<Value>> = None;
+    let mut subscription_rows = None;
     if let Some(auth) = &user_auth {
         match fetch_subscription_rows(&client, &auth.access_token, subscription_start, end).await {
             Ok((rows, failed_days)) => {
@@ -648,7 +701,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
                         failed_days.len()
                     ));
                 }
-                subscription_rows = Some(rows);
+                subscription_rows = Some((session_identity(auth), rows));
             }
             Err(error) => errors.push(format!("subscription: {error:#}")),
         }
@@ -667,37 +720,14 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     }
 
     let write_result = lock_usage_cache().and_then(|_lock| {
-        let previous =
-            load_usage_cache().filter(|cache| cache.identity.as_deref() == Some(identity.as_str()));
-        let previous_items = previous
-            .as_ref()
-            .map(|cache| cache.items.clone())
-            .unwrap_or_default();
-        let previous_subscription = previous
-            .as_ref()
-            .map(|cache| cache.subscription_items.clone())
-            .unwrap_or_default();
-        // Sources that failed keep their previous rows untouched; only a
-        // successful fetch replaces its window.
-        let items = match analytics_rows {
-            Some(fresh) => merge_rows(&previous_items, fresh, start),
-            None => previous_items,
-        };
-        // When the subscription fetch ran it produced every in-window row
-        // under the active session, so the merged rows are stamped with it.
-        // When no fetch ran the rows are pure carry-over and keep the stamp
-        // of the session that originally fetched them.
-        let subscription_identity = if subscription_rows.is_some() {
-            user_auth.as_ref().map(session_identity)
-        } else {
-            previous
-                .as_ref()
-                .and_then(|cache| cache.subscription_identity.clone())
-        };
-        let subscription_items = match subscription_rows {
-            Some(fresh) => merge_subscription_rows(&previous_subscription, fresh),
-            None => previous_subscription,
-        };
+        let previous = load_usage_cache();
+        let (items, subscription_identity, subscription_items) = merge_usage_sections(
+            previous.as_ref(),
+            &identity,
+            analytics_rows,
+            subscription_rows,
+            start,
+        );
         let user_ids = analytics
             .as_ref()
             .map(|(credentials, _)| credentials.user_ids.clone())
@@ -1164,6 +1194,114 @@ mod tests {
         assert!(merged
             .iter()
             .any(|row| row["date"] == "2026-12-02" && row["billable_tokens"] == 150));
+    }
+
+    #[test]
+    fn subscription_sync_scopes_carried_rows_independently_of_analytics_key() {
+        let previous_rows = vec![
+            serde_json::json!({"date": "2026-07-01", "billable_tokens": 100}),
+            serde_json::json!({"date": "2026-12-01", "billable_tokens": 150}),
+            serde_json::json!({"date": "2026-12-02", "billable_tokens": 200}),
+        ];
+        let fresh_row = serde_json::json!({"date": "2026-12-02", "billable_tokens": 0});
+        let active = "user:synthetic_a:org:synthetic_x";
+        for (outer, stamp, keep_history) in [
+            ("synthetic-key-fingerprint", Some(active), true),
+            (
+                "synthetic-key-fingerprint",
+                Some("user:synthetic_b:org:synthetic_x"),
+                false,
+            ),
+            (
+                "synthetic-key-fingerprint",
+                Some("user:synthetic_a:org:synthetic_y"),
+                false,
+            ),
+            ("synthetic-key-fingerprint", None, false),
+            (active, None, true),
+        ] {
+            let previous = FactoryCloudUsageCache {
+                version: 1,
+                synced_at: "2026-12-01T00:00:00Z".to_string(),
+                identity: Some(outer.to_string()),
+                subscription_identity: stamp.map(str::to_string),
+                user_ids: Vec::new(),
+                billing_strategy: None,
+                items: Vec::new(),
+                subscription_items: previous_rows.clone(),
+            };
+            let (identity, rows) = merge_subscription_cache(Some(&previous), None);
+            assert_eq!(
+                identity.as_deref(),
+                stamp.or((outer == active).then_some(active))
+            );
+            assert_eq!(rows, previous_rows);
+
+            let (identity, rows) = merge_subscription_cache(
+                Some(&previous),
+                Some((active.to_string(), vec![fresh_row.clone()])),
+            );
+            assert_eq!(identity.as_deref(), Some(active));
+            let expected = if keep_history {
+                vec![
+                    previous_rows[0].clone(),
+                    previous_rows[1].clone(),
+                    fresh_row.clone(),
+                ]
+            } else {
+                vec![fresh_row.clone()]
+            };
+            assert_eq!(rows, expected, "outer identity {outer}, stamp {stamp:?}");
+        }
+    }
+
+    #[test]
+    fn analytics_key_changes_keep_subscription_history_without_carrying_analytics() {
+        let session = "user:synthetic_a:org:synthetic_x";
+        let start = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let old_usage = serde_json::json!({"date": "2026-07-01", "billable_tokens": 100});
+        let fresh_usage = serde_json::json!({"date": "2026-12-01", "billable_tokens": 200});
+        let fresh_analytics = token_row("2026-12-01", "new-model", 20);
+        for (old_identity, old_stamp, new_identity) in [
+            ("old-key", Some(session), "rotated-key"),
+            (session, None, "added-key"),
+            ("old-key", Some(session), session),
+        ] {
+            let cache = FactoryCloudUsageCache {
+                version: 1,
+                synced_at: "2026-12-01T00:00:00Z".to_string(),
+                identity: Some(old_identity.to_string()),
+                subscription_identity: old_stamp.map(str::to_string),
+                user_ids: Vec::new(),
+                billing_strategy: None,
+                items: if old_identity == session {
+                    Vec::new()
+                } else {
+                    vec![token_row("2026-07-01", "old-model", 10)]
+                },
+                subscription_items: vec![old_usage.clone()],
+            };
+            let analytics = (new_identity != session).then(|| vec![fresh_analytics.clone()]);
+            let (items, stamp, subscription_items) =
+                merge_usage_sections(Some(&cache), new_identity, analytics.clone(), None, start);
+            assert_eq!(items, analytics.clone().unwrap_or_default());
+            assert_eq!(stamp.as_deref(), Some(session));
+            assert_eq!(subscription_items, vec![old_usage.clone()]);
+
+            let (items, stamp, subscription_items) = merge_usage_sections(
+                Some(&cache),
+                new_identity,
+                analytics.clone(),
+                Some((session.to_string(), vec![fresh_usage.clone()])),
+                start,
+            );
+            assert_eq!(items, analytics.unwrap_or_default());
+            assert_eq!(stamp.as_deref(), Some(session));
+            assert_eq!(
+                subscription_items,
+                vec![old_usage.clone(), fresh_usage.clone()]
+            );
+        }
     }
 
     #[test]

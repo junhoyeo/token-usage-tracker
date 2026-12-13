@@ -250,7 +250,7 @@ fn active_identity_sidecar(cache_dir: &Path) -> Option<String> {
 /// `user:` file identity. Mixed caches from that version (key fingerprint,
 /// subscription rows, no stamp) cannot prove their rows' provenance, so their
 /// subscription rows stay rejected until the next sync rewrites the cache.
-fn subscription_provenance<'a>(
+pub fn subscription_provenance<'a>(
     cache_identity: Option<&'a str>,
     subscription_identity: Option<&'a str>,
 ) -> Option<&'a str> {
@@ -260,8 +260,12 @@ fn subscription_provenance<'a>(
 /// Analytics rows (`items`) are admitted when the cache identity matches the
 /// fingerprint of the analytics credential present in the cache dir or the
 /// environment. With no credential at all there is nothing to compare
-/// against, so rows are admitted as before (legacy behavior).
+/// against, so rows are admitted as before (legacy behavior), except that
+/// session-only (`user:`) identities cannot authorize analytics rows.
 fn analytics_rows_admitted(cache_dir: &Path, cache_identity: Option<&str>) -> bool {
+    if cache_identity.is_some_and(|id| id.starts_with("user:")) {
+        return false;
+    }
     let credentials = load_credentials(cache_dir).map(|(credentials, _)| credentials);
     cache_identity_is_eligible(cache_identity, credentials.as_ref())
 }
@@ -282,11 +286,7 @@ fn subscription_rows_admitted(cache_dir: &Path, provenance: Option<&str>) -> boo
 
 /// The two sections of a cache are scoped independently: `items` by the
 /// analytics credential comparison, `subscriptionItems` by the session
-/// sidecar. A file is eligible when either section admits rows. Session-only
-/// caches are written under a `user:` identity and their `items` section is
-/// empty by construction (the CLI prefers the analytics fingerprint whenever
-/// both sources exist), so the analytics gate — which passes vacuously when
-/// no credentials exist — must not make them eligible on its own.
+/// sidecar. A file is eligible when either section admits rows.
 pub fn usage_cache_is_eligible(path: &Path) -> bool {
     let Some(cache_dir) = path.parent() else {
         return false;
@@ -296,15 +296,8 @@ pub fn usage_cache_is_eligible(path: &Path) -> bool {
         identities.identity.as_deref(),
         identities.subscription_identity.as_deref(),
     );
-    let subscription_admitted = subscription_rows_admitted(cache_dir, provenance);
-    if identities
-        .identity
-        .as_deref()
-        .is_some_and(|id| id.starts_with("user:"))
-    {
-        return subscription_admitted;
-    }
-    subscription_admitted || analytics_rows_admitted(cache_dir, identities.identity.as_deref())
+    subscription_rows_admitted(cache_dir, provenance)
+        || analytics_rows_admitted(cache_dir, identities.identity.as_deref())
 }
 
 pub fn report_scope_identity(path: &Path) -> String {
@@ -356,7 +349,12 @@ pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
     let Some(cache_dir) = path.parent() else {
         return Vec::new();
     };
-    let identities = usage_cache_identities(path);
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    // A sync can replace the file. Read identities and rows from the same
+    // contents so one version cannot authorize another version's rows.
+    let identities = usage_cache_identities_from_reader(content.as_bytes());
     let provenance = subscription_provenance(
         identities.identity.as_deref(),
         identities.subscription_identity.as_deref(),
@@ -366,9 +364,6 @@ pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
     if !analytics_admitted && !subscription_admitted {
         return Vec::new();
     }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
     let Ok(cache) = serde_json::from_str::<FactoryCloudUsageCache>(&content) else {
         return Vec::new();
     };
@@ -603,13 +598,17 @@ mod tests {
         // session identity in `identity` itself; that fallback keeps them
         // parsing without a rewrite.
         let json = r#"{
-            "version": 1, "syncedAt": "x", "identity": "user:test-user:org:org-1", "items": [],
+            "version": 1, "syncedAt": "x", "identity": "user:test-user:org:org-1",
+            "items": [
+                {"date": "2026-12-06", "group_key": "claude-opus-4-5", "input_tokens": 10, "output_tokens": 5}
+            ],
             "subscriptionItems": [
                 {"date": "2026-12-06", "billable_tokens": 633297}
             ]
         }"#;
         let messages = parse_json_with_active_session(json, "user:test-user:org:org-1");
         assert_eq!(messages.len(), 1);
+        assert_eq!(&*messages[0].model_id, SUBSCRIPTION_MODEL);
         assert!(parse_json_with_active_session(json, "user:test-user:org:org-2").is_empty());
     }
 
