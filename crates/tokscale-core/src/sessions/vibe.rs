@@ -965,9 +965,7 @@ mod tests {
             "end_time": "2026-12-10T04:31:42.636000+00:00",
             "config": {"active_model": "mistral-large-4-0"}
         }"#;
-        let journal = concat!(
-            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"tokenUsage\":{\"inputTokens\":1000000,\"outputTokens\":5000,\"cachedInputTokens\":900000,\"totalTokens\":1005000},\"updatedAt\":1796877102636}}}]}}\n",
-        );
+        let journal = "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"tokenUsage\":{\"inputTokens\":1000000,\"outputTokens\":5000,\"cachedInputTokens\":900000,\"totalTokens\":1005000},\"updatedAt\":1796877102636}}}]}}\n";
 
         let meta_file = write_unified_session(
             dir.path(),
