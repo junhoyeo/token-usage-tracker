@@ -154,7 +154,12 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Total tokens
-    let total_tokens = app.data.total_tokens;
+    let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
+    let (total_tokens, total_cost) = stats
+        .as_ref()
+        .map_or((app.data.total_tokens, app.data.total_cost), |scope| {
+            (scope.tokens.total(), scope.cost)
+        });
     right_spans.push(Span::styled(
         format_tokens(total_tokens),
         app.theme.count_style(),
@@ -175,7 +180,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Total cost
     right_spans.push(Span::styled(
-        format_cost(app.data.total_cost),
+        format_cost(total_cost),
         Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -190,7 +195,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
 
-    if !is_very_narrow && app.data.undated_tokens > 0 {
+    if stats.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
         let annotation = Span::styled(
             format!(
                 " ({} {})",
@@ -353,7 +358,12 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 app.glyphs.compact_separator,
                 Style::default().fg(app.theme.muted),
             ));
-            spans.push(Span::styled("v", hint_style));
+            let keys = if app.hourly_view_mode == HourlyViewMode::Table {
+                "v/↵"
+            } else {
+                "v"
+            };
+            spans.push(Span::styled(keys, hint_style));
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -486,6 +496,13 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 separator,
                 Style::default().fg(app.theme.muted),
             ));
+            if app.hourly_view_mode == HourlyViewMode::Table {
+                spans.push(Span::styled(tr(lang, MessageKey::HelpDetails), hint_style));
+                spans.push(Span::styled(
+                    separator,
+                    Style::default().fg(app.theme.muted),
+                ));
+            }
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -785,7 +802,9 @@ mod tests {
         );
         let compact = rendered_help_text(&mut app, 80, 80);
         assert!(compact.contains("[%]"), "{compact}");
+        assert!(compact.contains("v/↵"), "{compact}");
         app.hourly_view_mode = HourlyViewMode::Profile;
+        assert!(!rendered_help_text(&mut app, 80, 80).contains('↵'));
         let profile = rendered_help_text(&mut app, 200, 200);
         assert!(!profile.contains("[%:"), "{profile}");
     }

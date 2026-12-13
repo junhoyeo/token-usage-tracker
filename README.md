@@ -319,6 +319,7 @@ The interactive TUI mode provides:
   - `g`: Open group-by picker dialog (model, client+model, client+provider+model, workspace+model, session+model, client+session+model)
   - `h`: Toggle Daily/Hourly chart granularity (Overview tab)
   - `v`: Toggle Table/Profile view (Hourly tab)
+  - In Stats, use `m` to choose a metric, `f` to filter sources, and `M` to filter models. The calendar, summary and footer cover the last 52 weeks (364 local dates including today) within the report filters. A session counts once if it used a selected model in that window.
   - `%`: Toggle cache reuse multiplier / input-token hit rate. The hit rate is the share of input tokens served from cache (cache reads divided by input + cache writes + cache reads). Rows with known incomplete cache or input counts show `—` (`-` in ASCII mode), including totals that contain those rows. The TUI remembers your choice.
   - `b`: Toggle subagent session roll-up into parent sessions (Sessions tab)
   - `y`: Copy selected row to clipboard

@@ -39,15 +39,19 @@ pub struct TokenBreakdown {
 
 impl TokenBreakdown {
     fn add_message(&mut self, message: &UnifiedMessage) {
+        self.merge(&Self::from_message(message));
+    }
+
+    fn from_message(message: &UnifiedMessage) -> Self {
         let tokens = &message.tokens;
-        self.merge(&Self {
+        Self {
             input: tokens.input.max(0) as u64,
             output: tokens.output.max(0) as u64,
             cache_read: tokens.cache_read.max(0) as u64,
             cache_write: tokens.cache_write.max(0) as u64,
             reasoning: tokens.reasoning.max(0) as u64,
             cache_hit_rate_incomplete: message.cache_hit_rate_incomplete,
-        });
+        }
     }
 
     pub(super) fn merge(&mut self, other: &Self) {
@@ -57,6 +61,12 @@ impl TokenBreakdown {
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
         self.reasoning = self.reasoning.saturating_add(other.reasoning);
         self.cache_hit_rate_incomplete |= other.cache_hit_rate_incomplete;
+    }
+
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let read = u128::from(self.cache_read);
+        let input = read + u128::from(self.input) + u128::from(self.cache_write);
+        (input > 0 && !self.cache_hit_rate_incomplete).then(|| read as f64 / input as f64)
     }
 
     pub fn total(&self) -> u64 {
@@ -157,6 +167,14 @@ pub struct HourlyModelInfo {
     pub cost: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HourlySourceUsage {
+    pub tokens: TokenBreakdown,
+    pub cost: f64,
+    pub message_count: u32,
+    pub turn_count: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct HourlyUsage {
     pub datetime: NaiveDateTime,
@@ -165,6 +183,10 @@ pub struct HourlyUsage {
     /// Clients seen, or machine labels for `GroupBy::MachineModel`.
     pub clients: BTreeSet<String>,
     pub models: BTreeMap<String, HourlyModelInfo>,
+    /// Same client or machine keys as `clients`.
+    pub source_breakdown: BTreeMap<String, HourlySourceUsage>,
+    /// Stats filters always use the original client and normalized model.
+    pub client_model_tokens: BTreeMap<String, BTreeMap<String, u64>>,
     pub message_count: u32,
     pub turn_count: u32,
 }
@@ -212,6 +234,8 @@ pub struct SessionUsage {
     /// Distinct models used across messages in this session, in first-seen
     /// order. Most sessions use a single model; a few switch mid-conversation.
     pub models: Vec<SessionModel>,
+    /// Models with a dated message in the Stats window, on flat session rows only.
+    pub stats_models: Vec<String>,
     pub tokens: TokenBreakdown,
     pub cost: f64,
     pub message_count: u32,
@@ -238,6 +262,7 @@ impl SessionUsage {
             project_group_key: None,
             agents: Vec::new(),
             models: Vec::new(),
+            stats_models: Vec::new(),
             tokens: TokenBreakdown::default(),
             cost: 0.0,
             message_count: 0,
@@ -432,11 +457,52 @@ pub struct GraphData {
     pub weeks: Vec<Vec<Option<ContributionDay>>>,
 }
 
+/// The rolling calendar includes today and the preceding 363 local dates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StatsWindow {
+    pub end: NaiveDate,
+}
+
+impl Default for StatsWindow {
+    fn default() -> Self {
+        Self {
+            end: Local::now().date_naive(),
+        }
+    }
+}
+
+impl StatsWindow {
+    pub const DAYS: u32 = 52 * 7;
+
+    fn start(self) -> NaiveDate {
+        self.end - chrono::Duration::days(i64::from(Self::DAYS - 1))
+    }
+
+    pub(super) fn streaks(self, daily: &[DailyUsage]) -> (u32, u32) {
+        calculate_streaks_for_today(self.slice(daily, |day| day.date), self.end)
+    }
+
+    fn contains(self, date: NaiveDate) -> bool {
+        (self.start()..=self.end).contains(&date)
+    }
+
+    // Daily and hourly aggregates are both stored newest first.
+    fn slice<T>(self, rows: &[T], date: impl Fn(&T) -> NaiveDate) -> &[T] {
+        let start = self.start();
+        &rows[rows.partition_point(|row| date(row) > self.end)
+            ..rows.partition_point(|row| date(row) >= start)]
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UsageData {
     pub models: Vec<ModelUsage>,
     pub agents: Vec<AgentUsage>,
     pub daily: Vec<DailyUsage>,
+    /// Stats needs the client and normalized model even when the active
+    /// grouping replaces either one with a machine, workspace or provider.
+    pub stats_daily: Option<Vec<DailyUsage>>,
+    pub(crate) stats_window: StatsWindow,
     pub hourly: Vec<HourlyUsage>,
     pub minutely: Vec<MinutelyUsage>,
     pub monthly: Vec<MonthlyUsage>,
@@ -454,6 +520,27 @@ pub struct UsageData {
     pub error: Option<String>,
     pub current_streak: u32,
     pub longest_streak: u32,
+}
+
+pub(super) fn stats_needs_separate_daily(group_by: &GroupBy) -> bool {
+    matches!(
+        group_by,
+        GroupBy::MachineModel | GroupBy::WorkspaceModel | GroupBy::ClientProviderModel
+    )
+}
+
+impl UsageData {
+    pub fn stats_days(&self) -> &[DailyUsage] {
+        self.stats_window
+            .slice(self.stats_daily.as_deref().unwrap_or(&self.daily), |day| {
+                day.date
+            })
+    }
+
+    pub(super) fn stats_hours(&self) -> &[HourlyUsage] {
+        self.stats_window
+            .slice(&self.hourly, |hour| hour.datetime.date())
+    }
 }
 
 pub struct DataLoader {
@@ -810,10 +897,20 @@ impl DataLoader {
         messages: Vec<UnifiedMessage>,
         group_by: &GroupBy,
     ) -> Result<UsageData> {
+        self.aggregate_messages_in_window(messages, group_by, StatsWindow::default())
+    }
+
+    fn aggregate_messages_in_window(
+        &self,
+        messages: Vec<UnifiedMessage>,
+        group_by: &GroupBy,
+        stats_window: StatsWindow,
+    ) -> Result<UsageData> {
         let mut model_map: HashMap<String, ModelUsage> = HashMap::new();
         let mut agent_map: HashMap<String, AgentUsage> = HashMap::new();
         let mut agent_clients: HashMap<String, BTreeSet<tokscale_core::SharedStr>> = HashMap::new();
         let mut daily_map: HashMap<NaiveDate, DailyUsage> = HashMap::new();
+        let mut stats_daily_map = stats_needs_separate_daily(group_by).then(HashMap::new);
         let mut hourly_map: HashMap<NaiveDateTime, HourlyUsage> = HashMap::new();
         let mut minutely_map: HashMap<NaiveDateTime, MinutelyUsage> = HashMap::new();
         let mut model_session_ids: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1029,7 +1126,8 @@ impl DataLoader {
                 .performance
                 .record_message(positive_unified_token_total(&msg.tokens), msg.duration_ms);
 
-            if let Some(date) = parse_date(&msg.date) {
+            let message_date = parse_date(&msg.date);
+            if let Some(date) = message_date {
                 let model_day = model_days
                     .entry(key.clone())
                     .or_default()
@@ -1094,73 +1192,38 @@ impl DataLoader {
                 }
             }
 
-            if let Some(date) = parse_date(&msg.date) {
-                let daily_entry = daily_map.entry(date).or_insert_with(|| DailyUsage {
-                    date,
-                    tokens: TokenBreakdown::default(),
-                    cost: 0.0,
-                    source_breakdown: BTreeMap::new(),
-                    message_count: 0,
-                    turn_count: 0,
-                });
-
-                daily_entry.tokens.add_message(msg);
-                let msg_cost = if msg.cost.is_finite() && msg.cost >= 0.0 {
-                    msg.cost
-                } else {
-                    0.0
-                };
-                daily_entry.cost += msg_cost;
-                daily_entry.message_count += msg.message_count.max(0) as u32;
-                if msg.is_turn_start {
-                    daily_entry.turn_count += 1;
-                }
-
-                let source_entry = daily_entry
-                    .source_breakdown
-                    .entry(period_source.to_string())
-                    .or_insert_with(|| DailySourceInfo {
-                        tokens: TokenBreakdown::default(),
-                        cost: 0.0,
-                        models: BTreeMap::new(),
-                    });
-
-                source_entry.tokens.add_message(msg);
-                source_entry.cost += msg_cost;
-
-                let daily_model_key = daily_source_model_key(
-                    group_by,
-                    &workspace_group_key,
-                    &msg.provider_id,
-                    &normalized_model,
-                );
-
-                let model_info = source_entry
-                    .models
-                    .entry(daily_model_key)
-                    .or_insert_with(|| DailyModelInfo {
-                        provider: msg.provider_id.to_string(),
-                        display_name: daily_source_model_display_name(
+            if let Some(date) = message_date {
+                daily_entry(&mut daily_map, date).record(
+                    msg,
+                    msg_cost,
+                    period_source,
+                    daily_source_model_key(
+                        group_by,
+                        &workspace_group_key,
+                        &msg.provider_id,
+                        &normalized_model,
+                    ),
+                    || {
+                        daily_source_model_display_name(
                             group_by,
                             &workspace_label,
                             &msg.provider_id,
                             &normalized_model,
-                        ),
-                        color_key: model_color_key(group_by, &msg.provider_id, &model_key),
-                        tokens: TokenBreakdown::default(),
-                        cost: 0.0,
-                        messages: 0,
-                        performance: ModelPerformance::default(),
-                    });
+                        )
+                    },
+                    || model_color_key(group_by, &msg.provider_id, &model_key),
+                );
 
-                model_info.tokens.add_message(msg);
-                model_info.cost += msg_cost;
-                model_info.messages = model_info
-                    .messages
-                    .saturating_add(msg.message_count.max(0) as u64);
-                model_info
-                    .performance
-                    .record_message(positive_unified_token_total(&msg.tokens), msg.duration_ms);
+                if let Some(stats_days) = &mut stats_daily_map {
+                    daily_entry(stats_days, date).record(
+                        msg,
+                        msg_cost,
+                        &msg.client,
+                        normalized_model.clone(),
+                        || normalized_model.clone(),
+                        || model_key.clone(),
+                    );
+                }
             }
 
             // Hourly aggregation: derive hour from timestamp (Unix ms),
@@ -1175,11 +1238,21 @@ impl DataLoader {
                     cost: 0.0,
                     clients: BTreeSet::new(),
                     models: BTreeMap::new(),
+                    client_model_tokens: BTreeMap::new(),
+                    source_breakdown: BTreeMap::new(),
                     message_count: 0,
                     turn_count: 0,
                 });
 
-                hourly_entry.tokens.add_message(msg);
+                let tokens = TokenBreakdown::from_message(msg);
+                hourly_entry.tokens.merge(&tokens);
+                let model_total = hourly_entry
+                    .client_model_tokens
+                    .entry(msg.client.to_string())
+                    .or_default()
+                    .entry(normalized_model.clone())
+                    .or_default();
+                *model_total = model_total.saturating_add(tokens.total());
                 let h_cost = if msg.cost.is_finite() && msg.cost >= 0.0 {
                     msg.cost
                 } else {
@@ -1191,6 +1264,18 @@ impl DataLoader {
                     hourly_entry.turn_count += 1;
                 }
                 hourly_entry.clients.insert(period_source.to_string());
+                let source = hourly_entry
+                    .source_breakdown
+                    .entry(period_source.to_string())
+                    .or_default();
+                source.tokens.merge(&tokens);
+                source.cost += h_cost;
+                source.message_count = source
+                    .message_count
+                    .saturating_add(msg.message_count.max(0) as u32);
+                source.turn_count = source
+                    .turn_count
+                    .saturating_add(u32::from(msg.is_turn_start));
 
                 let hourly_model_key =
                     hourly_model_key(group_by, &msg.provider_id, &normalized_model);
@@ -1208,7 +1293,7 @@ impl DataLoader {
                         tokens: TokenBreakdown::default(),
                         cost: 0.0,
                     });
-                h_model.tokens.add_message(msg);
+                h_model.tokens.merge(&tokens);
                 h_model.cost += h_cost;
             }
 
@@ -1289,6 +1374,11 @@ impl DataLoader {
                 let session_entry = session_map
                     .entry(session_key)
                     .or_insert_with(|| SessionUsage::new(&msg.client, &msg.session_id));
+                if message_date.is_some_and(|date| stats_window.contains(date))
+                    && !session_entry.stats_models.contains(&normalized_model)
+                {
+                    session_entry.stats_models.push(normalized_model.clone());
+                }
                 accumulate_session_entry(
                     session_entry,
                     msg,
@@ -1439,20 +1529,8 @@ impl DataLoader {
                 .then_with(|| a.agent.cmp(&b.agent))
         });
 
-        let mut daily: Vec<DailyUsage> = daily_map
-            .into_values()
-            .map(|mut day| {
-                for source in day.source_breakdown.values_mut() {
-                    for model in source.models.values_mut() {
-                        model
-                            .performance
-                            .finalize(i64::try_from(model.tokens.total()).unwrap_or(i64::MAX));
-                    }
-                }
-                day
-            })
-            .collect();
-        daily.sort_by_key(|b| std::cmp::Reverse(b.date));
+        let daily = finish_daily(daily_map);
+        let stats_daily = stats_daily_map.map(finish_daily);
 
         let mut hourly: Vec<HourlyUsage> = hourly_map.into_values().collect();
         hourly.sort_by_key(|b| std::cmp::Reverse(b.datetime));
@@ -1547,13 +1625,15 @@ impl DataLoader {
             .map(|m| if m.cost.is_finite() { m.cost } else { 0.0 })
             .sum();
 
-        let graph = build_contribution_graph(&daily);
-        let (current_streak, longest_streak) = calculate_streaks(&daily);
+        let graph = build_contribution_graph_for_today(&daily, stats_window.end);
+        let (current_streak, longest_streak) = stats_window.streaks(&daily);
 
         Ok(UsageData {
             models,
             agents,
             daily,
+            stats_daily,
+            stats_window,
             hourly,
             minutely,
             monthly,
@@ -1575,6 +1655,85 @@ impl DataLoader {
             longest_streak,
         })
     }
+}
+
+fn daily_entry(days: &mut HashMap<NaiveDate, DailyUsage>, date: NaiveDate) -> &mut DailyUsage {
+    days.entry(date).or_insert_with(|| DailyUsage {
+        date,
+        tokens: TokenBreakdown::default(),
+        cost: 0.0,
+        source_breakdown: BTreeMap::new(),
+        message_count: 0,
+        turn_count: 0,
+    })
+}
+
+impl DailyUsage {
+    fn record(
+        &mut self,
+        msg: &UnifiedMessage,
+        cost: f64,
+        source: &str,
+        model_key: String,
+        display_name: impl FnOnce() -> String,
+        color_key: impl FnOnce() -> String,
+    ) {
+        self.tokens.add_message(msg);
+        self.cost += cost;
+        self.message_count = self
+            .message_count
+            .saturating_add(msg.message_count.max(0) as u32);
+        self.turn_count = self.turn_count.saturating_add(u32::from(msg.is_turn_start));
+
+        let source = self
+            .source_breakdown
+            .entry(source.to_string())
+            .or_insert_with(|| DailySourceInfo {
+                tokens: TokenBreakdown::default(),
+                cost: 0.0,
+                models: BTreeMap::new(),
+            });
+        source.tokens.add_message(msg);
+        source.cost += cost;
+
+        let model = source
+            .models
+            .entry(model_key)
+            .or_insert_with(|| DailyModelInfo {
+                provider: msg.provider_id.to_string(),
+                display_name: display_name(),
+                color_key: color_key(),
+                tokens: TokenBreakdown::default(),
+                cost: 0.0,
+                messages: 0,
+                performance: ModelPerformance::default(),
+            });
+        model.tokens.add_message(msg);
+        model.cost += cost;
+        model.messages = model
+            .messages
+            .saturating_add(msg.message_count.max(0) as u64);
+        model
+            .performance
+            .record_message(positive_unified_token_total(&msg.tokens), msg.duration_ms);
+    }
+}
+
+fn finish_daily(days: HashMap<NaiveDate, DailyUsage>) -> Vec<DailyUsage> {
+    let mut daily: Vec<_> = days.into_values().collect();
+    for day in &mut daily {
+        for model in day
+            .source_breakdown
+            .values_mut()
+            .flat_map(|source| source.models.values_mut())
+        {
+            model
+                .performance
+                .finalize(i64::try_from(model.tokens.total()).unwrap_or(i64::MAX));
+        }
+    }
+    daily.sort_by_key(|day| std::cmp::Reverse(day.date));
+    daily
 }
 
 fn parse_date(date_str: &str) -> Option<NaiveDate> {
@@ -1667,25 +1826,21 @@ fn minute_bucket_with_fallback(timestamp_ms: i64, date_str: &str) -> Option<Naiv
     parse_date(date_str).and_then(|d| d.and_hms_opt(0, 0, 0))
 }
 
-fn build_contribution_graph(daily: &[DailyUsage]) -> GraphData {
-    build_contribution_graph_for_today(daily, Local::now().date_naive())
-}
-
-fn build_contribution_graph_for_today(daily: &[DailyUsage], today: NaiveDate) -> GraphData {
-    if daily.is_empty() {
-        return GraphData { weeks: vec![] };
-    }
-
-    let days_to_sunday = today.weekday().num_days_from_sunday();
+pub(super) fn build_contribution_graph_for_today(
+    daily: &[DailyUsage],
+    today: NaiveDate,
+) -> GraphData {
+    let window = StatsWindow { end: today };
+    let start_date = window.start();
     let end_date = today;
-    let start_date = end_date - chrono::Duration::days(364 + days_to_sunday as i64);
+    let daily = window.slice(daily, |day| day.date);
 
     let daily_map: HashMap<NaiveDate, &DailyUsage> = daily.iter().map(|d| (d.date, d)).collect();
 
     let max_cost = daily.iter().map(|d| d.cost).fold(0.0_f64, |a, b| a.max(b));
 
     let mut weeks: Vec<Vec<Option<ContributionDay>>> = Vec::new();
-    let mut current_week: Vec<Option<ContributionDay>> = Vec::new();
+    let mut current_week = vec![None; start_date.weekday().num_days_from_sunday() as usize];
 
     let mut current_date = start_date;
     while current_date <= end_date {
@@ -1728,10 +1883,6 @@ fn build_contribution_graph_for_today(daily: &[DailyUsage], today: NaiveDate) ->
     GraphData { weeks }
 }
 
-fn calculate_streaks(daily: &[DailyUsage]) -> (u32, u32) {
-    calculate_streaks_for_today(daily, Local::now().date_naive())
-}
-
 pub fn aggregate_monthly_from_daily(daily: &[DailyUsage]) -> Vec<MonthlyUsage> {
     let mut monthly_map: HashMap<String, MonthlyUsage> = HashMap::new();
 
@@ -1758,7 +1909,7 @@ pub fn aggregate_monthly_from_daily(daily: &[DailyUsage]) -> Vec<MonthlyUsage> {
     monthly
 }
 
-fn calculate_streaks_for_today(daily: &[DailyUsage], today: NaiveDate) -> (u32, u32) {
+pub(super) fn calculate_streaks_for_today(daily: &[DailyUsage], today: NaiveDate) -> (u32, u32) {
     if daily.is_empty() {
         return (0, 0);
     }
@@ -1991,6 +2142,8 @@ mod tests {
             cost: 1.0,
             clients: BTreeSet::new(),
             models: BTreeMap::new(),
+            client_model_tokens: BTreeMap::new(),
+            source_breakdown: BTreeMap::new(),
             message_count: 1,
             turn_count: 1,
         };
@@ -2635,7 +2788,23 @@ mod tests {
     fn test_build_contribution_graph_uses_provided_today() {
         let today = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
         let graph = build_contribution_graph_for_today(&[], today);
-        assert!(graph.weeks.is_empty());
+        let dates: Vec<_> = graph
+            .weeks
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|day| day.date)
+            .collect();
+        assert_eq!(dates.len(), 364);
+        assert_eq!(dates[0], today - chrono::Duration::days(363));
+        assert_eq!(dates.last(), Some(&today));
+        for week in &graph.weeks {
+            for (weekday, day) in week.iter().enumerate() {
+                if let Some(day) = day {
+                    assert_eq!(day.date.weekday().num_days_from_sunday() as usize, weekday);
+                }
+            }
+        }
 
         let daily = vec![DailyUsage {
             date: NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
@@ -2897,6 +3066,119 @@ mod tests {
     }
 
     #[test]
+    fn stats_window_limits_options_totals_sessions_streaks_and_peak_hour() {
+        use crate::tui::stats::StatsState;
+        use chrono::TimeZone;
+
+        let end = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let window = StatsWindow { end };
+        let make = |offset: i64, hour, client, model, id, input| {
+            let date = end - chrono::Duration::days(offset);
+            let mut m = make_workspace_message(client, model, "test", id, input as f64, None, None);
+            m.date = date.to_string().into();
+            m.timestamp = Local
+                .from_local_datetime(&date.and_hms_opt(hour, 0, 0).unwrap())
+                .earliest()
+                .unwrap()
+                .timestamp_millis();
+            m.tokens.input = input;
+            m.tokens.output = 0;
+            m
+        };
+        let messages = vec![
+            make(364, 2, "pi", "old", "shared", 1_000),
+            make(364, 2, "codex", "inside", "outside-only", 2_000),
+            make(363, 3, "pi", "inside", "shared", 10),
+            make(362, 3, "pi", "inside", "shared", 20),
+            make(0, 4, "claude", "today", "shared", 5),
+            make(-1, 1, "codex", "future", "future-only", 3_000),
+        ];
+        let usage = DataLoader::new(None)
+            .aggregate_messages_in_window(messages, &GroupBy::ClientProviderModel, window)
+            .unwrap();
+        let mut stats = StatsState::default();
+        assert_eq!(
+            stats.harness_options(&usage),
+            ["pi".into(), "claude".into()].into()
+        );
+        assert_eq!(stats.model_options(&usage), ["inside", "today"]);
+        let scope = stats.scope(&usage);
+        assert_eq!(scope.tokens.total(), 35);
+        assert_eq!(scope.cost, 35.0);
+        assert_eq!(scope.active_days, 3);
+        assert_eq!(scope.max_tokens, 20);
+        assert_eq!(scope.max_cost, 20.0);
+        assert_eq!(
+            scope.favorite_model.as_ref().unwrap().display_name,
+            "inside"
+        );
+        assert_eq!(scope.streaks, (1, 2));
+        assert_eq!(scope.sessions, Some(2));
+        assert_eq!(scope.peak_hour, Some(3));
+        assert_eq!(usage.total_tokens, 6035);
+        stats
+            .selection
+            .borrow_mut()
+            .filters
+            .models
+            .insert("inside".into());
+        assert_eq!(stats.scope(&usage).sessions, Some(1));
+        assert_eq!(stats.scope(&usage).peak_hour, Some(3));
+        stats.selection.borrow_mut().filters.models = ["old".into()].into();
+        let scope = stats.scope(&usage);
+        assert_eq!(scope.tokens.total(), 0);
+        assert_eq!(scope.sessions, Some(0));
+        assert!(scope.favorite_model.is_none());
+        assert_eq!(scope.peak_hour, None);
+    }
+
+    #[test]
+    fn stats_keeps_harness_and_model_under_each_grouping() {
+        let loader = DataLoader::new(None);
+        for group_by in [
+            GroupBy::Model,
+            GroupBy::MachineModel,
+            GroupBy::WorkspaceModel,
+            GroupBy::ClientProviderModel,
+        ] {
+            let usage = loader
+                .aggregate_messages_in_window(
+                    two_machine_messages(),
+                    &group_by,
+                    StatsWindow {
+                        end: NaiveDate::from_ymd_opt(2025, 1, 2).unwrap(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                usage.hourly[0].client_model_tokens["claude"]["claude-sonnet-4-5"],
+                15
+            );
+            assert_eq!(
+                usage.hourly[0].client_model_tokens["pi"]["claude-sonnet-4-5"],
+                15
+            );
+            let stats = &usage.stats_days()[0];
+            assert_eq!(
+                stats
+                    .source_breakdown
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["claude", "pi"]
+            );
+            assert_eq!(
+                stats.source_breakdown["claude"].models["claude-sonnet-4-5"].cost,
+                1.0
+            );
+            assert_eq!(
+                stats.source_breakdown["pi"].models["claude-sonnet-4-5"].cost,
+                2.0
+            );
+        }
+    }
+
+    #[test]
     fn test_period_breakdowns_list_machines_for_machine_model() {
         let loader = DataLoader::new(None).with_minutely_enabled(true);
         let usage = loader
@@ -2940,6 +3222,15 @@ mod tests {
         assert_eq!(sources, vec!["claude", "pi"]);
         let hourly: Vec<&str> = usage.hourly[0].clients.iter().map(String::as_str).collect();
         assert_eq!(hourly, vec!["claude", "pi"]);
+        let hourly = &usage.hourly[0];
+        assert_eq!(hourly.source_breakdown["claude"].cost, 1.0);
+        assert_eq!(hourly.source_breakdown["pi"].cost, 2.0);
+        let attributed_tokens: u64 = hourly
+            .source_breakdown
+            .values()
+            .map(|row| row.tokens.total())
+            .sum();
+        assert_eq!(attributed_tokens, hourly.tokens.total());
         let minutely: Vec<&str> = usage.minutely[0]
             .clients
             .iter()

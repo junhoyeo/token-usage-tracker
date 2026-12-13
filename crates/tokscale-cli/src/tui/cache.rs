@@ -15,8 +15,10 @@ use tokscale_core::{sessions, GroupBy, ModelPerformance};
 use crate::ClientFilter;
 
 use super::data::{
-    aggregate_monthly_from_daily, AgentUsage, ContributionDay, DailyModelInfo, DailySourceInfo,
-    DailyUsage, GraphData, HourlyModelInfo, HourlyUsage, ModelUsage, TokenBreakdown, UsageData,
+    aggregate_monthly_from_daily, build_contribution_graph_for_today, stats_needs_separate_daily,
+    AgentUsage, ContributionDay, DailyModelInfo, DailySourceInfo, DailyUsage, GraphData,
+    HourlyModelInfo, HourlySourceUsage, HourlyUsage, ModelUsage, StatsWindow, TokenBreakdown,
+    UsageData,
 };
 
 /// Cache staleness threshold: 5 minutes (matches TS implementation)
@@ -132,6 +134,8 @@ struct CachedUsageData {
     #[serde(default)]
     agents: Vec<CachedAgentUsage>,
     daily: Vec<CachedDailyUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stats_daily: Option<Vec<CachedDailyUsage>>,
     #[serde(default)]
     hourly: Vec<CachedHourlyUsage>,
     graph: Option<CachedGraphData>,
@@ -246,12 +250,25 @@ struct CachedHourlyModelInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CachedHourlySourceUsage {
+    tokens: CachedTokenBreakdown,
+    cost: f64,
+    message_count: u32,
+    turn_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CachedHourlyUsage {
     datetime: String, // NaiveDateTime as "YYYY-MM-DD HH:MM:SS"
     tokens: CachedTokenBreakdown,
     cost: f64,
     clients: Vec<String>,
     models: Vec<(String, CachedHourlyModelInfo)>,
+    // Both fields are required. Older hourly rows cannot populate the
+    // expanded table or answer client/model filters until the next scan.
+    source_breakdown: BTreeMap<String, CachedHourlySourceUsage>,
+    client_model_tokens: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
     message_count: u32,
     #[serde(default)]
@@ -489,6 +506,22 @@ impl From<&HourlyUsage> for CachedHourlyUsage {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.into()))
                 .collect(),
+            source_breakdown: h
+                .source_breakdown
+                .iter()
+                .map(|(name, source)| {
+                    (
+                        name.clone(),
+                        CachedHourlySourceUsage {
+                            tokens: (&source.tokens).into(),
+                            cost: source.cost,
+                            message_count: source.message_count,
+                            turn_count: source.turn_count,
+                        },
+                    )
+                })
+                .collect(),
+            client_model_tokens: h.client_model_tokens.clone(),
             message_count: h.message_count,
             turn_count: h.turn_count,
         }
@@ -513,6 +546,22 @@ impl TryFrom<CachedHourlyUsage> for HourlyUsage {
                     (key, model_info)
                 })
                 .collect(),
+            source_breakdown: h
+                .source_breakdown
+                .into_iter()
+                .map(|(name, source)| {
+                    (
+                        name,
+                        HourlySourceUsage {
+                            tokens: source.tokens.into(),
+                            cost: source.cost,
+                            message_count: source.message_count,
+                            turn_count: source.turn_count,
+                        },
+                    )
+                })
+                .collect(),
+            client_model_tokens: h.client_model_tokens,
             message_count: h.message_count,
             turn_count: h.turn_count,
         })
@@ -593,20 +642,6 @@ impl From<&ContributionDay> for CachedContributionDay {
     }
 }
 
-impl TryFrom<CachedContributionDay> for ContributionDay {
-    type Error = chrono::ParseError;
-
-    fn try_from(c: CachedContributionDay) -> Result<Self, Self::Error> {
-        use chrono::NaiveDate;
-        Ok(Self {
-            date: NaiveDate::parse_from_str(&c.date, "%Y-%m-%d")?,
-            tokens: c.tokens,
-            cost: c.cost,
-            intensity: c.intensity,
-        })
-    }
-}
-
 impl From<&GraphData> for CachedGraphData {
     fn from(g: &GraphData) -> Self {
         Self {
@@ -623,29 +658,16 @@ impl From<&GraphData> for CachedGraphData {
     }
 }
 
-impl TryFrom<CachedGraphData> for GraphData {
-    type Error = chrono::ParseError;
-
-    fn try_from(g: CachedGraphData) -> Result<Self, Self::Error> {
-        let weeks: Result<Vec<Vec<Option<ContributionDay>>>, _> = g
-            .weeks
-            .into_iter()
-            .map(|week| {
-                week.into_iter()
-                    .map(|day| day.map(|d| d.try_into()).transpose())
-                    .collect()
-            })
-            .collect();
-        Ok(Self { weeks: weeks? })
-    }
-}
-
 impl From<&UsageData> for CachedUsageData {
     fn from(u: &UsageData) -> Self {
         Self {
             models: u.models.iter().map(|m| m.into()).collect(),
             agents: u.agents.iter().map(|a| a.into()).collect(),
             daily: u.daily.iter().map(|d| d.into()).collect(),
+            stats_daily: u
+                .stats_daily
+                .as_ref()
+                .map(|days| days.iter().map(Into::into).collect()),
             hourly: u.hourly.iter().map(|h| h.into()).collect(),
             graph: u.graph.as_ref().map(|g| g.into()),
             total_tokens: u.total_tokens,
@@ -664,14 +686,27 @@ impl TryFrom<CachedUsageData> for UsageData {
         let daily: Result<Vec<DailyUsage>, _> = u.daily.into_iter().map(|d| d.try_into()).collect();
         let hourly: Result<Vec<HourlyUsage>, _> =
             u.hourly.into_iter().map(|h| h.try_into()).collect();
-        let graph: Option<Result<GraphData, _>> = u.graph.map(|g| g.try_into());
         let daily = daily?;
+        // The persisted calendar may come from yesterday or from the older,
+        // Sunday-extended window. Rebuild it from the cached daily aggregates.
+        let stats_window = StatsWindow::default();
+        let graph = (u.graph.is_some() || !daily.is_empty())
+            .then(|| build_contribution_graph_for_today(&daily, stats_window.end));
+        let (current_streak, longest_streak) = stats_window.streaks(&daily);
         let monthly = aggregate_monthly_from_daily(&daily);
 
         Ok(Self {
             models: u.models.into_iter().map(|m| m.into()).collect(),
             agents: normalize_cached_agents(u.agents),
             daily,
+            stats_daily: u
+                .stats_daily
+                .map(|days| {
+                    days.into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<_, _>>()
+                })
+                .transpose()?,
             hourly: hourly?,
             // Minutely data is recomputed on each load (high cardinality,
             // not worth round-tripping through the on-disk cache); the
@@ -689,14 +724,15 @@ impl TryFrom<CachedUsageData> for UsageData {
             // first background refresh after cache hit will populate them.
             projects: Vec::new(),
             sessions_rolled: Vec::new(),
-            graph: graph.transpose()?,
+            graph,
+            stats_window,
             total_tokens: u.total_tokens,
             undated_tokens: u.undated_tokens,
             total_cost: u.total_cost,
             loading: false,
             error: None,
-            current_streak: u.current_streak,
-            longest_streak: u.longest_streak,
+            current_streak,
+            longest_streak,
         })
     }
 }
@@ -861,6 +897,12 @@ fn classify_cached_payload(
     }
 
     if cached_group_by.as_ref() != Some(group_by) {
+        return CacheResult::Miss;
+    }
+
+    // Older caches still contain exact Stats rows for the default grouping.
+    // Other groupings need a fresh load before they can offer harness filters.
+    if stats_needs_separate_daily(group_by) && cached.data.stats_daily.is_none() {
         return CacheResult::Miss;
     }
 
@@ -1083,6 +1125,51 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use std::{env, fs};
     use tempfile::TempDir;
+
+    #[test]
+    fn warm_start_rebuilds_the_calendar_and_streaks_from_dated_usage() {
+        let window = StatsWindow::default();
+        let day = DailyUsage {
+            date: window.end,
+            tokens: TokenBreakdown {
+                input: 10,
+                ..Default::default()
+            },
+            cost: 1.0,
+            source_breakdown: Default::default(),
+            message_count: 1,
+            turn_count: 0,
+        };
+        let previously = window.end - chrono::Duration::days(364);
+        let data = UsageData {
+            graph: Some(build_contribution_graph_for_today(&[], previously)),
+            daily: vec![
+                day.clone(),
+                DailyUsage {
+                    date: previously,
+                    ..day
+                },
+            ],
+            current_streak: 90,
+            longest_streak: 90,
+            ..Default::default()
+        };
+        let restored: UsageData = CachedUsageData::from(&data).try_into().unwrap();
+        assert_eq!(restored.stats_days().len(), 1);
+        assert_eq!((restored.current_streak, restored.longest_streak), (1, 1));
+        let cells: Vec<_> = restored
+            .graph
+            .as_ref()
+            .unwrap()
+            .weeks
+            .iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert_eq!(cells.len(), 364);
+        assert_eq!(cells.last().unwrap().date, restored.stats_window.end);
+        assert_eq!(cells.iter().map(|day| day.tokens).sum::<u64>(), 10);
+    }
 
     /// Redirect `$HOME` **and** the canonical cache dir at a scratch root.
     ///
@@ -2116,7 +2203,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_load_cache_stale_legacy_hourly_models_without_display_fields() {
+    fn hourly_cache_requires_source_and_model_totals_for_warm_start() {
         let temp_dir = TempDir::new().unwrap();
         let _env = CacheEnv::redirect(temp_dir.path());
 
@@ -2126,7 +2213,7 @@ mod tests {
             &cache_path,
             with_current_generation(
                 r#"{
-  "schemaVersion": 5,
+  "schemaVersion": 12,
   "timestamp": 9999999999999,
   "enabledClients": ["claude"],
   "includeSynthetic": false,
@@ -2146,6 +2233,11 @@ mod tests {
       },
       "cost": 1.25,
       "clients": ["claude"],
+      "clientModelTokens": {"claude": {"claude-sonnet-4-5": 15}},
+      "sourceBreakdown": {"claude": {
+        "tokens": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+        "cost": 1.25, "messageCount": 1, "turnCount": 1
+      }},
       "models": [[
         "claude-sonnet-4-5",
         {
@@ -2175,12 +2267,32 @@ mod tests {
 
         let clients = make_filters(&[ClientFilter::Claude], false);
         match load_cache(&clients, &GroupBy::Model, &CacheReportScope::default()) {
-            CacheResult::Fresh(data) | CacheResult::Stale(data) => {
+            CacheResult::Fresh(data) => {
+                assert_eq!(data.hourly[0].source_breakdown["claude"].tokens.total(), 15);
+                assert_eq!(
+                    data.hourly[0].client_model_tokens["claude"]["claude-sonnet-4-5"],
+                    15
+                );
                 let hourly_model = data.hourly[0].models.get("claude-sonnet-4-5").unwrap();
                 assert_eq!(hourly_model.display_name, "claude-sonnet-4-5");
                 assert_eq!(hourly_model.color_key, "claude-sonnet-4-5");
             }
             other => panic!("expected cache data, got {:?}", other_variant_name(&other)),
+        }
+        let complete: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        for field in ["sourceBreakdown", "clientModelTokens"] {
+            let mut incomplete = complete.clone();
+            incomplete["data"]["hourly"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            fs::write(&cache_path, incomplete.to_string()).unwrap();
+            assert!(matches!(
+                load_cache(&clients, &GroupBy::Model, &CacheReportScope::default()),
+                CacheResult::Miss
+            ));
         }
     }
 

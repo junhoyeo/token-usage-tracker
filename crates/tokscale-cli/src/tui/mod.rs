@@ -13,6 +13,7 @@ mod keymap;
 pub(crate) mod privacy;
 pub mod remote;
 pub mod settings;
+mod stats;
 mod themes;
 pub(crate) mod ui;
 
