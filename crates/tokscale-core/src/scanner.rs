@@ -1015,6 +1015,46 @@ fn join_native_path(root: &std::path::Path, relative: &str) -> std::path::PathBu
     path
 }
 
+/// Additional conversation-database roots of Antigravity IDE/desktop extension installs.
+///
+/// Stable and Insiders builds use sibling application directories beneath the
+/// Gemini home. The client definition already scans the stable root under
+/// `<home>/.gemini`; add the Insiders sibling there, plus both app roots under
+/// a distinct `GEMINI_CLI_HOME`. Explicit `--home` scans disable that override,
+/// and canonical Gemini homes are deduplicated before roots are expanded.
+fn additional_antigravity_extension_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let default_gemini_home = join_native_path(Path::new(home_dir), ".gemini");
+    let mut roots = vec![default_gemini_home
+        .join("antigravity-insiders")
+        .join("conversations")];
+
+    if use_env_roots {
+        let env_gemini_home = PathBuf::from(
+            PathRoot::EnvVar {
+                var: "GEMINI_CLI_HOME",
+                fallback_relative: ".gemini",
+            }
+            .resolve_with_env_strategy(home_dir, use_env_roots),
+        );
+        let default_key = std::fs::canonicalize(&default_gemini_home)
+            .unwrap_or_else(|_| default_gemini_home.clone());
+        let env_key =
+            std::fs::canonicalize(&env_gemini_home).unwrap_or_else(|_| env_gemini_home.clone());
+        if env_key != default_key {
+            roots.extend(
+                ["antigravity", "antigravity-insiders"]
+                    .into_iter()
+                    .map(|app_dir| env_gemini_home.join(app_dir).join("conversations")),
+            );
+        }
+    }
+
+    roots
+}
+
 /// Discover Antigravity CLI conversations held in T3 Code's isolated
 /// per-provider homes.
 ///
@@ -1022,8 +1062,21 @@ fn join_native_path(root: &std::path::Path, relative: &str) -> std::path::PathBu
 /// differently named providers with their own roots. Restrict discovery to the
 /// single provider-home level and its known conversations directory, rather
 /// than recursing through the much larger brain/transcript trees underneath.
-fn discover_t3_antigravity_cli_conversation_roots(home_dir: &str) -> Vec<PathBuf> {
-    let providers_dir = join_native_path(Path::new(home_dir), ".t3/userdata/providers/antigravity");
+fn discover_t3_antigravity_cli_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let t3_home = if use_env_roots {
+        std::env::var("T3CODE_HOME")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(|value| expand_tilde_path_with_home(&value, home_dir))
+            .unwrap_or_else(|| PathBuf::from(home_dir).join(".t3"))
+    } else {
+        PathBuf::from(home_dir).join(".t3")
+    };
+    let providers_dir = join_native_path(&t3_home, "userdata/providers/antigravity");
     let Ok(providers) = std::fs::read_dir(providers_dir) else {
         return Vec::new();
     };
@@ -1090,10 +1143,18 @@ pub fn built_in_extra_scan_paths_for(
 
     if enabled.contains(&ClientId::AntigravityCli) {
         paths.extend(
-            discover_t3_antigravity_cli_conversation_roots(home_dir)
+            discover_t3_antigravity_cli_conversation_roots(home_dir, use_env_roots)
                 .into_iter()
                 .chain(orca_conversation_roots(home_dir, use_env_roots))
                 .map(|path| (ClientId::AntigravityCli, path)),
+        );
+    }
+
+    if enabled.contains(&ClientId::AntigravityExtension) {
+        paths.extend(
+            additional_antigravity_extension_conversation_roots(home_dir, use_env_roots)
+                .into_iter()
+                .map(|path| (ClientId::AntigravityExtension, path)),
         );
     }
 
@@ -6544,6 +6605,166 @@ mod tests {
         assert_eq!(hermes_only.hermes_db_paths(), vec![profile_db]);
     }
 
+    fn setup_t3_antigravity_profile(t3_home: &Path, profile: &str) -> PathBuf {
+        let conversations = join_native_path(
+            t3_home,
+            &format!("userdata/providers/antigravity/{profile}/antigravity-acp/conversations"),
+        );
+        fs::create_dir_all(&conversations).unwrap();
+        conversations
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_scans_stable_and_insiders_conversations() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        env.remove("GEMINI_CLI_HOME");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let stable = home.join(".gemini/antigravity/conversations");
+        let insiders = home.join(".gemini/antigravity-insiders/conversations");
+        fs::create_dir_all(&stable).unwrap();
+        fs::create_dir_all(&insiders).unwrap();
+
+        let stable_db = stable.join("stable.db");
+        let insiders_db = insiders.join("insiders.db");
+        File::create(&stable_db).unwrap();
+        File::create(&insiders_db).unwrap();
+        for name in ["stable.db-wal", "stable.db-shm", "legacy.pb"] {
+            File::create(stable.join(name)).unwrap();
+        }
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["antigravity-extension".to_string()],
+            true,
+        );
+        let mut found = result.get(ClientId::AntigravityExtension).clone();
+        found.sort_unstable();
+        let mut expected = vec![stable_db, insiders_db];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_gemini_cli_home_adds_roots_and_home_isolation() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let env_gemini_home = dir.path().join("env-gemini");
+        env.set("GEMINI_CLI_HOME", &env_gemini_home);
+
+        let mut default_dbs = Vec::new();
+        let mut env_dbs = Vec::new();
+        for app_dir in ["antigravity", "antigravity-insiders"] {
+            let default_root = home.join(".gemini").join(app_dir).join("conversations");
+            let env_root = env_gemini_home.join(app_dir).join("conversations");
+            fs::create_dir_all(&default_root).unwrap();
+            fs::create_dir_all(&env_root).unwrap();
+            let default_db = default_root.join("default.db");
+            let env_db = env_root.join("env.db");
+            File::create(&default_db).unwrap();
+            File::create(&env_db).unwrap();
+            default_dbs.push(default_db);
+            env_dbs.push(env_db);
+        }
+
+        let scan = |use_env_roots| {
+            let result = scan_all_clients_with_env_strategy(
+                home.to_str().unwrap(),
+                &["antigravity-extension".to_string()],
+                use_env_roots,
+            );
+            let mut found = result.get(ClientId::AntigravityExtension).clone();
+            found.sort_unstable();
+            found
+        };
+
+        let mut all_dbs = default_dbs.clone();
+        all_dbs.extend(env_dbs);
+        all_dbs.sort_unstable();
+        assert_eq!(scan(true), all_dbs);
+
+        default_dbs.sort_unstable();
+        assert_eq!(
+            scan(false),
+            default_dbs,
+            "an explicit --home must ignore GEMINI_CLI_HOME"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_deduplicates_gemini_cli_home_default_overlap() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        env.set("GEMINI_CLI_HOME", home.join(".gemini"));
+
+        let stable_db = home.join(".gemini/antigravity/conversations/stable.db");
+        let insiders_db = home.join(".gemini/antigravity-insiders/conversations/insiders.db");
+        fs::create_dir_all(stable_db.parent().unwrap()).unwrap();
+        fs::create_dir_all(insiders_db.parent().unwrap()).unwrap();
+        File::create(&stable_db).unwrap();
+        File::create(&insiders_db).unwrap();
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["antigravity-extension".to_string()],
+            true,
+        );
+        let mut found = result.get(ClientId::AntigravityExtension).clone();
+        found.sort_unstable();
+        let mut expected = vec![stable_db, insiders_db];
+        expected.sort_unstable();
+        assert_eq!(found, expected, "overlapping Gemini homes must scan once");
+    }
+
+    #[test]
+    #[serial]
+    fn test_t3_antigravity_home_env_override_blank_tilde_and_home_isolation() {
+        let home = TempDir::new().unwrap();
+        let custom = TempDir::new().unwrap();
+        let custom_profile = setup_t3_antigravity_profile(custom.path(), "profile-a");
+        let home_profile = setup_t3_antigravity_profile(&home.path().join(".t3"), "profile-b");
+        let mut env = EnvGuard::capture(&["T3CODE_HOME"]);
+        env.set("T3CODE_HOME", custom.path());
+        let enabled = HashSet::from([ClientId::AntigravityCli]);
+
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+            vec![(ClientId::AntigravityCli, custom_profile)],
+            "T3CODE_HOME must relocate the provider root when env roots are enabled"
+        );
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, false),
+            vec![(ClientId::AntigravityCli, home_profile.clone())],
+            "an explicit --home must resolve T3 roots against it and ignore T3CODE_HOME"
+        );
+
+        for value in ["", "   "] {
+            env.set("T3CODE_HOME", value);
+            assert_eq!(
+                built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+                vec![(ClientId::AntigravityCli, home_profile.clone())],
+                "blank T3CODE_HOME ({value:?}) must fall back to <home>/.t3"
+            );
+        }
+
+        let tilde_profile =
+            setup_t3_antigravity_profile(&home.path().join("custom-t3"), "profile-c");
+        env.set("T3CODE_HOME", "~/custom-t3");
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+            vec![(ClientId::AntigravityCli, tilde_profile)],
+            "T3CODE_HOME must expand ~ against the scan home"
+        );
+    }
+
     #[test]
     #[serial]
     fn orca_discovery_respects_home_scope_and_skips_non_conversation_data() {
@@ -6608,8 +6829,9 @@ mod tests {
     #[test]
     #[serial]
     fn test_scan_all_clients_with_scanner_settings_discovers_t3_antigravity_conversation_roots() {
-        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME", "T3CODE_HOME"]);
         env.remove("TOKSCALE_EXTRA_DIRS");
+        env.remove("T3CODE_HOME");
         let dir = TempDir::new().unwrap();
         let home = dir.path();
         env.set("GEMINI_CLI_HOME", home.join(".gemini"));
