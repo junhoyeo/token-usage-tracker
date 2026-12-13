@@ -986,9 +986,8 @@ define_clients!(
     },
     // MiniMax Code exposes authoritative per-call usage through
     // `mcode exec --output-format stream-json`. Tokscale captures those
-    // streams under its own headless root instead of scanning MiniMax Code's
-    // shared Desktop/Runtime session store, where the originating surface is
-    // not distinguishable.
+    // streams by default. Shared Desktop/CLI history is opt-in through a
+    // v2/sessions extra root because it lacks a marker for the originating surface.
     Mcode = 47 => {
         id: "mcode",
         display: "MiniMax Code",

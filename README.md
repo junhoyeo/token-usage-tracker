@@ -115,7 +115,7 @@
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/) (Auggie CLI) | `~/.augment/sessions/*.json` |
 | <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | Re-attributed from other sources via `hf:` model prefix or `synthetic` provider (+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`) |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd` (or `session.jsonl` when written uncompressed, plus versioned `session.v<N>.jsonl[.zstd]` spellings; override via `DSH_HOME`) |
-| <img width="48px" src="https://github.com/MiniMax-AI.png" alt="MiniMax Code" /> | [MiniMax Code](https://github.com/MiniMax-AI) | `~/.config/tokscale/headless/mcode/*.jsonl` (headless capture of `mcode exec --output-format stream-json`; override via `TOKSCALE_HEADLESS_DIR`) |
+| <img width="48px" src="https://github.com/MiniMax-AI.png" alt="MiniMax Code" /> | [MiniMax Code](https://github.com/MiniMax-AI) | `~/.config/tokscale/headless/mcode/*.jsonl` (headless capture of `mcode exec --output-format stream-json`; override via `TOKSCALE_HEADLESS_DIR`), [optional shared runtime history](#minimax-code-runtime-history) |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/<sessionId>/usage-v2.json` (per-session aggregates) |
 | <img width="48px" src="https://github.com/meta-models.png" alt="Muse Code" /> | [Muse Code](https://dev.meta.ai/docs/muse-code) | `~/.local/share/muse/sessions/**/session.jsonl` (same XDG-style path on Windows; subagent transcripts under `subagent/<uuid>/` included) |
 | <img width="48px" src=".github/assets/client-aside.png" alt="Aside" /> | [Aside](https://asidehq.com) | `~/.aside/u/<account>/sessions/<session>/messages.jsonl` |
@@ -1185,7 +1185,7 @@ export TOKSCALE_HEADLESS_DIR="$HOME/my-custom-logs"
 | **Codex CLI** | `codex exec --json "implement feature" > ~/.config/tokscale/headless/codex/ci-run.jsonl` |
 | **MiniMax Code** | `mcode exec --output-format stream-json "implement feature" > ~/.config/tokscale/headless/mcode/ci-run.jsonl` |
 
-MiniMax Code usage is counted only when the final `exec.result` includes `model.providerId` and `model.modelId`. Partial captures and older MiniMax Code releases that omit this identity are skipped instead of being priced against a guessed model.
+MiniMax Code headless usage is counted only when the final `exec.result` includes `model.providerId` and `model.modelId`. Partial captures and older MiniMax Code releases that omit this identity are skipped instead of being priced against a guessed model.
 
 **Diagnostics:**
 
@@ -1211,6 +1211,26 @@ tokscale sources --json
 ```
 
 > **Note**: Headless capture is supported for Codex CLI and MiniMax Code. If you run either CLI directly, redirect stdout to its matching headless directory as shown above.
+
+### MiniMax Code runtime history
+
+By default, Tokscale reads MiniMax Code headless captures. To also count interactive CLI, TUI and Desktop calls, add the absolute path to your runtime's `v2/sessions` directory under `scanner.extraScanPaths.mcode` in [settings.json](#configuration). For a relocated store, use its actual location.
+
+```json
+{
+  "scanner": {
+    "extraScanPaths": {
+      "mcode": ["/Users/alice/.minimax/v2/sessions"]
+    }
+  }
+}
+```
+
+All surfaces share the `mcode` client. The runtime does not label the originating app. The extra history contributes to reports and to submissions that include `mcode`. Remove the path to return to headless-only scans. This has no effect on previously submitted totals.
+
+Tokscale uses the model, provider, timestamp and four usage buckets on each assistant call. It follows the active history's snapshot chain and skips an inconsistent session until a later scan. A legacy `snapshot.json` is used only when active history is absent. Ledger-only events and unreachable snapshots are excluded.
+
+When a capture and a session share a turn ID, matching bucket totals let Tokscale keep individual calls and mark them as headless. If any bucket differs, the capture wins for that turn. Legacy calls without turn IDs are skipped when the same session has a capture.
 
 ## Frontend Visualization
 
@@ -1664,7 +1684,7 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Devin Cloud | `~/.config/tokscale/devin-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/devin-cloud-cache/`) | `%APPDATA%\tokscale\devin-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\devin-cloud-cache\`) | API sync via `tokscale devin-cloud login` and `tokscale devin-cloud sync` (reports refresh it automatically). Enter the key at the hidden prompt or set `DEVIN_API_KEY` before login. Devin Cloud sessions leave no local token record; Tokscale queries Devin's documented Analytics API with a service-user key that has the `Use Local Analytics API` permission and imports rows grouped by UTC day, session, and model. Exact token rows are available only when the team's billing strategy exposes them (`DOLLARS`/granular token billing); ACU or credit rows are cached but not converted into tokens. Cloud rows are ignored for a session already represented by authoritative Devin CLI/Desktop logs. Use `tokscale devin-cloud login --user <email>` in a multi-member team to count only your own usage. |
 | Factory Cloud | `~/.config/tokscale/factory-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/factory-cloud-cache/`) | `%APPDATA%\tokscale\factory-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\factory-cloud-cache\`) | API sync via `tokscale factory-cloud login` and `tokscale factory-cloud sync`; the key must belong to an Enterprise Manager or Owner with Analytics access. Factory exposes raw model tokens only for BYOK usage; managed-inference Factory Standard Credits are billing units and are not converted into tokens. Rows are UTC day/model aggregates rather than sessions, so counting the same BYOK usage through both `droid` and `factory-cloud` would double-count it. Factory Cloud rows appear in local reports and the TUI but are excluded from default submissions; pass `--client factory-cloud` to `tokscale submit` explicitly to submit them |
 | Empryo | `~/.empryo/usage/` | `%USERPROFILE%\.empryo\usage\` | Reads Empryo's own append-only `usage-<YYYY-MM>.jsonl` ledger, which records every model request — main turns, subagent runs, and internal lanes such as the session namer — with its model, provider, token buckets, duration and the cost Empryo recorded. The ledger's `input` is a cache-inclusive prompt total, so cached tokens are split out instead of counted twice. Session transcripts under `~/.empryo/sessions/` are not parsed: they record usage without a model identity |
-| MiniMax Code | `~/.config/tokscale/headless/mcode/` | `%APPDATA%\tokscale\headless\mcode\` | Headless capture only; Tokscale reads its own capture directory rather than MiniMax Code's shared Desktop/Runtime store, which does not identify the originating surface. Override the root with `TOKSCALE_HEADLESS_DIR` |
+| MiniMax Code | `~/.config/tokscale/headless/mcode/` | `%APPDATA%\tokscale\headless\mcode\` | Override the headless root with `TOKSCALE_HEADLESS_DIR`. Add [shared runtime history](#minimax-code-runtime-history) explicitly with `scanner.extraScanPaths.mcode` |
 
 > **Devin Desktop agent support**: Local usage parsing works for ACP-connected agents (e.g. Cascade/Windsurf, claude-code, opencode) that emit token `usage_update` events in `User/acp-messages/*.db` or legacy `User/acp-events/*.ndjson` stores. The default **devin-cloud** agent only emits ACU-only events without local token counts, so use `tokscale devin-cloud login` + `tokscale devin-cloud sync` to import exact token rows when the Devin team's Analytics API exposes them.
 

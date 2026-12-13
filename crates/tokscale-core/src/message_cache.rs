@@ -1004,6 +1004,18 @@ impl SourceFingerprint {
         Self::check_path_with_related_mode(path, related_paths, cached, mode)
     }
 
+    pub(crate) fn check_mcode_path(
+        path: &Path,
+        cached: Option<&Self>,
+    ) -> Option<FingerprintStatus> {
+        use crate::sessions::mcode::runtime;
+        if !runtime::is_manifest(path) {
+            return Self::check_path_samples_only(path, cached);
+        }
+        let related = runtime::related_files(path)?;
+        Self::check_path_with_related_mode(path, related, cached, ContentHashMode::SamplesOnly)
+    }
+
     fn check_path_with_related<I>(
         path: &Path,
         related_paths: I,
@@ -2567,7 +2579,7 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Augment => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         ClientId::CherryStudio => 2,
-        ClientId::Mcode => 1,
+        ClientId::Mcode => 2,
         ClientId::LmStudio => 1,
         // v1->v2: split cache-inclusive Hindsight input before pricing. Unchanged
         // monthly ledgers must not replay the old double-counted buckets.

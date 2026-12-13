@@ -4185,15 +4185,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    parse_cached_lane_deduped(
+    // Cache source rows independently. A capture can appear or disappear
+    // without changing any of the files in its corresponding runtime session.
+    let mut mcode = Vec::new();
+    parse_cached_lane_deduped_with_fingerprint(
         &scan_result,
         &mut source_cache,
         pricing,
-        &mut all_messages,
+        &mut mcode,
         &machine_labeler,
         ClientId::Mcode,
+        |_| true,
+        message_cache::SourceFingerprint::check_mcode_path,
         sessions::mcode::parse_mcode_file,
     );
+    all_messages.extend(sessions::mcode::runtime::reconcile(mcode));
 
     parse_cached_lane(
         &scan_result,
@@ -9071,9 +9077,12 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .flat_map(|path| sessions::mcode::parse_mcode_file(path))
         .collect();
     let mut mcode_seen = HashSet::new();
-    let mcode_msgs: Vec<ParsedMessage> = mcode_raw
+    let mcode = mcode_raw
         .into_iter()
         .filter(|message| should_keep_deduped_message(&mut mcode_seen, message))
+        .collect();
+    let mcode_msgs: Vec<ParsedMessage> = sessions::mcode::runtime::reconcile(mcode)
+        .into_iter()
         .map(|message| unified_to_parsed(&message))
         .collect();
     let mcode_count = summed_parsed_message_count(&mcode_msgs);

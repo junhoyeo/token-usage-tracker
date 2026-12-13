@@ -547,6 +547,10 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
         return Vec::new();
     }
 
+    if pattern == "mcode-runtime" {
+        return crate::sessions::mcode::runtime::manifests(Path::new(root));
+    }
+
     // #1153: `~/.config/Code/logs` can hold tens of thousands of entries
     // (34,598 measured) from many extensions. The `codebuddy-extension-log`
     // pattern only cares about `Tencent-Cloud.coding-copilot`, and every
@@ -2673,7 +2677,16 @@ fn scan_all_clients_with_env_strategy_inner(
 
     for (client_id, path) in extra_scan_paths_for(scanner_settings, &enabled_with_lookups) {
         warn_if_escapes_home(Path::new(home_dir), client_id, &path);
-        if client_id == ClientId::Proma {
+        if client_id == ClientId::Mcode && path.ends_with("v2/sessions") {
+            // Only an explicit runtime root opts in. Other paths still hold captures.
+            push_unique_scan_task_with_pattern(
+                &mut tasks,
+                &mut seen_scan_roots,
+                client_id,
+                path,
+                "mcode-runtime",
+            );
+        } else if client_id == ClientId::Proma {
             for root in crate::sessions::proma::session_roots(&path) {
                 push_unique_scan_task(&mut tasks, &mut seen_scan_roots, client_id, root);
             }
