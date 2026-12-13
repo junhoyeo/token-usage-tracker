@@ -14295,6 +14295,7 @@ mod tests {
             ("openai/gpt-5.4(high)", "gpt-5.4"),
             ("x-ai/grok-4.7", "grok-4.7"),
             ("Google/Gemini-3.8-Flash", "gemini-3.8-flash"),
+            ("nodecode/nodecode-cyber-v1", "nodecode-cyber-v1"),
         ] {
             assert_eq!(normalize_syntactic(raw), canonical, "{raw}");
         }
@@ -14313,6 +14314,8 @@ mod tests {
             // reseller or nested path
             "openrouter/anthropic/claude-opus-5-5",
             "anthropic/claude/opus-5-5",
+            "nodecode/cyber-v1",
+            "nano-gpt/nodecode/cyber-v1",
             // nothing after the prefix
             "anthropic/",
         ] {
@@ -14330,6 +14333,7 @@ mod tests {
             "google/ungeminied-1",
             "xai/ungrokked",
             "anthropic/preclaude-3",
+            "nodecode/prenodecoded",
         ] {
             assert_eq!(normalize_syntactic(raw), raw, "{raw}");
         }

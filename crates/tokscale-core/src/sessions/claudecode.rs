@@ -3488,6 +3488,21 @@ mod tests {
     }
 
     #[test]
+    fn test_nodecode_model_infers_nodecode_provider_over_default_anthropic_hint() {
+        let content = r#"{"type":"assistant","timestamp":"2026-12-10T09:00:00.000Z","message":{"model":"nodecode-cyber-v1","usage":{"input_tokens":100,"output_tokens":10}}}
+{"type":"assistant","provider":"anthropic","timestamp":"2026-12-10T09:00:01.000Z","message":{"model":"nodecode-cyber-v1","usage":{"input_tokens":200,"output_tokens":20}}}"#;
+
+        let file = create_test_file(content);
+        let messages = parse_claude_file(file.path());
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].model_id, "nodecode-cyber-v1");
+        assert_eq!(messages[0].provider_id, "nodecode");
+        assert_eq!(messages[1].model_id, "nodecode-cyber-v1");
+        assert_eq!(messages[1].provider_id, "nodecode");
+    }
+
+    #[test]
     fn test_multi_provider_models_preserve_reseller_provider_hint() {
         let content = r#"{"type":"assistant","timestamp":"2026-02-18T10:00:00.000Z","message":{"provider":"openrouter/anthropic","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":10}}}"#;
 
