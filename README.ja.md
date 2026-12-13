@@ -88,7 +88,7 @@
 | <img width="48px" src=".github/assets/client-crush.png" alt="Crush" /> | [Crush](https://crush.ai/) | `$XDG_DATA_HOME/crush/projects.json`（プロジェクトレジストリ。フォールバック: `~/.local/share/crush/projects.json`） |
 | <img width="48px" src=".github/assets/client-goose.png" alt="Goose" /> | [Goose](https://github.com/aaif-goose/goose) | `~/.local/share/goose/sessions/sessions.db` / `%APPDATA%\Block\goose\data\sessions\sessions.db` (+ macOS Application Support、レガシー Block/goose パス; `GOOSE_PATH_ROOT` でオーバーライド可能) |
 | <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity" /> | [Google Antigravity](https://antigravity.google/) | `tokscale antigravity sync` で `~/.config/tokscale/antigravity-cache/sessions/*.jsonl` にキャッシュ（ローカル言語サーバ RPC を使用） |
-| <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity CLI" /> | [Antigravity CLI](https://antigravity.google/) | `~/.gemini/antigravity-cli/conversations/*.db`（Gemini ホームは `GEMINI_CLI_HOME` でオーバーライド可能；ローカル SQLite を直接読み取るため `antigravity sync` は不要） |
+| <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity CLI" /> | [Antigravity CLI](https://antigravity.google/) | `~/.gemini/antigravity-cli/conversations/*.db`（Gemini ホームは `GEMINI_CLI_HOME` でオーバーライド可能；ローカル SQLite を直接読み取るため `antigravity sync` は不要）<br>Orca のエージェント別ホーム — Linux `$XDG_CONFIG_HOME/orca/agy-sessions/*/conversations/*.db` または `~/.config/orca/agy-sessions/*/conversations/*.db`<br>macOS `~/Library/Application Support/orca/agy-sessions/*/conversations/*.db`<br>Windows `%APPDATA%\orca\agy-sessions\*\conversations\*.db` または `~/AppData/Roaming/orca/agy-sessions/*/conversations/*.db`<br>Orca が会話をコピーした場合、共通の使用量は一度だけ集計し、どちらのコピーに追加された呼び出しも集計します。`--home` の指定時は Orca の検索に `$XDG_CONFIG_HOME` と `%APPDATA%` を使用しません。 |
 | <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity IDE Extension" /> | [Antigravity IDE Extension](https://www.antigravity.google/docs/ide/extensions/) | `~/.gemini/antigravity/conversations/*.db`（ローカル SQLite を直接読み取り） |
 | <img width="48px" src=".github/assets/client-trae.png" alt="Trae" /> | [Trae IDE](https://www.trae.ai/) / [Trae Solo](https://www.trae.ai/solo)（国際版） | `tokscale trae sync` で `~/.config/tokscale/trae-cache/sessions/*.json` にキャッシュ（公式 API のアカウント単位使用量） |
 | <img width="48px" src="https://github.com/warpdotdev.png" alt="Warp" /> | [Warp](https://www.warp.dev/) / Oz | `tokscale warp sync` で `~/.config/tokscale/warp-cache/usage.json` にキャッシュ（集計リクエスト数と使用金額のみ。トークントランスクリプトは含まない） |
@@ -914,16 +914,16 @@ TUI では **Usage** タブに移動するとサブスクリプションデー�
 |----------|-------------|---------|-------|
 | **Claude** | OAuth（資格情報ファイルまたは macOS Keychain） | Session（5時間）、Weekly、モデル別クォータ | `claude` を実行してログイン |
 | **Codex**（OpenAI） | OAuth（Codex 認証、保存済み Tokscale アカウント、または OpenCode の `$XDG_DATA_HOME/opencode/auth.json`） | Session、Weekly クォータ | `[Add Codex]`、`codex`、`tokscale codex import --name work`、または OpenCode で OpenAI の ChatGPT Plus/Pro に接続 |
-| **Z.ai** | API キー（環境変数） | トークン上限、Web 検索 | `ZAI_API_KEY` または `GLM_API_KEY` を設定 |
+| **Z.ai** | API キー（環境変数） | トークン上限、Web 検索 | `ZAI_API_KEY` または `GLM_API_KEY` を設定（`ZAI_API_REGION=cn` または `GLM_API_REGION=cn` で `open.bigmodel.cn` を使用） |
 | **Amp** | API キー（`~/.local/share/amp/secrets.json`） | 無料枠残高、クレジット | `amp` を実行してログイン |
 | **GitHub Copilot** | GitHub トークン（keychain または `~/.config/gh/hosts.yml`） | プレミアムインタラクション、チャットクォータ | `gh auth login` を実行 |
 | **Devin** | Devin CLI 資格情報または personal access token | Daily/Weekly セルフサービスクォータ | `devin auth login` を実行するか、Settings → Devin API → PATs → Create token で PAT を作成して `DEVIN_API_KEY` または `DEVIN_WINDSURF_API_KEY` を設定 |
 | **Factory** | API キーまたは Bearer トークン（`FACTORY_API_KEY` / `FACTORY_BEARER_TOKEN`）; 環境変数がなければレガシーな Droid `~/.factory/auth.json` も検出します | Standard/Core の5時間、Weekly、Monthly レート制限ウィンドウ | Factory Settings → API keys でキーを作成し、`FACTORY_API_KEY` または `FACTORY_BEARER_TOKEN` を設定 |
 | **Grok Build** | OAuth（`~/.grok/auth.json`） | クレジット、サブスクリプションプラン | `grok login` を実行 |
 | **Kimi** | OAuth（`~/.kimi/credentials/kimi-code.json`） | Session、Weekly クォータ | `kimi` を実行してログイン |
-| **MiniMax** | API キー（環境変数） | モデルごとのプロンプトクォータ | `MINIMAX_API_KEY` または `MINIMAX_API_TOKEN` を設定 |
+| **MiniMax** | API キー（環境変数） | モデルごとのプロンプトクォータ | `MINIMAX_API_KEY` または `MINIMAX_API_TOKEN` を設定（`MINIMAX_API_REGION=cn` で `api.minimaxi.com` を使用） |
 | **MiniMax Token Plan** | API キー（環境変数） | 期間 + 週間の残量パーセントクォータ（リージョン別: CN minimaxi.com + Global minimax.io） | `MINIMAX_TOKEN_PLAN_CN_KEY` および/または `MINIMAX_TOKEN_PLAN_GLOBAL_KEY` を設定 |
-| **OpenCode Go** | API キー（`~/.local/share/opencode/auth.json` または環境変数） | Rolling、Weekly、Monthly クォータ | OpenCode で `/connect` を実行、または `OPENCODE_API_KEY` を設定 |
+| **OpenCode Go** | OpenCode v2 セッション（`$XDG_DATA_HOME/opencode/opencode.db`、既定値 `~/.local/share/opencode/opencode.db` を読み取り専用で参照）、次に`$XDG_DATA_HOME/opencode/auth.json`（既定値 `~/.local/share/opencode/auth.json`） または環境変数の API キー | Rolling、Weekly、Monthly クォータ | OpenCode で `/connect` を実行、または `OPENCODE_API_KEY` を設定 |
 | **Sakana**（Fugu） | セッションクッキー（環境変数またはファイル） — 課金コンソールの HTML スクレイプ、公開 API なし | 5時間、Weekly クォータウィンドウ（プランティアと月額料金をメタデータとして） | `SAKANA_SESSION_COOKIE` を設定（[docs/providers/sakana.md](docs/providers/sakana.md) を参照） |
 
 プロバイダーは自動検出されます — 有効な資格情報を持つものだけが表示されます。プロバイダーが表示されない場合は、ログイン済みか、必要な環境変数が設定されているか確認してください。
@@ -1752,6 +1752,8 @@ Claude の [`--teleport <session-id>`](https://code.claude.com/docs/en/claude-co
 
 **クラウドタスク:** Tokscale は Codex cloud (`chatgpt.com/codex`) のタスク履歴を自動取得しません。ローカルの rollout がないタスクは、ローカル合計、レポート、エクスポート、送信、リーダーボードに含まれません。`tokscale codex activity` または `tokscale codex activity --json` を実行すると、インストール済み Codex app-server の現在の認証で、取得時刻付きのアカウント活動スナップショットを確認できます。この取得は明示的に実行した場合のみ行われ、`tokscale clients` はローカルの収集範囲だけを案内します。
 
+現在のワークスペースで特定のスレッドの使用量を確認するには、`tokscale codex activity --thread <UUID>` を実行します。ローカルの rollout では、`session_meta` レコードの `payload.id` を参照してください。クラウドタスクの URL や `task_…` ID は使用できません。`--json` を付けると、Codex が返したモデル、推論強度、速度、トークン数が `codexThreadActivity.groups` に表示されます。欠損値は `null` のままです。Codex のバージョンやプランがスレッドごとのトークン数を提供しない場合、ステータスは `unavailable` になります。実行場所やトークンの使用日時は特定できないため、集計や送信には含まれません。
+
 アカウント活動にはこの端末に保持された rollout 以外の使用量が含まれる場合がありますが、トークンの計算方法と日付の境界がローカル解析と同じとは保証されていません。アカウント値からローカル合計を引いてもクラウド使用量にはなりません。他の端末、アカウントの違い、欠落したローカル履歴も差の原因になります。スナップショットはローカル合計、レポート、エクスポート、送信、リーダーボードから分離され、費用は取得不可 (`N/A`) と表示されます。
 
 ### Copilot CLI
@@ -2100,7 +2102,7 @@ Muse Spark モデルはアップストリームのデータセットから価格
 
 場所: `~/.vibe/logs/session/<prefix>_<YYYYMMDD_HHMMSS>_<short-id>/meta.json`（macOS、Linux、Windows すべて同じ `~/.vibe` ルート。Vibe は XDG や `%APPDATA%` のパスを使いません。ルートは `VIBE_HOME`、セッションディレクトリは `session_logging.save_dir` で変更可能）
 
-Vibe はセッションごとにディレクトリを作成し、`meta.json` と `messages.jsonl` の会話記録を保存します。使用量はセッション単位です。会話記録にはメッセージ単位のモデル、タイムスタンプ、トークン数が含まれないため、Tokscale は `meta.json` の累積 `stats` ブロック（`session_prompt_tokens`、`session_completion_tokens`、`session_cached_tokens`）のみを読み取り、会話内容は読み取りません。`session_cached_tokens` は `session_prompt_tokens` に加算される値ではなくその*内数*であるため、価格計算の前にキャッシュ読み取りを入力トークンから分離します（Vibe 自身のコスト表示と同じ計算です）。したがってセッションあたり 1 件のメッセージがこの形式で表現できる最小単位であり、`steps` がメッセージ数、`end_time`（ISO-8601、無い場合は `start_time`）がタイムスタンプになります。2.0 より前のセッションは同じフィールドを `metadata` キーの下に置いたフラットな `<prefix>_*.json` で保存しており、この形式も引き続き読み取ります。
+Vibe はセッションごとにディレクトリを作成し、`meta.json` と `messages.jsonl` の会話記録を保存します。使用量はセッション単位です。会話記録にはメッセージ単位のモデル、タイムスタンプ、トークン数が含まれないため、Tokscale は `meta.json` の累積 `stats` ブロック（`session_prompt_tokens`、`session_completion_tokens`、`session_cached_tokens`）のみを読み取り、会話内容は読み取りません。`session_cached_tokens` は `session_prompt_tokens` に加算される値ではなくその*内数*であるため、価格計算の前にキャッシュ読み取りを入力トークンから分離します（Vibe 自身のコスト表示と同じ計算です）。したがってセッションあたり 1 件のメッセージがこの形式で表現できる最小単位であり、`steps` がメッセージ数、`start_time`（ISO-8601、無い場合は `end_time`）がタイムスタンプになります。旧セッションを再開すると `end_time` が更新されるため、`start_time` を優先します（更新のたびにセッションの累積使用量が再開日に移動し、日次合計が遡って書き換わるのを避けるためです）。2.0 より前のセッションは同じフィールドを `metadata` キーの下に置いたフラットな `<prefix>_*.json` で保存しており、この形式も引き続き読み取ります。
 
 モデルは `meta.json` の `config.active_model`（セッションに固定されたエイリアス）から取得します。一度も固定されていないセッションは空文字列を記録しますが、これは Vibe が文書化している「設定された既定値に従う」センチネルです。そのため Tokscale は空のモデルとして集計せず、セッション自身の `config.models` テーブル、次に Mistral が公開している既定エイリアスから解決します。エイリアス（`mistral-medium-3.5`）は実際の送信 ID ではありません。Vibe は公開価格データセットに存在しない CLI 専用エンドポイント名（`mistral-vibe-cli-latest`）を送信するため、価格はエイリアスで解決します。ワークスペースラベルは `environment.working_directory`、無い場合は `origin_directory` から取得します。
 

@@ -8,6 +8,8 @@ import {
   scopeBreakdownToDirectives,
   type PeriodSourceBreakdown,
 } from "@/lib/leaderboard/sourceBreakdown";
+import { filterSourceBreakdown, parseHiddenUsage } from "@/lib/hiddenUsage";
+import { isHiddenClientSql, isHiddenModelSql } from "@/lib/hiddenUsage/sql";
 
 interface GroupLeaderboardPeriodRow {
   userId: string;
@@ -18,6 +20,7 @@ interface GroupLeaderboardPeriodRow {
   tokens: number;
   cost: number;
   sourceBreakdown: PeriodSourceBreakdown | null;
+  hiddenUsage?: unknown;
 }
 
 interface GroupLeaderboardDbRow extends Record<string, unknown> {
@@ -137,7 +140,15 @@ function buildPeriodGroupLeaderboardData(
   let filteredRows = rows;
   if (hasDirectives(parsed)) {
     filteredRows = rows.flatMap((row) => {
-      const scoped = scopeBreakdownToDirectives(row.sourceBreakdown, parsed);
+      // A scoped search never ranks a member under a client or model they hid.
+      // A client-only search names no model, so like the SQL paths it keeps
+      // hidden models in the client's sum and only drops hidden clients.
+      const hidden = parseHiddenUsage(row.hiddenUsage);
+      const visible = filterSourceBreakdown(
+        row.sourceBreakdown,
+        hidden && parsed.models.length === 0 ? { ...hidden, models: [] } : hidden,
+      );
+      const scoped = scopeBreakdownToDirectives(visible.breakdown, parsed);
       return scoped ? [{ ...row, tokens: scoped.tokens, cost: scoped.cost }] : [];
     });
   }
@@ -202,6 +213,7 @@ async function fetchPeriodRows(
       tokens: dailyBreakdown.tokens,
       cost: dailyBreakdown.cost,
       sourceBreakdown: dailyBreakdown.sourceBreakdown,
+      hiddenUsage: users.hiddenUsage,
     })
     .from(dailyBreakdown)
     .innerJoin(submissions, eq(dailyBreakdown.submissionId, submissions.id))
@@ -232,6 +244,7 @@ async function fetchPeriodRows(
     tokens: Number(row.tokens) || 0,
     cost: Number(row.cost) || 0,
     sourceBreakdown: row.sourceBreakdown ?? null,
+    hiddenUsage: row.hiddenUsage,
   }));
 }
 
@@ -283,7 +296,7 @@ async function fetchScopedAllTimeRows(
     ? sql`CROSS JOIN LATERAL jsonb_each(COALESCE(client.value->'models', '{}'::jsonb)) AS model(key, value)`
     : sql``;
   const modelCondition = usesModels
-    ? sql`AND ${likeAny(sql`model.key`, models)}`
+    ? sql`AND ${likeAny(sql`model.key`, models)} AND NOT ${isHiddenModelSql(sql`u.hidden_usage`, sql`model.key`)}`
     : sql``;
   const primaryOrderBy = sortBy === "cost" ? sql`"totalCost"` : sql`"totalTokens"`;
   const secondaryOrderBy = sortBy === "cost" ? sql`"totalTokens"` : sql`"totalCost"`;
@@ -306,6 +319,7 @@ async function fetchScopedAllTimeRows(
     WHERE gm.group_id = ${groupId}
       AND u.leaderboard_hidden = false
       AND ${clientCondition}
+      AND NOT ${isHiddenClientSql(sql`u.hidden_usage`, sql`client.key`)}
       ${modelCondition}
     GROUP BY u.id, u.username, u.display_name, u.avatar_url, gm.role
     ORDER BY ${primaryOrderBy} DESC, ${secondaryOrderBy} DESC, LOWER(u.username) ASC, u.id ASC

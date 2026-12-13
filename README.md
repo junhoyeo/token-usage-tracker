@@ -88,7 +88,7 @@
 | <img width="48px" src=".github/assets/client-crush.png" alt="Crush" /> | [Crush](https://crush.ai/) | `$XDG_DATA_HOME/crush/projects.json` (project registry; fallback: `~/.local/share/crush/projects.json`) |
 | <img width="48px" src=".github/assets/client-goose.png" alt="Goose" /> | [Goose](https://github.com/aaif-goose/goose) | `~/.local/share/goose/sessions/sessions.db` / `%APPDATA%\Block\goose\data\sessions\sessions.db` (+ macOS Application Support, legacy Block/goose paths; override via `GOOSE_PATH_ROOT`) |
 | <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity" /> | [Google Antigravity](https://antigravity.google/) | Cached via `tokscale antigravity sync` to `~/.config/tokscale/antigravity-cache/sessions/*.jsonl` (live RPC against the local language server) |
-| <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity CLI" /> | [Antigravity CLI](https://antigravity.google/) | `~/.gemini/antigravity-cli/conversations/*.db` (override the Gemini home via `GEMINI_CLI_HOME`; local SQLite, read directly — no `antigravity sync` needed) |
+| <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity CLI" /> | [Antigravity CLI](https://antigravity.google/) | `~/.gemini/antigravity-cli/conversations/*.db` (override the Gemini home via `GEMINI_CLI_HOME`; local SQLite, read directly — no `antigravity sync` needed)<br>Orca agent homes — Linux `$XDG_CONFIG_HOME/orca/agy-sessions/*/conversations/*.db` or `~/.config/orca/agy-sessions/*/conversations/*.db`<br>macOS `~/Library/Application Support/orca/agy-sessions/*/conversations/*.db`<br>Windows `%APPDATA%\orca\agy-sessions\*\conversations\*.db` or `~/AppData/Roaming/orca/agy-sessions/*/conversations/*.db`<br>When Orca copies a conversation, shared usage counts once and new calls in either copy still count. With `--home`, Orca discovery ignores `$XDG_CONFIG_HOME` and `%APPDATA%`. |
 | <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity IDE Extension" /> | [Antigravity IDE Extension](https://www.antigravity.google/docs/ide/extensions/) | `~/.gemini/antigravity/conversations/*.db` (local SQLite, read directly) |
 | <img width="48px" src=".github/assets/client-trae.png" alt="Trae" /> | [Trae IDE](https://www.trae.ai/) / [Trae Solo](https://www.trae.ai/solo) (international) | Cached via `tokscale trae sync` to `~/.config/tokscale/trae-cache/sessions/*.json` (account-level usage from the official API) |
 | <img width="48px" src="https://github.com/warpdotdev.png" alt="Warp" /> | [Warp](https://www.warp.dev/) / Oz | Cached via `tokscale warp sync` to `~/.config/tokscale/warp-cache/usage.json` (aggregate requests and spend only; no token transcripts) |
@@ -115,7 +115,7 @@
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/) (Auggie CLI) | `~/.augment/sessions/*.json` |
 | <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | Re-attributed from other sources via `hf:` model prefix or `synthetic` provider (+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`) |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd` (or `session.jsonl` when written uncompressed, plus versioned `session.v<N>.jsonl[.zstd]` spellings; override via `DSH_HOME`) |
-| <img width="48px" src="https://github.com/MiniMax-AI.png" alt="MiniMax Code" /> | [MiniMax Code](https://github.com/MiniMax-AI) | `~/.config/tokscale/headless/mcode/*.jsonl` (headless capture of `mcode exec --output-format stream-json`; override via `TOKSCALE_HEADLESS_DIR`) |
+| <img width="48px" src="https://github.com/MiniMax-AI.png" alt="MiniMax Code" /> | [MiniMax Code](https://github.com/MiniMax-AI) | `~/.config/tokscale/headless/mcode/*.jsonl` (headless capture of `mcode exec --output-format stream-json`; override via `TOKSCALE_HEADLESS_DIR`), [optional shared runtime history](#minimax-code-runtime-history) |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/<sessionId>/usage-v2.json` (per-session aggregates) |
 | <img width="48px" src="https://github.com/meta-models.png" alt="Muse Code" /> | [Muse Code](https://dev.meta.ai/docs/muse-code) | `~/.local/share/muse/sessions/**/session.jsonl` (same XDG-style path on Windows; subagent transcripts under `subagent/<uuid>/` included) |
 | <img width="48px" src=".github/assets/client-aside.png" alt="Aside" /> | [Aside](https://asidehq.com) | `~/.aside/u/<account>/sessions/<session>/messages.jsonl` |
@@ -125,7 +125,7 @@
 | <img width="48px" src="https://github.com/alibaba.png" alt="Qoder" /> | [Qoder](https://qoder.com) | `~/.qoder/projects/**/*.jsonl`, `~/.qoder-cn/projects/**/*.jsonl` (override roots via `QODER_CONFIG_DIR` / `QODERCN_CONFIG_DIR`) |
 | <img width="48px" src=".github/assets/client-capy.png" alt="Capy" /> | [Capy](https://capy.ai) | `~/.config/tokscale/capy-cache/usage.json` (API sync via `tokscale capy login` + `tokscale capy sync`) |
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin Cloud" /> | [Devin Cloud](https://devin.ai) | `~/.config/tokscale/devin-cloud-cache/usage.json` (API sync via `tokscale devin-cloud login` + `tokscale devin-cloud sync`) |
-| <img width="48px" src=".github/assets/client-droid.png" alt="Factory Cloud" /> | [Factory Cloud](https://factory.ai) | `~/.config/tokscale/factory-cloud-cache/usage.json` (BYOK API sync via `tokscale factory-cloud login` + `tokscale factory-cloud sync`; requires Enterprise Manager/Owner Analytics access) |
+| <img width="48px" src=".github/assets/client-droid.png" alt="Factory Cloud" /> | [Factory Cloud](https://factory.ai) | `~/.config/tokscale/factory-cloud-cache/usage.json` (`tokscale factory-cloud sync`; BYOK analytics need an Enterprise Manager/Owner key, subscription consumption only a signed-in Droid CLI) |
 | <img width="48px" src="packages/frontend/public/assets/v2/agents/raven.png" alt="Raven" /> | [Raven](https://github.com/EverMind-AI/Raven) | `~/.raven/telemetry/usage-*.jsonl` (`$RAVEN_HOME/telemetry/` when set; usage from `openai_api` HTTP sub-agents is not counted until Raven marks delegated rows) |
 | <img width="48px" src=".github/assets/client-empryo.png" alt="Empryo" /> | [Empryo](https://empryo.com) | Unix: `~/.empryo/usage/usage-<YYYY-MM>.jsonl` (an absolute `$EMPRYO_HOME` replaces `~`). Windows: `%LOCALAPPDATA%\Empryo\usage\usage-<YYYY-MM>.jsonl` (fallback: `%USERPROFILE%\AppData\Local\Empryo\usage\`). |
 
@@ -925,7 +925,7 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 |----------|-------------|---------|-------|
 | **Claude** | OAuth (credentials file or macOS Keychain) | Session (5hr), Weekly, model-scoped quotas | Run `claude` to log in |
 | **Codex** (OpenAI) | OAuth (Codex auth, saved Tokscale accounts, or OpenCode's `$XDG_DATA_HOME/opencode/auth.json`) | Session, Weekly quotas | Use `[Add Codex]`, run `codex`, import with `tokscale codex import --name work`, or connect OpenAI with ChatGPT Plus/Pro in OpenCode |
-| **Z.ai** | API key (env var) | Token limits, Web Searches | Set `ZAI_API_KEY` or `GLM_API_KEY` |
+| **Z.ai** | API key (env var) | Token limits, Web Searches | Set `ZAI_API_KEY` or `GLM_API_KEY` (set `ZAI_API_REGION=cn` or `GLM_API_REGION=cn` for `open.bigmodel.cn`) |
 | **Amp** | API key (`~/.local/share/amp/secrets.json`) | Free tier balance, Credits | Run `amp` to log in |
 | **GitHub Copilot** | GitHub token (keychain or `~/.config/gh/hosts.yml`) | Premium interactions, Chat quotas | Run `gh auth login` |
 | **Devin** | Devin CLI credential or personal access token | Daily/Weekly self-serve quota | Run `devin auth login`, or create a PAT in Settings → Devin API → PATs → Create token and set `DEVIN_API_KEY` or `DEVIN_WINDSURF_API_KEY` |
@@ -934,9 +934,9 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 | **Grok Bot** | Cursor desktop JWT (with macOS Keychain refresh when available) | Weekly personal quota | Sign in to Cursor desktop; shown when a personal quota is available |
 | **Grok** | OAuth (`~/.grok/auth.json`) | Included credits (weekly or monthly), subscription plan | Run `grok login` |
 | **Kimi** | OAuth (`~/.kimi/credentials/kimi-code.json`) | Session, Weekly quotas | Run `kimi` to log in |
-| **MiniMax** | API key (env var) | Prompt quotas per model | Set `MINIMAX_API_KEY` or `MINIMAX_API_TOKEN` |
+| **MiniMax** | API key (env var) | Prompt quotas per model | Set `MINIMAX_API_KEY` or `MINIMAX_API_TOKEN` (set `MINIMAX_API_REGION=cn` for `api.minimaxi.com`) |
 | **MiniMax Token Plan** | API key (env var) | Interval + weekly remaining-percent quotas (per region: CN minimaxi.com + Global minimax.io) | Set `MINIMAX_TOKEN_PLAN_CN_KEY` and/or `MINIMAX_TOKEN_PLAN_GLOBAL_KEY` |
-| **OpenCode Go** | API key (`~/.local/share/opencode/auth.json` or env var) | Rolling, Weekly, Monthly quotas | Run `/connect` in OpenCode, or set `OPENCODE_API_KEY` |
+| **OpenCode Go** | OpenCode v2 session (read-only `$XDG_DATA_HOME/opencode/opencode.db`, default `~/.local/share/opencode/opencode.db`), then `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`) or an environment key | Rolling, Weekly, Monthly quotas | Run `/connect` in OpenCode, or set `OPENCODE_API_KEY` |
 | **Sakana** (Fugu) | Session cookie (env var or file) — billing-console HTML scrape, no public API | 5-hour, Weekly quota windows (plan tier + monthly price as metadata) | Set `SAKANA_SESSION_COOKIE` (see [docs/providers/sakana.md](docs/providers/sakana.md)) |
 
 Providers are auto-detected — only those with valid credentials are shown. If a provider is missing, ensure you've logged in or set the required environment variable.
@@ -971,6 +971,9 @@ tokscale codex status --name personal --json
 # Fetch the active Codex app-server account activity separately from local totals
 tokscale codex activity
 tokscale codex activity --json
+
+# Inspect one thread by its Codex UUID
+tokscale codex activity --thread 019fc8ab-1fb2-7000-8000-000000000123 --json
 ```
 
 When saved Codex accounts exist, `tokscale usage --json` includes structured account metadata for each Codex entry and the TUI displays those entries under one Codex group. Without saved accounts, Tokscale falls back to the current Codex auth discovery path (`CODEX_HOME/auth.json`, `~/.config/codex/auth.json`, `~/.codex/auth.json`, then macOS Keychain).
@@ -1185,7 +1188,7 @@ export TOKSCALE_HEADLESS_DIR="$HOME/my-custom-logs"
 | **Codex CLI** | `codex exec --json "implement feature" > ~/.config/tokscale/headless/codex/ci-run.jsonl` |
 | **MiniMax Code** | `mcode exec --output-format stream-json "implement feature" > ~/.config/tokscale/headless/mcode/ci-run.jsonl` |
 
-MiniMax Code usage is counted only when the final `exec.result` includes `model.providerId` and `model.modelId`. Partial captures and older MiniMax Code releases that omit this identity are skipped instead of being priced against a guessed model.
+MiniMax Code headless usage is counted only when the final `exec.result` includes `model.providerId` and `model.modelId`. Partial captures and older MiniMax Code releases that omit this identity are skipped instead of being priced against a guessed model.
 
 **Diagnostics:**
 
@@ -1211,6 +1214,26 @@ tokscale sources --json
 ```
 
 > **Note**: Headless capture is supported for Codex CLI and MiniMax Code. If you run either CLI directly, redirect stdout to its matching headless directory as shown above.
+
+### MiniMax Code runtime history
+
+By default, Tokscale reads MiniMax Code headless captures. To also count interactive CLI, TUI and Desktop calls, add the absolute path to your runtime's `v2/sessions` directory under `scanner.extraScanPaths.mcode` in [settings.json](#configuration). For a relocated store, use its actual location.
+
+```json
+{
+  "scanner": {
+    "extraScanPaths": {
+      "mcode": ["/Users/alice/.minimax/v2/sessions"]
+    }
+  }
+}
+```
+
+All surfaces share the `mcode` client. The runtime does not label the originating app. The extra history contributes to reports and to submissions that include `mcode`. Remove the path to return to headless-only scans. This has no effect on previously submitted totals.
+
+Tokscale uses the model, provider, timestamp and four usage buckets on each assistant call. It follows the active history's snapshot chain and skips an inconsistent session until a later scan. A legacy `snapshot.json` is used only when active history is absent. Ledger-only events and unreachable snapshots are excluded.
+
+When a capture and a session share a turn ID, matching bucket totals let Tokscale keep individual calls and mark them as headless. If any bucket differs, the capture wins for that turn. Legacy calls without turn IDs are skipped when the same session has a capture.
 
 ## Frontend Visualization
 
@@ -1313,6 +1336,10 @@ You can also use a shields.io-style badge for a more compact display:
 1. **Login** - Run `tokscale login` to authenticate via GitHub, or create an API token in Settings for CI/headless use
 2. **Submit** - Run `tokscale submit` to upload your usage data
 3. **View** - Visit the web platform to see your profile and the leaderboard
+
+### Hiding Clients or Models
+
+Settings > Hidden clients and models stops naming chosen clients (for example a local LM Studio setup) or models on your public profile, model pages, explore rankings and filtered leaderboard searches. Totals and ranks still include them. In the profile's model table, their combined usage appears as one unnamed "Hidden by owner" row. Your submitted data is not changed.
 
 ### Data Validation
 
@@ -1662,9 +1689,9 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Qoder | `$QODER_CONFIG_DIR/projects/` (fallback: `~/.qoder/projects/`), `$QODERCN_CONFIG_DIR/projects/` (fallback: `~/.qoder-cn/projects/`) | `%QODER_CONFIG_DIR%\projects\` (fallback: `%USERPROFILE%\.qoder\projects\`), `%QODERCN_CONFIG_DIR%\projects\` (fallback: `%USERPROFILE%\.qoder-cn\projects\`) | Parses Qoder and Qoder CN JSONL session and subagent transcripts; merges multi-block assistant fragments and estimates tokens from conversation content when managed-model token counts are zeroed out |
 | Capy | `~/.config/tokscale/capy-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/capy-cache/`) | `%APPDATA%\tokscale\capy-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\capy-cache\`) | API sync via `tokscale capy login` and `tokscale capy sync` (reports refresh it automatically). Capy runs its agent loop on its servers, including local threads and connected subscriptions such as Codex, so no session log is written locally; token totals come from Capy's usage API per hour (last 30 days) or UTC day (older), per thread and model. Use `tokscale capy login --user <email>` in a multi-member organization to count only your own usage |
 | Devin Cloud | `~/.config/tokscale/devin-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/devin-cloud-cache/`) | `%APPDATA%\tokscale\devin-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\devin-cloud-cache\`) | API sync via `tokscale devin-cloud login` and `tokscale devin-cloud sync` (reports refresh it automatically). Enter the key at the hidden prompt or set `DEVIN_API_KEY` before login. Devin Cloud sessions leave no local token record; Tokscale queries Devin's documented Analytics API with a service-user key that has the `Use Local Analytics API` permission and imports rows grouped by UTC day, session, and model. Exact token rows are available only when the team's billing strategy exposes them (`DOLLARS`/granular token billing); ACU or credit rows are cached but not converted into tokens. Cloud rows are ignored for a session already represented by authoritative Devin CLI/Desktop logs. Use `tokscale devin-cloud login --user <email>` in a multi-member team to count only your own usage. |
-| Factory Cloud | `~/.config/tokscale/factory-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/factory-cloud-cache/`) | `%APPDATA%\tokscale\factory-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\factory-cloud-cache\`) | API sync via `tokscale factory-cloud login` and `tokscale factory-cloud sync`; the key must belong to an Enterprise Manager or Owner with Analytics access. Factory exposes raw model tokens only for BYOK usage; managed-inference Factory Standard Credits are billing units and are not converted into tokens. Rows are UTC day/model aggregates rather than sessions, so counting the same BYOK usage through both `droid` and `factory-cloud` would double-count it. Factory Cloud rows appear in local reports and the TUI but are excluded from default submissions; pass `--client factory-cloud` to `tokscale submit` explicitly to submit them |
+| Factory Cloud | `~/.config/tokscale/factory-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/factory-cloud-cache/`) | `%APPDATA%\tokscale\factory-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\factory-cloud-cache\`) | Synced by `tokscale factory-cloud sync` from two independent sources. With an Enterprise Manager/Owner Analytics key (`tokscale factory-cloud login`), daily per-model BYOK token rows come from the Analytics API. With a signed-in Droid CLI, daily subscription consumption is read from Factory's agent-effectiveness usage endpoint using the user session decrypted from `~/.factory/auth.v2.file` or `~/.factory/auth.v2.loginkeychain` — Droid's two credential backends, keyed by a file alongside the blob or by the macOS login keychain — no Enterprise access needed. Subscription rows are reported in Factory's metered billable-token unit (cache reads count at their discounted billing weight, so totals are smaller than raw model tokens) under the synthetic `factory-subscription` model, never hit pricing lookups, and cover every machine including cloud-hosted Factory computers; in organizations with multiple active users they are org-wide. Rows are UTC day aggregates rather than sessions, and both kinds overlap usage already counted through `droid` — count only one of them. Factory Cloud rows appear in local reports and the TUI but are excluded from default submissions; pass `--client factory-cloud` to `tokscale submit` explicitly to submit them |
 | Empryo | `~/.empryo/usage/` | `%USERPROFILE%\.empryo\usage\` | Reads Empryo's own append-only `usage-<YYYY-MM>.jsonl` ledger, which records every model request — main turns, subagent runs, and internal lanes such as the session namer — with its model, provider, token buckets, duration and the cost Empryo recorded. The ledger's `input` is a cache-inclusive prompt total, so cached tokens are split out instead of counted twice. Session transcripts under `~/.empryo/sessions/` are not parsed: they record usage without a model identity |
-| MiniMax Code | `~/.config/tokscale/headless/mcode/` | `%APPDATA%\tokscale\headless\mcode\` | Headless capture only; Tokscale reads its own capture directory rather than MiniMax Code's shared Desktop/Runtime store, which does not identify the originating surface. Override the root with `TOKSCALE_HEADLESS_DIR` |
+| MiniMax Code | `~/.config/tokscale/headless/mcode/` | `%APPDATA%\tokscale\headless\mcode\` | Override the headless root with `TOKSCALE_HEADLESS_DIR`. Add [shared runtime history](#minimax-code-runtime-history) explicitly with `scanner.extraScanPaths.mcode` |
 
 > **Devin Desktop agent support**: Local usage parsing works for ACP-connected agents (e.g. Cascade/Windsurf, claude-code, opencode) that emit token `usage_update` events in `User/acp-messages/*.db` or legacy `User/acp-events/*.ndjson` stores. The default **devin-cloud** agent only emits ACU-only events without local token counts, so use `tokscale devin-cloud login` + `tokscale devin-cloud sync` to import exact token rows when the Devin team's Analytics API exposes them.
 
@@ -1849,6 +1876,8 @@ Event-based format with `token_count` events:
 Copies of one rollout are counted once, so a session that exists in both directories, or as both a plain and a compressed file, does not double its usage.
 
 **Cloud tasks:** Tokscale does not automatically fetch task history from Codex cloud (`chatgpt.com/codex`). Tasks without locally available rollouts are absent from local totals, reports, exports, submissions, and leaderboards. Run `tokscale codex activity` or `tokscale codex activity --json` for a timestamped account-activity snapshot using the installed Codex app-server's active authentication. This lookup is opt-in; `tokscale clients` only displays local coverage information.
+
+Use `tokscale codex activity --thread <UUID>` to inspect one known thread in the active workspace. For a local rollout, look for `payload.id` in the `session_meta` record. A cloud task URL or `task_…` ID cannot be used in place of a thread UUID. Add `--json` for `codexThreadActivity.groups`, which preserves the model, reasoning effort, speed, and token counts returned by Codex. Missing counts remain `null`. If your Codex version or plan provides no thread counts, the status is `unavailable`. The lookup does not establish where a thread ran or when its tokens were used, so it never changes totals or submissions.
 
 Account activity may cover usage outside this device's retained rollouts, but its token accounting and day boundaries are not established as equivalent to local parsing. Subtracting local totals does not identify cloud usage: other devices, account differences, and missing local history can also contribute to the gap. The snapshot remains separate from local totals, reports, exports, submissions, and leaderboards; its cost is unavailable (`N/A`).
 
@@ -2216,7 +2245,7 @@ Muse Spark models are priced from upstream datasets — LiteLLM and models.dev c
 
 Location: `~/.vibe/logs/session/<prefix>_<YYYYMMDD_HHMMSS>_<short-id>/meta.json` (same `~/.vibe` root on macOS, Linux and Windows — Vibe uses no XDG or `%APPDATA%` location; override the root with `VIBE_HOME`, or the session directory itself with `session_logging.save_dir`)
 
-Vibe writes a directory per session holding `meta.json` and a `messages.jsonl` transcript. Usage is session-granular: the transcript carries no per-message model, timestamp, or token counts, so Tokscale reads only the cumulative `stats` block in `meta.json` (`session_prompt_tokens`, `session_completion_tokens`, `session_cached_tokens`) and never the conversation content. `session_cached_tokens` is a *subset* of `session_prompt_tokens` rather than an addition to it, so cached reads are split out of the input count before pricing — the same arithmetic Vibe's own cost display uses. One message per session is therefore the finest row the format supports; `steps` becomes the session's message count, and `end_time` (ISO-8601, falling back to `start_time`) its timestamp. Pre-2.0 sessions stored one flat `<prefix>_*.json` per session with the same fields under a `metadata` key; those are still read.
+Vibe writes a directory per session holding `meta.json` and a `messages.jsonl` transcript. Usage is session-granular: the transcript carries no per-message model, timestamp, or token counts, so Tokscale reads only the cumulative `stats` block in `meta.json` (`session_prompt_tokens`, `session_completion_tokens`, `session_cached_tokens`) and never the conversation content. `session_cached_tokens` is a *subset* of `session_prompt_tokens` rather than an addition to it, so cached reads are split out of the input count before pricing — the same arithmetic Vibe's own cost display uses. One message per session is therefore the finest row the format supports; `steps` becomes the session's message count, and `start_time` (ISO-8601, falling back to `end_time`) its timestamp. `start_time` is preferred because `end_time` advances every time an old session is resumed, which would relocate the session's entire cumulative usage onto the resume day and rewrite historical daily totals retroactively. Pre-2.0 sessions stored one flat `<prefix>_*.json` per session with the same fields under a `metadata` key; those are still read.
 
 The model comes from `config.active_model` in `meta.json`, which holds the alias the session was pinned to. A session that was never pinned records the empty string — Vibe's documented "follow the configured default" sentinel — so Tokscale resolves it from the session's own `config.models` table, then from Mistral's published default alias, rather than attributing the usage to a blank model. Note that the alias (`mistral-medium-3.5`) is not the wire id: Vibe sends a CLI-routed endpoint name (`mistral-vibe-cli-latest`) that no public pricing dataset carries, so the alias is what pricing resolves against. Workspace labels come from `environment.working_directory`, falling back to `origin_directory`.
 

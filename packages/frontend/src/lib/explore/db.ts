@@ -4,7 +4,9 @@
  * Reads daily_breakdown.source_breakdown (the JSON the submit route writes:
  * client -> { tokens, cost, ..., models: { rawModelId -> {...} } }) and folds it
  * into facts that ./rollup.ts aggregates. Accounts with
- * users.leaderboard_hidden = true are excluded in every query.
+ * users.leaderboard_hidden = true are excluded in every query. Cells an
+ * account hid (users.hidden_usage, see lib/hiddenUsage) never become facts,
+ * so no model page or ranking names them; per-user totals keep them.
  *
  * Public loaders cache bounded partitions (revalidate 600 s). Shared cache
  * dependencies are resolved outside cache callbacks. The compute* functions
@@ -16,6 +18,7 @@ import { partitionedCache } from "./partitionedCache";
 import { foldModelMixes, type ModelMixRollup } from "@/lib/benchmarks/usage";
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "@/lib/db";
+import { isHiddenCellSql, isHiddenClientSql, isHiddenModelSql, modelCellsSql } from "@/lib/hiddenUsage/sql";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import {
   buildModelCatalog,
@@ -74,17 +77,41 @@ const VISIBLE_DAYS = sql`
  * carry a single legacy `modelId` (or nothing): treat the client entry itself
  * as that one model, so its tokens still count (as "unknown" when unnamed).
  */
-const MODEL_CELLS = sql`
-  jsonb_each(
-    CASE
-      WHEN jsonb_typeof(c.value->'models') = 'object' AND c.value->'models' <> '{}'::jsonb
-        THEN c.value->'models'
-      ELSE jsonb_build_object(COALESCE(NULLIF(c.value->>'modelId', ''), 'unknown'), c.value)
-    END
-  ) AS m(key, value)
-`;
+const MODEL_CELLS = sql`jsonb_each(${modelCellsSql(sql`c.value`)}) AS m(key, value)`;
 
 const CELL_TOKENS = sql`COALESCE((m.value->>'tokens')::float8, 0)`;
+
+/**
+ * Hide lists keyed by user id, as JSON. Read separately instead of joining
+ * `u.hidden_usage` because Vercel preview builds prerender these pages against
+ * production's database without migrating it: until the column exists there,
+ * nothing counts as hidden.
+ */
+async function loadHideLists(): Promise<string> {
+  try {
+    const rows = await db.execute<{ id: string; hidden_usage: unknown }>(sql`
+      SELECT id::text AS id, hidden_usage FROM users WHERE hidden_usage IS NOT NULL
+    `);
+    return JSON.stringify(Object.fromEntries(rows.map((row) => [row.id, row.hidden_usage])));
+  } catch (error) {
+    const code = (error as { code?: string; cause?: { code?: string } }).cause?.code ?? (error as { code?: string }).code;
+    if (code === "42703") return "{}"; // undefined_column
+    throw error;
+  }
+}
+
+function hideListOf(hideLists: string): SQL {
+  return sql`(${hideLists}::jsonb -> u.id::text)`;
+}
+
+/** A cell the account hid (by client or by model). */
+function hiddenCell(hideLists: string): SQL {
+  return isHiddenCellSql(hideListOf(hideLists), sql`c.key`, sql`m.key`);
+}
+
+function visibleCell(hideLists: string): SQL {
+  return sql`NOT ${hiddenCell(hideLists)}`;
+}
 
 function num(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
@@ -116,6 +143,7 @@ export async function computeWindow(period: ExplorePeriod, now: Date = new Date(
 }
 
 export async function computeCatalogEntries(): Promise<CatalogEntry[]> {
+  const hideLists = await loadHideLists();
   const rows = await db.execute<Record<string, unknown>>(sql`
     SELECT c.key AS client, m.key AS model, to_char(MIN(d.date), 'YYYY-MM-DD') AS first_seen, SUM(${CELL_TOKENS}) AS tokens
     FROM ${VISIBLE_DAYS}
@@ -125,6 +153,7 @@ export async function computeCatalogEntries(): Promise<CatalogEntry[]> {
       AND jsonb_typeof(d.source_breakdown) = 'object'
       AND jsonb_typeof(c.value) = 'object'
       AND ${CELL_TOKENS} > 0
+      AND ${visibleCell(hideLists)}
     GROUP BY 1, 2
   `);
   return rows.map((r) => ({ client: String(r.client), model: String(r.model), firstSeen: String(r.first_seen), tokens: num(r.tokens) }));
@@ -135,8 +164,22 @@ export async function computeCatalog(): Promise<ModelCatalog> {
 }
 
 export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> {
+  return (await computeFactsWithHidden(window)).facts.filter((fact) => !fact.modelHidden);
+}
+
+/**
+ * Facts for the period rollup. A cell whose model is hidden under a visible
+ * client stays a fact flagged `modelHidden`: it still counts toward that
+ * client's agent row, but never names its model. Cells of a hidden client are
+ * not facts at all; only their identified tokens are returned, for coverage,
+ * whose denominator (the per-user totals) includes them.
+ */
+async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: UsageFact[]; hiddenIdentifiedTokens: number }> {
+  const hideLists = await loadHideLists();
   const rows = await db.execute<Record<string, unknown>>(sql`
     SELECT s.user_id::text AS user_id, c.key AS client, m.key AS model, (d.date >= ${window.start}) AS current,
+      ${isHiddenClientSql(hideListOf(hideLists), sql`c.key`)} AS hidden_client,
+      ${isHiddenModelSql(hideListOf(hideLists), sql`m.key`)} AS hidden_model,
       SUM(${CELL_TOKENS}) AS tokens,
       SUM(COALESCE((m.value->>'cost')::float8, 0)) AS cost,
       SUM(COALESCE((m.value->>'input')::float8, 0)) AS input,
@@ -152,9 +195,18 @@ export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> 
       AND jsonb_typeof(d.source_breakdown) = 'object'
       AND jsonb_typeof(c.value) = 'object'
       AND ${CELL_TOKENS} > 0
-    GROUP BY 1, 2, 3, 4
+    GROUP BY 1, 2, 3, 4, 5, 6
   `);
-  return rows.map((r) => ({
+  const flag = (value: unknown) => value === true || value === "t";
+  let hiddenIdentifiedTokens = 0;
+  const clientVisibleRows = rows.filter((r) => {
+    if (!flag(r.hidden_client)) return true;
+    if (flag(r.current) && isIdentifiedModelKey(modelKey(String(r.model)))) {
+      hiddenIdentifiedTokens += Math.max(0, num(r.tokens));
+    }
+    return false;
+  });
+  const facts = clientVisibleRows.map((r) => ({
     userId: String(r.user_id),
     client: String(r.client),
     model: String(r.model),
@@ -166,7 +218,9 @@ export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> 
     cacheRead: num(r.cache_read),
     cacheWrite: num(r.cache_write),
     reasoning: num(r.reasoning),
+    ...(flag(r.hidden_model) ? { modelHidden: true } : {}),
   }));
+  return { facts, hiddenIdentifiedTokens };
 }
 
 export async function computeUserTotals(window: ExploreWindow): Promise<UserTotals[]> {
@@ -199,10 +253,10 @@ interface PeriodData {
 
 async function computePeriodData(period: ExplorePeriod, catalog: ModelCatalog, now: Date = new Date()): Promise<PeriodData> {
   const window = await computeWindow(period, now);
-  const facts = await computeFacts(window);
+  const { facts, hiddenIdentifiedTokens } = await computeFactsWithHidden(window);
   const users = await computeUserTotals(window);
   return {
-    rollup: buildPeriodRollup({ window, facts, users, catalog }),
+    rollup: buildPeriodRollup({ window, facts, users, catalog, hiddenIdentifiedTokens }),
     mixes: foldModelMixes(window, facts),
   };
 }
@@ -266,6 +320,7 @@ export async function computeModelDetail(
   if (!hasPeriodUsage(rollup, key)) return null;
   // Same window as the rollup the summary comes from, even if that rollup is cached.
   const window = resolveWindow(period, { firstDate: rollup.coverage.start, latestDate: rollup.coverage.end }, rollup.coverage.end);
+  const hideLists = await loadHideLists();
 
   const rows = await db.execute<DetailQueryResult>(sql`
     WITH cells AS MATERIALIZED (
@@ -287,6 +342,7 @@ export async function computeModelDetail(
         AND jsonb_typeof(c.value) = 'object'
         AND m.key IN (${inList(aliases)})
         AND ${CELL_TOKENS} > 0
+        AND ${visibleCell(hideLists)}
     ),
     trend AS (
       SELECT to_char(date, 'YYYY-MM-DD') AS date, COUNT(DISTINCT user_id)::int AS "activeUsers", SUM(tokens) AS tokens
@@ -398,6 +454,7 @@ export interface ModelUsageCounts {
 
 export async function computeModelUsageCounts(period: ExplorePeriod = "30d"): Promise<ModelUsageCounts> {
   const window = await computeWindow(period);
+  const hideLists = await loadHideLists();
   const rows = await db.execute<{ user_id: string; model: string }>(sql`
     SELECT DISTINCT s.user_id::text AS user_id, m.key AS model
     FROM ${VISIBLE_DAYS}
@@ -408,6 +465,7 @@ export async function computeModelUsageCounts(period: ExplorePeriod = "30d"): Pr
       AND jsonb_typeof(d.source_breakdown) = 'object'
       AND jsonb_typeof(c.value) = 'object'
       AND ${CELL_TOKENS} > 0
+      AND ${visibleCell(hideLists)}
   `);
   const accounts = new Map<string, Set<string>>();
   for (const row of rows) {

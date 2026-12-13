@@ -34,7 +34,8 @@ export function foldModelMixes(window: ExploreWindow, facts: readonly UsageFact[
     }
     if (!isIdentifiedModelKey(key)) continue;
     addMix(community, fact);
-    addMix((byModel[key] ??= emptyMix()), fact);
+    // A model its owner hid counts in the community mix, never under its name.
+    if (!fact.modelHidden) addMix((byModel[key] ??= emptyMix()), fact);
   }
   return { period: window.period, start: window.start, end: window.end, community, byModel };
 }

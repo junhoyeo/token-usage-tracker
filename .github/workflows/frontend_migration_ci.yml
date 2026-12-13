@@ -31,6 +31,10 @@ on:
       - "packages/frontend/__tests__/integration/ratchetCensusPostgres.test.ts"
       - "packages/frontend/src/lib/leaderboard/getLeaderboard.ts"
       - "packages/frontend/__tests__/integration/leaderboardTotalsPostgres.test.ts"
+      - "packages/frontend/src/lib/hiddenUsage/**"
+      - "packages/frontend/src/lib/explore/db.ts"
+      - "packages/frontend/src/lib/groups/getGroupLeaderboard.ts"
+      - "packages/frontend/__tests__/integration/hiddenUsagePostgres.test.ts"
       - ".github/workflows/frontend_migration_ci.yml"
   pull_request:
     branches: [main]
@@ -114,3 +118,6 @@ jobs:
         env:
           PROFILE_RANKS_DB_INTEGRATION: "1"
         run: bun run --cwd packages/frontend test -- __tests__/integration/profileRanksPostgres.test.ts
+
+      - name: Apply per-user hidden clients and models against PostgreSQL
+        run: bun run --cwd packages/frontend test:hidden-usage:db

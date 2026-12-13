@@ -77,6 +77,10 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Copilot is dispatched by namespace before the other envelope versions.
 const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
+// Store confirmed response IDs outside the shared message layout. This
+// preserves unrelated clients' shards, especially retained Claude history.
+const CODEX_CACHE_FORMAT_VERSION: u32 = 18;
+const _: () = assert!(CODEX_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 // Gemini appends the headless request scope beside each entry's messages.
 const GEMINI_CACHE_FORMAT_VERSION: u32 = 15;
 const _: () = assert!(GEMINI_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
@@ -395,7 +399,7 @@ impl SourceFingerprint {
     ) -> Option<Self> {
         let mut related = Vec::new();
 
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
             let meta_filename = format!("{}.meta.json", stem);
             related.push((".meta.json".to_string(), path.with_file_name(meta_filename)));
         }
@@ -404,13 +408,9 @@ impl SourceFingerprint {
         {
             related.push(("cc-mirror/variant.json".to_string(), variant_path));
         }
-        for (index, parent_path) in
-            crate::sessions::claudecode::parent_session_paths_for_cache(path)
-                .into_iter()
-                .enumerate()
-        {
-            related.push((format!("parent-session-{index}.jsonl"), parent_path));
-        }
+        related.extend(claude_parent_paths_for_fingerprint(
+            crate::sessions::claudecode::parent_session_paths_for_cache(path),
+        ));
 
         Self::from_path_with_related(path, related)
     }
@@ -846,7 +846,7 @@ impl SourceFingerprint {
     ) -> Option<FingerprintStatus> {
         let mut related = Vec::new();
 
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
             let meta_filename = format!("{}.meta.json", stem);
             related.push((".meta.json".to_string(), path.with_file_name(meta_filename)));
         }
@@ -862,13 +862,9 @@ impl SourceFingerprint {
             .filter(|_| primary_matches == Some(true))
             .map(cached_claude_parent_paths)
             .unwrap_or_else(|| {
-                crate::sessions::claudecode::parent_session_paths_for_cache(path)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, parent_path)| {
-                        (format!("parent-session-{index}.jsonl"), parent_path)
-                    })
-                    .collect()
+                claude_parent_paths_for_fingerprint(
+                    crate::sessions::claudecode::parent_session_paths_for_cache(path),
+                )
             });
         related.extend(parent_paths);
 
@@ -1002,6 +998,18 @@ impl SourceFingerprint {
         };
         let related_paths = std::iter::once(("config.json".to_string(), config));
         Self::check_path_with_related_mode(path, related_paths, cached, mode)
+    }
+
+    pub(crate) fn check_mcode_path(
+        path: &Path,
+        cached: Option<&Self>,
+    ) -> Option<FingerprintStatus> {
+        use crate::sessions::mcode::runtime;
+        if !runtime::is_manifest(path) {
+            return Self::check_path_samples_only(path, cached);
+        }
+        let related = runtime::related_files(path)?;
+        Self::check_path_with_related_mode(path, related, cached, ContentHashMode::SamplesOnly)
     }
 
     fn check_path_with_related<I>(
@@ -1146,11 +1154,32 @@ fn fx_related_paths(path: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn cached_claude_parent_paths(cached: &SourceFingerprint) -> Vec<(String, PathBuf)> {
-    cached
-        .related_files
-        .iter()
-        .filter(|related| related.suffix.starts_with("parent-session-"))
-        .map(|related| (related.suffix.clone(), related.path.to_path_buf()))
+    claude_parent_paths_for_fingerprint(
+        cached
+            .related_files
+            .iter()
+            .filter(|related| {
+                related.suffix.starts_with("parent-session-") && related.suffix.ends_with(".jsonl")
+            })
+            .map(|related| related.path.to_path_buf()),
+    )
+}
+
+fn claude_parent_paths_for_fingerprint(
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Vec<(String, PathBuf)> {
+    // Include an archive even when it is missing so compressing a parent
+    // invalidates a child's cached attribution without a parser-version bump.
+    paths
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, plain)| {
+            let archive = plain.with_extension("jsonl.zst");
+            [
+                (format!("parent-session-{index}.jsonl"), plain),
+                (format!("parent-session-{index}.jsonl.zst"), archive),
+            ]
+        })
         .collect()
 }
 
@@ -1283,6 +1312,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1427,6 +1457,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1573,6 +1604,11 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: state
+                .pending_usage_record
+                .as_ref()
+                .map(|record| record.legacy_usage_fields())
+                .unwrap_or_default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             current_model: state.current_model,
             thread_service_tier: state.thread_service_tier,
@@ -1861,7 +1897,17 @@ impl CacheIdentity {
         }
     }
 
+    pub(crate) const fn zed_observed() -> Self {
+        Self {
+            namespace: "zed-observed",
+            parser_version: 1,
+        }
+    }
+
     fn current_for_namespace(namespace: &str) -> Option<Self> {
+        if namespace == Self::zed_observed().namespace {
+            return Some(Self::zed_observed());
+        }
         if namespace == "synthetic" {
             return Some(Self::synthetic());
         }
@@ -1896,6 +1942,7 @@ pub fn parser_generation() -> u64 {
     parser_generation_for_versions(
         ClientId::ALL.iter().copied().map(parser_version),
         CLAUDE_RETAINED_PARSE_GENERATION,
+        Some(CacheIdentity::zed_observed().parser_version),
     )
 }
 
@@ -1904,6 +1951,7 @@ pub fn parser_generation() -> u64 {
 fn parser_generation_for_versions(
     versions: impl IntoIterator<Item = u32>,
     claude_retained_generation: u32,
+    zed_observed_generation: Option<u32>,
 ) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1934,6 +1982,13 @@ fn parser_generation_for_versions(
     // pre-fold split rows until an unrelated parser bump.
     acc ^= 1;
     acc = acc.wrapping_mul(FNV_PRIME);
+    // Zed local reports gain observed usage without changing the source parser.
+    if let Some(generation) = zed_observed_generation {
+        for byte in generation.to_le_bytes() {
+            acc ^= u64::from(byte);
+            acc = acc.wrapping_mul(FNV_PRIME);
+        }
+    }
     acc
 }
 
@@ -1984,7 +2039,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         name: "antigravity generation database",
         base: crate::sessions::antigravity_cli::ANTIGRAVITY_DB_PARSER_BASE_VERSION,
         members: &[
-            (ClientId::AntigravityCli, 0),
+            // CLI v4 includes isolated Orca homes and reconciles copied generations.
+            (ClientId::AntigravityCli, 1),
             (ClientId::AntigravityExtension, 0),
         ],
     },
@@ -2160,7 +2216,9 @@ fn parser_version(client: ClientId) -> u32 {
         return version;
     }
     match client {
-        ClientId::Aside => 1,
+        // v1->v2 (#1769): Aside migrated sessions from messages.jsonl into
+        // bayside.sqlite; bump so warm TUI aggregate caches rescan.
+        ClientId::Aside => 2,
         // v1->v2 (#1285): compressed OpenClaw archives were scanned as plain
         // JSONL and cached as empty. Their bytes do not change when decoding is
         // fixed, so only the parser version can retire those entries.
@@ -2248,7 +2306,8 @@ fn parser_version(client: ClientId) -> u32 {
         // The parse state gained `has_entered_review_mode` and
         // `has_own_turn_context`. A finished review never rewrites its parent,
         // so a warm v19 entry would keep reporting it without the parser running.
-        ClientId::Codex => 20,
+        // v20->v21: preserve exact token_count response evidence across scans.
+        ClientId::Codex => 21,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -2346,7 +2405,8 @@ fn parser_version(client: ClientId) -> u32 {
         // so cached Unknown costs cannot be token-priced a second time.
         // v4 also reads credits from the structured messages.jsonl turn summary.
         // v5 retains structured turns billed in credits even without text.
-        ClientId::Kiro => 5,
+        // v6 uses the context window reported by structured turn summaries.
+        ClientId::Kiro => 6,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -2558,7 +2618,7 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Augment => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         ClientId::CherryStudio => 2,
-        ClientId::Mcode => 1,
+        ClientId::Mcode => 2,
         ClientId::LmStudio => 1,
         // v1->v2: split cache-inclusive Hindsight input before pricing. Unchanged
         // monthly ledgers must not replay the old double-counted buckets.
@@ -2579,7 +2639,11 @@ fn parser_version(client: ClientId) -> u32 {
         // v3->v4: the current generation's folded `tokenUsage` snapshot seeds
         // the journal envelope, so sessions whose retained segments carry no
         // `set_envelope` keep the usage folded before them.
-        ClientId::Vibe => 4,
+        // v4->v5: unified session rows are dated by `start_time` instead of
+        // `end_time`, so a resume can no longer relocate the session's
+        // cumulative usage onto the resume day. Warm v4 entries keep the
+        // moving `end_time` stamp until their sources change.
+        ClientId::Vibe => 5,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
@@ -2868,6 +2932,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -2963,6 +3028,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3056,6 +3122,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3224,6 +3291,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             model_attribution_conflicted: message.model_attribution_conflicted,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -4037,6 +4105,8 @@ struct CacheState {
     loaded_namespaces: HashSet<&'static str>,
     dirty: bool,
     dirty_keys: HashSet<CacheKey>,
+    // The on-disk checkpoints each pending observation was derived from.
+    zed_observation_bases: HashMap<CacheKey, Option<SourceFingerprint>>,
     deleted_keys: HashMap<CacheKey, DeletionReason>,
     rewrite_shards: HashSet<CacheShardKey>,
 }
@@ -4343,10 +4413,16 @@ impl SourceMessageCache {
     pub(crate) fn insert(&mut self, entry: CachedSourceEntry) {
         let key = CacheKey::from_entry(&entry);
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
-        self.buckets[bucket_index(&key)]
+        let bucket = self.buckets[bucket_index(&key)]
             .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.clone(), EntrySlot { entry, dirty: true });
+            .unwrap_or_else(|p| p.into_inner());
+        if entry.parser_namespace == CacheIdentity::zed_observed().namespace {
+            state
+                .zed_observation_bases
+                .entry(key.clone())
+                .or_insert_with(|| bucket.get(&key).map(|slot| slot.entry.fingerprint.clone()));
+        }
+        bucket.insert(key.clone(), EntrySlot { entry, dirty: true });
         state.deleted_keys.remove(&key);
         state.dirty_keys.insert(key);
         state.dirty = true;
@@ -4452,6 +4528,7 @@ impl SourceMessageCache {
         let removed = self.bucket(&key).remove(&key);
         if let Some(slot) = removed {
             state.dirty_keys.remove(&key);
+            state.zed_observation_bases.remove(&key);
             state
                 .deleted_keys
                 .insert(key, DeletionReason::Invalidated(slot.entry.fingerprint));
@@ -4541,6 +4618,7 @@ impl SourceMessageCache {
 
         for key in removed_keys {
             state.dirty_keys.remove(&key);
+            state.zed_observation_bases.remove(&key);
             state.deleted_keys.insert(key, DeletionReason::Missing);
             state.dirty = true;
         }
@@ -4655,6 +4733,7 @@ impl SourceMessageCache {
         }
 
         let buckets = &self.buckets;
+        let zed_observation_bases = &state.zed_observation_bases;
         let shard_results =
             run_shard_save_batch(shard_jobs, |(shard_key, identity, final_path)| {
                 let mut merged_entries: HashMap<CacheKey, CachedSourceEntry> =
@@ -4700,12 +4779,37 @@ impl SourceMessageCache {
                             .get(key)
                             .map(|slot| slot.entry.clone());
                         if let Some(mut entry) = entry {
+                            let stored = merged_entries.get(key);
+                            if let Some(stored) =
+                                stored.filter(|_| identity == CacheIdentity::zed_observed())
+                            {
+                                let keep_stored = if stored.fingerprint == entry.fingerprint {
+                                    stored.messages.len() >= entry.messages.len()
+                                } else {
+                                    // If another save advanced the baseline, only
+                                    // replace it with a snapshot that is still live.
+                                    // With no competing save, preserve the observed
+                                    // balance even if Zed has since updated the DB.
+                                    zed_observation_bases.get(key).and_then(Option::as_ref)
+                                        != Some(&stored.fingerprint)
+                                        && !matches!(
+                                            SourceFingerprint::check_sqlite_path(
+                                                &entry.path.to_path_buf(),
+                                                Some(&entry.fingerprint),
+                                            ),
+                                            Some(FingerprintStatus::Unchanged)
+                                        )
+                                };
+                                if keep_stored {
+                                    continue;
+                                }
+                            }
                             // Another process holding the lock before us may have
                             // stored history for this same path that our in-memory
                             // entry never saw. Union it in rather than replacing
                             // wholesale — see `absorb_retained_history`.
-                            if let Some(stored) = merged_entries.remove(key) {
-                                entry.absorb_retained_history(&stored);
+                            if let Some(stored) = stored {
+                                entry.absorb_retained_history(stored);
                             }
                             entry.remove_claude_synthetic_placeholders();
                             merged_entries.insert(key.clone(), entry);
@@ -4744,6 +4848,7 @@ impl SourceMessageCache {
             if let Some(keys) = dirty_by_shard.get(shard_key) {
                 for key in keys {
                     state.dirty_keys.remove(key);
+                    state.zed_observation_bases.remove(key);
                     if let Some(slot) = self.buckets[bucket_index(key)]
                         .get_mut()
                         .unwrap_or_else(|p| p.into_inner())
@@ -4925,6 +5030,34 @@ fn read_shard_with_limit_unchecked(
         || envelope.parser_version != identity.parser_version
     {
         return ShardReadStatus::Stale;
+    }
+
+    if identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21 {
+        if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        type CodexWireEntry = (CachedSourceEntry, Vec<Option<String>>);
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<CodexWireEntry>>(envelope.payload)
+        {
+            Ok(entries) => {
+                let mut restored = Vec::with_capacity(entries.len());
+                for (mut entry, ids) in entries {
+                    if entry.messages.len() != ids.len() {
+                        return ShardReadStatus::Invalid(
+                            "Codex response ID length mismatch".into(),
+                        );
+                    }
+                    for (message, id) in entry.messages.iter_mut().zip(ids) {
+                        message.codex_response_id = id;
+                    }
+                    restored.push(entry);
+                }
+                ShardReadStatus::Loaded(restored)
+            }
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
     }
 
     if identity.namespace == ClientId::Copilot.as_str() {
@@ -5354,7 +5487,23 @@ fn write_shard_with_limit(
     let is_claude = identity.namespace == ClientId::Claude.as_str();
     let is_gemini = identity.namespace == ClientId::Gemini.as_str();
     let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
-    let payload = if is_copilot {
+    let is_codex = identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21;
+    let payload = if is_codex {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let ids: Vec<_> = entry
+                    .messages
+                    .iter()
+                    .map(|message| message.codex_response_id.as_deref())
+                    .collect();
+                (entry, ids)
+            })
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_copilot {
         let entries: Vec<_> = entries
             .iter()
             .map(|entry| {
@@ -5420,7 +5569,9 @@ fn write_shard_with_limit(
     }
     .map_err(std::io::Error::other)?;
     let envelope = CachedShardEnvelope {
-        format_version: if is_copilot {
+        format_version: if is_codex {
+            CODEX_CACHE_FORMAT_VERSION
+        } else if is_copilot {
             COPILOT_CACHE_FORMAT_VERSION
         } else if is_micode {
             MICODE_CACHE_FORMAT_VERSION
@@ -5839,6 +5990,10 @@ mod tests {
         assert!(pending.parse_succeeded);
         assert_eq!(pending.messages.len(), 1);
         assert_eq!(pending.messages[0].tokens.total(), 330);
+        assert_eq!(
+            pending.messages[0].codex_response_id.as_deref(),
+            Some("response-pending")
+        );
         assert_eq!(pending.messages[0].billing_identity.id(), Some("gateway"));
         assert_eq!(
             pending.messages[0].service_tier.as_deref(),
@@ -6121,7 +6276,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 20);
+        assert_eq!(identity.parser_version, 21);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -7647,9 +7802,10 @@ mod tests {
         // v18->v19 re-attributes OpenCodex combo traffic to the observed
         // physical model so cached rows cannot keep the virtual selector, and
         // v19->v20 exempts `codex review` parent rollouts from missing usage.
+        // v20->v21 keeps confirmed response IDs for local Magpie attribution.
         // Each bump is what stops an existing cache from replaying the old
         // rows, so it has to be asserted rather than assumed.
-        assert_eq!(parser_version(ClientId::Codex), 20);
+        assert_eq!(parser_version(ClientId::Codex), 21);
         assert_eq!(parser_version(ClientId::Claude), 2);
     }
 
@@ -7877,6 +8033,39 @@ mod tests {
     }
 
     #[test]
+    fn codex_response_cache_rejects_misaligned_ids_and_legacy_messages() {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("source.jsonl");
+        fs::write(&source, "{}").unwrap();
+        let path = dir.path().join("shard.bin");
+        let identity = CacheIdentity::for_client(ClientId::Codex);
+        let entry = test_entry(identity, &source, "session");
+        let mut envelope = CachedShardEnvelope {
+            format_version: CODEX_CACHE_FORMAT_VERSION,
+            parser_namespace: identity.namespace.to_owned(),
+            parser_version: identity.parser_version,
+            payload: bincode::options()
+                .serialize(&vec![(&entry, Vec::<Option<String>>::new())])
+                .unwrap(),
+        };
+        fs::write(&path, bincode::options().serialize(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            read_shard(&path, identity),
+            ShardReadStatus::Invalid(_)
+        ));
+        envelope.payload = bincode::options().serialize(&vec![entry]).unwrap();
+        envelope.format_version = CACHE_FORMAT_VERSION;
+        for version in [20, identity.parser_version] {
+            envelope.parser_version = version;
+            fs::write(&path, bincode::options().serialize(&envelope).unwrap()).unwrap();
+            assert!(matches!(
+                read_shard(&path, identity),
+                ShardReadStatus::Stale
+            ));
+        }
+    }
+
+    #[test]
     fn copilot_context_cache_round_trip_and_legacy_rejection() {
         use crate::sessions::copilot::{ContextOrigin, CopilotContextProvenance};
         let dir = TempDir::new().unwrap();
@@ -8067,7 +8256,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
         assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 5);
+        assert_eq!(parser_version(ClientId::Kiro), 6);
     }
 
     #[test]
@@ -8725,6 +8914,195 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn zed_observed_growth_is_local_and_conserves_the_snapshot_balance() {
+        let home = TempDir::new().unwrap();
+        let warm_cache = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(warm_cache.path());
+        let db = home.path().join("AppData/Local/Zed/threads/threads.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, created_at TEXT, updated_at TEXT, data_type TEXT, data BLOB);",
+        )
+        .unwrap();
+        let write_snapshot = |date: &str, input, output, cache_read, cache_write| {
+            let payload = serde_json::json!({
+                "title": "A native Zed thread",
+                "model": {"provider": "openai-subscribed", "model": "gpt-5.2"},
+                "cumulative_token_usage": {
+                    "input_tokens": input, "output_tokens": output,
+                    "cache_read_input_tokens": cache_read,
+                    "cache_creation_input_tokens": cache_write,
+                }
+            });
+            let data = zstd::encode_all(payload.to_string().as_bytes(), 3).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO threads VALUES ('native', '2026-12-06T12:00:00Z', ?1, 'zstd', ?2)",
+                rusqlite::params![format!("{date}T12:00:00Z"), data],
+            )
+            .unwrap();
+        };
+
+        let settings = crate::scanner::ScannerSettings {
+            bucket_timezone: Some("UTC".to_owned()),
+            ..Default::default()
+        };
+        let model = HashMap::from([(
+            "gpt-5.2".to_owned(),
+            crate::pricing::ModelPricing {
+                input_cost_per_token: Some(0.001),
+                input_cost_per_token_above_128k_tokens: Some(0.004),
+                output_cost_per_token: Some(0.002),
+                cache_read_input_token_cost: Some(0.0001),
+                cache_creation_input_token_cost: Some(0.003),
+                ..Default::default()
+            },
+        )]);
+        let pricing = crate::pricing::PricingService::new(model, HashMap::new());
+        let local_rows = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["zed".to_owned()],
+                Some(&pricing),
+                false,
+                &settings,
+            )
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let graph = |requirement| {
+            runtime
+                .block_on(crate::generate_graph_with_loaded_pricing(
+                    crate::ReportOptions {
+                        home_dir: Some(home.path().to_str().unwrap().to_owned()),
+                        clients: Some(vec!["zed".to_owned()]),
+                        scanner_settings: settings.clone(),
+                        ..Default::default()
+                    },
+                    Some(&pricing),
+                    requirement,
+                    None,
+                ))
+                .unwrap()
+        };
+        let dates = |rows: &[UnifiedMessage]| {
+            rows.iter()
+                .map(|row| (row.date.to_string(), row.tokens.total()))
+                .collect::<Vec<_>>()
+        };
+
+        let original = "2026-12-06".to_owned();
+        let continued = "2026-12-07".to_owned();
+        write_snapshot(&original, 64, 20, 12, 4);
+        let deferred_scan = || {
+            crate::parse_all_messages_deferred(
+                home.path().to_str().unwrap(),
+                &["zed".to_owned()],
+                Some(&pricing),
+                false,
+                &settings,
+            )
+        };
+        let (first, deferred) = deferred_scan();
+        let (_, stale) = deferred_scan();
+        assert_eq!(dates(&first), [(original.clone(), 100)]);
+        write_snapshot(&continued, 96, 30, 18, 6);
+        // The source advanced, but the 100-token observation is still the
+        // only available baseline until the next scan is persisted.
+        deferred.persist();
+        assert_eq!(
+            dates(&local_rows()),
+            [(original.clone(), 100), (continued.clone(), 50)]
+        );
+        stale.persist();
+
+        for _ in 0..2 {
+            let rows = local_rows();
+            assert_eq!(
+                dates(&rows),
+                [(original.clone(), 100), (continued.clone(), 50)]
+            );
+            assert!(rows.iter().all(|row| {
+                row.session_id == "native"
+                    && row.session_title.as_deref() == Some("A native Zed thread")
+                    && row.billing_identity.id() == Some("openai-subscribed")
+            }));
+            let aggregate = &crate::sessions::zed::parse_zed_sqlite(&db)[0];
+            let total = rows.iter().fold(TokenBreakdown::default(), |mut sum, row| {
+                sum += &row.tokens;
+                sum
+            });
+            assert_eq!(total, aggregate.tokens);
+            assert_eq!(total.total(), 150);
+            assert_eq!(
+                rows.iter().map(|row| row.message_count).sum::<i32>(),
+                aggregate.message_count
+            );
+
+            let local = graph(crate::GraphPricingRequirement::Lenient);
+            assert_eq!(
+                local
+                    .contributions
+                    .iter()
+                    .map(|day| day.totals.tokens)
+                    .collect::<Vec<_>>(),
+                [100, 50]
+            );
+            for requirement in [
+                crate::GraphPricingRequirement::LenientSourceOnly,
+                crate::GraphPricingRequirement::Submission,
+            ] {
+                let submitted = graph(requirement);
+                assert_eq!(submitted.contributions.len(), 1);
+                let day = &submitted.contributions[0];
+                assert_eq!(day.date, original);
+                assert_eq!(day.token_breakdown, total);
+                assert_eq!(day.totals.tokens, 150);
+                assert_eq!(day.clients[0].provider_id, "openai-subscribed");
+                assert!((submitted.summary.total_cost - local.summary.total_cost).abs() < 1e-9);
+            }
+        }
+
+        let cold_cache = TempDir::new().unwrap();
+        {
+            let _cold_env = sandbox_cache_env(cold_cache.path());
+            assert_eq!(dates(&local_rows()), [(original.clone(), 150)]);
+            assert_eq!(dates(&local_rows()), [(original.clone(), 150)]);
+        }
+
+        // A correction can shrink one counter while growing another. A
+        // clamped delta would retain stale usage and overstate the balance.
+        write_snapshot("2026-12-08", 94, 33, 18, 6);
+        assert_eq!(dates(&local_rows()), [(original.clone(), 151)]);
+        assert_eq!(dates(&local_rows()), [(original, 151)]);
+
+        // Pricing the slices independently would miss the aggregate's tier.
+        write_snapshot("2026-12-09", 100_000, 33, 18, 6);
+        let (intermediate, deferred) = deferred_scan();
+        assert_eq!(intermediate.len(), 2);
+        write_snapshot("2026-12-10", 200_000, 33, 18, 6);
+        deferred.persist();
+        let rows = local_rows();
+        assert_eq!(
+            dates(&rows),
+            [
+                ("2026-12-06".to_owned(), 151),
+                ("2026-12-09".to_owned(), 99_906),
+                ("2026-12-10".to_owned(), 100_000),
+            ],
+        );
+        let priced_independently: f64 = rows
+            .iter()
+            .map(|row| pricing.estimate_message(row).cost)
+            .sum();
+        let submitted = graph(crate::GraphPricingRequirement::Submission)
+            .summary
+            .total_cost;
+        assert!(submitted > priced_independently);
+        assert!((rows.iter().map(|row| row.cost).sum::<f64>() - submitted).abs() < 1e-9);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn zed_cache_reparses_v1_sqlite_entries_for_subscription_threads() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
@@ -8738,9 +9116,12 @@ mod tests {
             "CREATE TABLE threads (id TEXT, updated_at TEXT, data_type TEXT, data BLOB);",
         )
         .unwrap();
-        for (id, provider) in [("hosted", "zed.dev"), ("native", "openai-subscribed")] {
+        for (id, provider, model) in [
+            ("hosted", "zed.dev", "claude-sonnet-4-5"),
+            ("native", "openai-subscribed", "gpt-5.2"),
+        ] {
             let payload = serde_json::json!({
-                "model": {"provider": provider, "model": "gpt-5.2"},
+                "model": {"provider": provider, "model": model},
                 "cumulative_token_usage": {"input_tokens": 12, "output_tokens": 3}
             });
             conn.execute(
@@ -8762,19 +9143,26 @@ mod tests {
         ensure_cache_dir(shard.parent().unwrap()).unwrap();
         write_shard_with_limit(&shard, old, &[stale], MAX_CACHE_SHARD_BYTES).unwrap();
 
-        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
-            source_home.path().to_str().unwrap(),
-            &["zed".to_string()],
-            None,
-            false,
-            &crate::scanner::ScannerSettings::default(),
-        );
-        assert_eq!(messages.len(), 2);
-        let native = messages
-            .iter()
-            .find(|message| message.session_id == "native")
+        let graph = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::generate_graph_with_loaded_pricing(
+                crate::ReportOptions {
+                    home_dir: Some(source_home.path().to_str().unwrap().to_owned()),
+                    clients: Some(vec!["zed".to_owned()]),
+                    ..Default::default()
+                },
+                None,
+                crate::GraphPricingRequirement::LenientSourceOnly,
+                None,
+            ))
             .unwrap();
-        assert_eq!(native.provider_id, "openai-subscribed");
+        let day = &graph.contributions[0];
+        assert_eq!(day.clients.len(), 2);
+        let native = day
+            .clients
+            .iter()
+            .find(|row| row.provider_id == "openai-subscribed")
+            .unwrap();
         assert_eq!(native.tokens.total(), 15);
         assert_eq!(current.parser_version, 2);
     }
@@ -9204,7 +9592,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 20);
+        assert_eq!(cached.parser_version, 21);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -9312,8 +9700,8 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v20 replacement");
-        assert_eq!(fresh_entry.parser_version, 20);
+            .expect("the production scan must persist a v21 replacement");
+        assert_eq!(fresh_entry.parser_version, 21);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -9432,8 +9820,8 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v20 replacement");
-        assert_eq!(fresh_entry.parser_version, 20);
+            .expect("the production scan must persist a v21 replacement");
+        assert_eq!(fresh_entry.parser_version, 21);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -9519,13 +9907,13 @@ mod tests {
                 .count()
         };
 
-        // Cold (stale v19 entry rejected) and warm (fresh v20 entry).
+        // Cold (stale v19 entry rejected) and warm (fresh v21 entry).
         for _ in 0..2 {
             assert!(scan().is_empty());
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 20);
+        assert_eq!(entry.parser_version, 21);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
@@ -10648,7 +11036,7 @@ mod tests {
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 4);
+        assert_eq!(parser_version(ClientId::Vibe), 5);
     }
 
     #[test]
@@ -10658,12 +11046,12 @@ mod tests {
 
     #[test]
     fn test_qoder_parser_version() {
-        assert_eq!(parser_version(ClientId::Qoder), 5);
+        assert_eq!(parser_version(ClientId::Qoder), 6);
     }
 
     #[test]
     #[serial_test::serial]
-    fn test_qoder_v4_shard_invalidates_and_reparses_to_v5() {
+    fn test_qoder_v5_shard_invalidates_and_reparses_to_v6() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -10680,17 +11068,17 @@ mod tests {
             concat!(
                 r#"{"type":"user","uuid":"u-1","sessionId":"sess-test","cwd":"/work/sample-project","timestamp":"2026-11-07T10:00:00.000Z","message":{"role":"user","content":"Hello"}}"#,
                 "\n",
-                r#"{"type":"assistant","uuid":"a-1","sessionId":"sess-test","cwd":"/work/sample-project","timestamp":"2026-11-07T10:00:02.000Z","message":{"id":"msg_01","role":"assistant","model":"qmodel_preview","stop_reason":"end_turn","content":[{"type":"text","text":"Hi!"}],"usage":{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}"#,
+                r#"{"type":"assistant","uuid":"a-1","sessionId":"sess-test","cwd":"/work/sample-project","timestamp":"2026-11-07T10:00:02.000Z","message":{"id":"msg_01","role":"assistant","model":"qmodel_preview","stop_reason":"end_turn","content":[{"type":"text","text":"Hi!"}],"usage":{"context_usage_ratio":0.006,"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}"#,
                 "\n"
             ),
         )
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::Qoder);
-        assert_eq!(current_identity.parser_version, 5);
+        assert_eq!(current_identity.parser_version, 6);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
-            parser_version: 4,
+            parser_version: 5,
         };
         let fingerprint = SourceFingerprint::from_path(&source).unwrap();
         let stale_message = UnifiedMessage::new(
@@ -10729,7 +11117,7 @@ mod tests {
         let initial_cache = SourceMessageCache::load();
         assert!(
             initial_cache.get(current_identity, &source).is_none(),
-            "stale v4 entry must not match v5 lookup identity"
+            "stale v5 entry must not match v6 lookup identity"
         );
 
         let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
@@ -10741,16 +11129,17 @@ mod tests {
         );
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].model_id, "qmodel_preview");
-        assert_eq!(messages[0].tokens.input, 1200);
+        assert_eq!(messages[0].tokens.input, 700);
         assert_eq!(messages[0].tokens.output, 300);
         assert_ne!(messages[0].model_id, "qwen3-coder");
 
         let cache = SourceMessageCache::load();
         let rebuilt = cache
             .get(current_identity, &source)
-            .expect("the v5 parse must replace the stale v4 row");
-        assert_eq!(rebuilt.parser_version, 5);
+            .expect("the v6 parse must replace the stale v5 row");
+        assert_eq!(rebuilt.parser_version, 6);
         assert_eq!(rebuilt.messages.len(), 1);
+        assert_eq!(rebuilt.messages[0].tokens.input, 700);
         assert_eq!(rebuilt.messages[0].model_id, "qmodel_preview");
     }
 
@@ -11349,7 +11738,7 @@ mod tests {
             (
                 "antigravity generation database",
                 &[
-                    (ClientId::AntigravityCli, 0),
+                    (ClientId::AntigravityCli, 1),
                     (ClientId::AntigravityExtension, 0),
                 ],
             ),
@@ -12676,7 +13065,7 @@ mod tests {
             5,  // Proma
             2,  // Bb
         ];
-        let generation = parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4);
+        let generation = parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4, None);
         assert_ne!(generation, PRE_FOLD_GENERATION);
         assert_eq!(
             generation, POST_FOLD_GENERATION,
@@ -12714,10 +13103,10 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 3);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 4);
         assert_eq!(parser_version(ClientId::AntigravityExtension), 3);
 
-        for stale_version in [1, 2] {
+        for stale_version in [1, 2, 3] {
             let stale_generation = parser_generation_for_versions(
                 ClientId::ALL.iter().copied().map(|c| {
                     if c == ClientId::Antigravity
@@ -12730,19 +13119,20 @@ mod tests {
                     }
                 }),
                 CLAUDE_RETAINED_PARSE_GENERATION,
+                Some(CacheIdentity::zed_observed().parser_version),
             );
             assert_ne!(
                 parser_generation(),
                 stale_generation,
-                "bumping Antigravity family to v3 must invalidate v{stale_version} parser_generation(), \
-                 preventing stale warm caches from reusing pre-v3 totals"
+                "the current Antigravity family must invalidate v{stale_version} parser_generation(), \
+                 preventing stale warm caches from reusing pre-Orca totals"
             );
         }
     }
 
     #[test]
     #[serial_test::serial]
-    fn test_antigravity_v2_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
+    fn test_antigravity_previous_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -12824,10 +13214,11 @@ mod tests {
             ),
         ] {
             let current_identity = CacheIdentity::for_client(client);
-            assert_eq!(current_identity.parser_version, 3);
+            let version = parser_version(client);
+            assert_eq!(current_identity.parser_version, version);
             let stale_identity = CacheIdentity {
                 namespace: current_identity.namespace,
-                parser_version: 2,
+                parser_version: current_identity.parser_version - 1,
             };
             let fingerprint = SourceFingerprint::from_path(path).unwrap();
             let stale_message = UnifiedMessage::new(
@@ -12866,7 +13257,7 @@ mod tests {
                 SourceMessageCache::load()
                     .get(current_identity, path)
                     .is_none(),
-                "stale v2 entry for {client:?} must not match v3 lookup identity"
+                "previous entry for {client:?} must not match v{version} lookup identity"
             );
         }
 

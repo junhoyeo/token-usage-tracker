@@ -185,6 +185,49 @@ impl CodexTokenUsage {
     }
 }
 
+/// Presence is separate from arithmetic: a missing split contributes zero
+/// to accounting but is not an explicit zero when comparing response IDs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CodexUsageFields {
+    valid_for_attribution: bool,
+    cached: bool,
+    reasoning: bool,
+}
+
+impl CodexUsageFields {
+    fn from_usage(usage: &CodexTokenUsage) -> Self {
+        Self {
+            // Check raw counters before normalization clamps negatives to zero
+            // or chooses the larger of the two cache aliases.
+            valid_for_attribution: usage.input_tokens.is_some_and(|n| n >= 0)
+                && usage.output_tokens.is_some_and(|n| n >= 0)
+                && usage.cached_input_tokens.is_none_or(|n| n >= 0)
+                && usage.cache_read_input_tokens.is_none_or(|n| n >= 0)
+                && usage.reasoning_output_tokens.is_none_or(|n| n >= 0)
+                && usage
+                    .cached_input_tokens
+                    .zip(usage.cache_read_input_tokens)
+                    .is_none_or(|(a, b)| a == b),
+            cached: usage.cached_input_tokens.is_some() || usage.cache_read_input_tokens.is_some(),
+            reasoning: usage.reasoning_output_tokens.is_some(),
+        }
+    }
+
+    fn confirms(
+        self,
+        recorded: CodexTotals,
+        report: &CodexTokenUsage,
+        emitted: CodexTotals,
+    ) -> bool {
+        let fields = Self::from_usage(report);
+        self.valid_for_attribution
+            && fields.valid_for_attribution
+            && recorded.reports_same_response(emitted)
+            && (!self.cached || !fields.cached || recorded.cached == emitted.cached)
+            && (!self.reasoning || !fields.reasoning || recorded.reasoning == emitted.reasoning)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexTotals {
     input: i64,
@@ -449,6 +492,10 @@ pub(crate) struct CodexParseState {
     /// keeps it across incremental re-parses.
     #[serde(default)]
     pub pending_usage_record: Option<CodexPendingUsageRecord>,
+    /// Only consulted while the corresponding record is pending. Keep
+    /// the record layout itself readable by the v19 cache migration.
+    #[serde(default)]
+    pub pending_usage_fields: CodexUsageFields,
     /// Usage of the latest records emitted on their own, at most
     /// [`SETTLED_USAGE_RECORD_LIMIT`], oldest first.
     ///
@@ -496,6 +543,17 @@ pub(crate) struct CodexPendingUsageRecord {
 }
 
 impl CodexPendingUsageRecord {
+    /// Parser 19 stored normalized totals. Only a positive input and output
+    /// prove both counters were present. Treat ambiguous zero splits as
+    /// explicit to avoid matching a conflicting nonzero token_count.
+    pub(crate) fn legacy_usage_fields(&self) -> CodexUsageFields {
+        CodexUsageFields {
+            valid_for_attribution: self.usage.input > 0 && self.usage.output > 0,
+            cached: true,
+            reasoning: true,
+        }
+    }
+
     /// Whether usage a token_count emits reports this record's response.
     fn reported_by(&self, emitted: CodexTotals) -> bool {
         self.usage.reports_same_response(emitted)
@@ -868,6 +926,11 @@ fn record_limit_for_path(_path: &Path) -> usize {
 }
 
 impl CodexParseState {
+    fn take_pending_usage_record(&mut self) -> Option<CodexPendingUsageRecord> {
+        self.pending_usage_fields = CodexUsageFields::default();
+        self.pending_usage_record.take()
+    }
+
     /// Consume the settled record `emitted` reports, if there is one; see
     /// [`CodexParseState::settled_usage_records`].
     fn take_settled_usage_record(&mut self, emitted: CodexTotals) -> bool {
@@ -1153,6 +1216,11 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         if let Some(service_tier) = service_tier.clone() {
                             state.request_service_tier = Some(service_tier);
                         }
+                        state.pending_usage_fields = payload
+                            .usage
+                            .as_ref()
+                            .map(CodexUsageFields::from_usage)
+                            .unwrap_or_default();
                         state.pending_usage_record = payload
                             .usage
                             .as_ref()
@@ -1614,7 +1682,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         // The record just before a replayed parent snapshot
                         // is the parent's replayed record of that response,
                         // which the parent rollout counts already.
-                        state.pending_usage_record = None;
+                        state.take_pending_usage_record();
                         continue;
                     }
                     state.forked_child_inherited_baseline = None;
@@ -1704,9 +1772,41 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         .pending_usage_record
                         .as_ref()
                         .is_some_and(|record| record.reported_by(emitted_usage));
+                    // Settlement can use report order or matching totals alone.
+                    // Attribution requires explicit input/output, agreement
+                    // on shared splits, and compatible turn/model IDs. Never put
+                    // response evidence into the rollout replay key.
+                    let mut confirmed_response = None;
                     if reports_pending {
-                        // The same response: counted once, from here.
-                        state.pending_usage_record = None;
+                        let fields = state.pending_usage_fields;
+                        confirmed_response = state
+                            .take_pending_usage_record()
+                            .filter(|record| {
+                                info.last_token_usage
+                                    .as_ref()
+                                    .or(info.total_token_usage.as_ref())
+                                    .is_some_and(|report| {
+                                        fields.confirms(record.usage, report, emitted_usage)
+                                    })
+                                    && !state.session_owned_by_openclaw
+                                    && record
+                                        .turn_id
+                                        .as_deref()
+                                        .zip(state.current_turn_id.as_deref())
+                                        .is_none_or(|(recorded, current)| recorded == current)
+                                    && record
+                                        .model
+                                        .as_deref()
+                                        .zip(model.as_deref())
+                                        .is_none_or(|(recorded, current)| recorded == current)
+                            })
+                            .and_then(|record| record.response_id)
+                            .filter(|id| {
+                                !id.is_empty()
+                                    && id.len() <= 512
+                                    && id.trim() == id
+                                    && !id.contains(char::is_control)
+                            });
                     } else if state.take_settled_usage_record(emitted_usage) {
                         // A late report of a response whose record was
                         // already counted on its own. The baseline moves on,
@@ -1730,7 +1830,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                     } else {
                         // Outside compaction the next report confirms the
                         // record by order (see `pending_usage_record`).
-                        state.pending_usage_record = None;
+                        state.take_pending_usage_record();
                     }
 
                     let parsed_timestamp = parse_codex_entry_timestamp(entry.timestamp.as_deref());
@@ -1749,6 +1849,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         timestamp,
                         tokens,
                     );
+                    message.codex_response_id = confirmed_response;
                     message.service_tier = state
                         .request_service_tier
                         .clone()
@@ -1978,7 +2079,7 @@ fn emit_unconfirmed_usage_record(
     fallback_timestamp_indices: &mut Vec<usize>,
     pending_model_messages: &mut Vec<PendingCodexMessage>,
 ) {
-    let Some(record) = state.pending_usage_record.take() else {
+    let Some(record) = state.take_pending_usage_record() else {
         return;
     };
     let tokens = record.usage.into_tokens();
@@ -6018,6 +6119,135 @@ mod tests {
             .unwrap()
             .starts_with("codex:token_count")));
         assert_eq!(total_tokens(&messages), 385);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.codex_response_id.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("resp-1"), Some("resp-2"), Some("resp-3")]
+        );
+    }
+
+    fn parse_usage_pair(
+        recorded: &serde_json::Value,
+        reported: &serde_json::Value,
+    ) -> Vec<UnifiedMessage> {
+        use serde_json::json;
+        let ts = "2026-10-01T00:01:00Z";
+        let record = json!({
+            "type": "token_usage_record",
+            "timestamp": ts,
+            "payload": {
+                "thread_id": COMPACTION_THREAD,
+                "turn_id": "turn-1",
+                "response_id": "resp",
+                "usage": recorded
+            }
+        });
+        let report = json!({
+            "type": "event_msg",
+            "timestamp": ts,
+            "payload": { "type": "token_count", "info": { "last_token_usage": reported } }
+        });
+        let file = create_test_file(
+            &(session_meta_line("codex_vscode")
+                + &turn_lines(ts, "turn-1")
+                + &format!("{record}\n{report}\n")),
+        );
+        parse_codex_file(file.path())
+    }
+
+    #[test]
+    fn codex_response_ids_require_matching_reported_splits_but_allow_missing_ones() {
+        use serde_json::json;
+        let full = json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":80,"reasoning_output_tokens":3});
+        let minimal = json!({"input_tokens":100,"output_tokens":10});
+        for (recorded, reported, expected) in [
+            (minimal.clone(), full.clone(), true),
+            (full.clone(), minimal.clone(), true),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":80,"cache_read_input_tokens":0}),
+                full.clone(),
+                false,
+            ),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":80}),
+                full.clone(),
+                true,
+            ),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}),
+                full.clone(),
+                false,
+            ),
+            (
+                full.clone(),
+                json!({"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":0}),
+                false,
+            ),
+            (
+                json!({"input_tokens":100}),
+                json!({"input_tokens":100,"output_tokens":0}),
+                false,
+            ),
+        ] {
+            let rows = parse_usage_pair(&recorded, &reported);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].codex_response_id.as_deref(),
+                expected.then_some("resp"),
+                "{recorded} / {reported}"
+            );
+            assert_eq!(
+                rows[0].tokens.cache_read,
+                reported["cached_input_tokens"].as_i64().unwrap_or(0)
+            );
+        }
+    }
+
+    #[test]
+    fn codex_invalid_splits_cannot_confirm_a_response_after_normalization() {
+        use serde_json::json;
+        let valid = json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":0,"reasoning_output_tokens":0});
+        for key in [
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "reasoning_output_tokens",
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = json!(-1);
+            for (recorded, reported) in [(&invalid, &valid), (&valid, &invalid)] {
+                let rows = parse_usage_pair(recorded, reported);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(total_tokens(&rows), 110);
+                assert!(
+                    rows[0].codex_response_id.is_none(),
+                    "{recorded} / {reported}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_weak_confirmation_settles_usage_without_gateway_evidence() {
+        let ts = "2026-10-01T00:01:00Z";
+        for (id, turn, usage) in [
+            ("resp", "turn-1", (100, 79, 10)),
+            ("resp", "turn-1", (101, 80, 10)),
+            ("resp", "different", (100, 80, 10)),
+            (" ", "turn-1", (100, 80, 10)),
+        ] {
+            let file = create_test_file(
+                &(session_meta_line("codex_vscode")
+                    + &turn_lines(ts, "turn-1")
+                    + &record_line(ts, turn, id, usage)
+                    + &token_count_line(ts, (100, 80, 10), (100, 80, 10))),
+            );
+            let messages = parse_codex_file(file.path());
+            assert_eq!(messages.len(), 1);
+            assert_eq!(total_tokens(&messages), 110);
+            assert!(messages[0].codex_response_id.is_none(), "{turn}, {usage:?}");
+        }
     }
 
     #[test]
@@ -6099,6 +6329,10 @@ mod tests {
 
         assert_eq!(second.messages.len(), 1);
         assert_eq!(total_tokens(&second.messages), 110);
+        assert_eq!(
+            second.messages[0].codex_response_id.as_deref(),
+            Some("resp-1")
+        );
         assert!(second.state.pending_usage_record.is_none());
     }
 

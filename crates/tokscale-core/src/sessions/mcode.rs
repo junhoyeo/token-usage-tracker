@@ -1,10 +1,12 @@
-//! MiniMax Code headless stream parser.
+//! MiniMax Code headless stream and optional shared runtime history parser.
 //!
 //! `mcode exec --output-format stream-json` emits projected Runtime events as
 //! JSONL. Legacy assistant `message` events carry usage and are paired with a
 //! final `exec.result`; envelope streams carry both usage and model identity in
 //! `exec.completed.result`. Tokscale never guesses a model from display text or
 //! local configuration.
+
+pub(crate) mod runtime;
 
 use super::utils::{file_modified_timestamp_ms, lossy_lines};
 use super::UnifiedMessage;
@@ -20,13 +22,16 @@ struct PendingUsage {
     tokens: TokenBreakdown,
 }
 
-/// Parse one Tokscale-captured MiniMax Code JSONL stream.
+/// Parse a selected runtime manifest or a Tokscale-captured MiniMax Code JSONL stream.
 ///
 /// A partial stream without a model-bearing final result (`exec.result` or
 /// `exec.completed.result`) is deliberately ignored. The token counts are
 /// still present in that case, but attributing them to a guessed model could
 /// attach the wrong price.
 pub fn parse_mcode_file(path: &Path) -> Vec<UnifiedMessage> {
+    if runtime::is_manifest(path) {
+        return runtime::parse_session(path).unwrap_or_default();
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
@@ -152,12 +157,18 @@ pub fn parse_mcode_file(path: &Path) -> Vec<UnifiedMessage> {
                 };
 
                 for (index, usage) in pending.into_iter().enumerate() {
-                    let dedup_key = format!(
-                        "mcode:{session_id}:{turn_id}:{index}:{}:{}:{}:{}",
-                        usage.tokens.input,
-                        usage.tokens.output,
-                        usage.tokens.cache_read,
-                        usage.tokens.cache_write
+                    let dedup_key = runtime::key(
+                        session_id,
+                        turn_id,
+                        runtime::Identity::Capture(
+                            index,
+                            [
+                                usage.tokens.input,
+                                usage.tokens.output,
+                                usage.tokens.cache_read,
+                                usage.tokens.cache_write,
+                            ],
+                        ),
                     );
                     let mut message = UnifiedMessage::new_with_dedup(
                         "mcode",

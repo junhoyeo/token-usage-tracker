@@ -79,6 +79,8 @@ export async function resolvePublicUsernameOwner(
     avatarUrl: usersTable.avatarUrl,
     createdAt: usersTable.createdAt,
     updatedAt: usersTable.updatedAt,
+    // Public readers need the owner's hide list to filter what they show.
+    hiddenUsage: usersTable.hiddenUsage,
   };
   const matches = await dbClient
     .select(fields)

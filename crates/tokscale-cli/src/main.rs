@@ -7,6 +7,7 @@ mod commands;
 mod cursor;
 mod device;
 mod devin_cloud;
+mod factory_auth;
 mod factory_cloud;
 mod hindsight;
 mod paths;
@@ -622,6 +623,12 @@ enum CodexSubcommand {
     },
     #[command(about = "Show an opt-in Codex account-activity snapshot")]
     Activity {
+        #[arg(
+            long,
+            value_name = "UUID",
+            help = "Look up token usage for one Codex thread in the active workspace"
+        )]
+        thread: Option<uuid::Uuid>,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
@@ -8417,7 +8424,7 @@ fn run_codex_command(subcommand: CodexSubcommand) -> Result<()> {
         CodexSubcommand::Status { name, json } => {
             commands::usage::codex::run_codex_status(name, json)
         }
-        CodexSubcommand::Activity { json } => commands::codex_activity::run(json),
+        CodexSubcommand::Activity { thread, json } => commands::codex_activity::run(thread, json),
     }
 }
 
@@ -9877,7 +9884,10 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Codex {
-                subcommand: CodexSubcommand::Activity { json: true }
+                subcommand: CodexSubcommand::Activity {
+                    thread: None,
+                    json: true
+                }
             })
         ));
     }

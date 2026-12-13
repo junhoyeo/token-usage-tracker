@@ -17,6 +17,7 @@ import { formatRelativeTime } from "@/lib/format";
 import { useSettings } from "@/lib/useSettings";
 import { COMMON_TIMEZONE_GROUPS, getBrowserTimeZone } from "@/lib/timezone";
 import { avatarSrc } from "@/lib/avatar";
+import { HiddenUsageSection } from "./HiddenUsageSection";
 
 interface User {
   id: string;
@@ -1451,6 +1452,8 @@ export default function SettingsClient() {
             </TokenList>
           )}
         </Section>
+
+        <HiddenUsageSection />
 
         <DangerSection
           style={{ backgroundColor: "var(--service-surface)" }}
