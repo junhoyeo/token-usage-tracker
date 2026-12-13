@@ -3,7 +3,7 @@
 //! Uses walkdir with rayon for parallel directory traversal.
 
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -545,8 +545,68 @@ fn scan_aside_accounts(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
+struct DiscoveredFile {
+    path: PathBuf,
+    /// Regular non-symlink child dirent (`depth > 0`) from `WalkDir`.
+    regular_dirent: bool,
+}
+
+/// Resolves regular `WalkDir` leaves via cached parent canonicalization; symlinks
+/// and `depth == 0` roots fall back to `std::fs::canonicalize`.
+#[derive(Default)]
+struct CanonicalPathCache {
+    dirs: HashMap<PathBuf, Option<PathBuf>>,
+    direct_paths: HashSet<PathBuf>,
+}
+
+impl CanonicalPathCache {
+    fn mark_direct(&mut self, path: &Path) {
+        self.direct_paths.insert(path.to_path_buf());
+    }
+
+    fn canonicalize_discovered(&mut self, entry: &DiscoveredFile) -> PathBuf {
+        if !entry.regular_dirent {
+            self.mark_direct(&entry.path);
+            return std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+        }
+        self.canonicalize_regular(&entry.path)
+    }
+
+    fn canonicalize_known(&mut self, path: &Path) -> PathBuf {
+        if self.direct_paths.contains(path) {
+            return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        }
+        self.canonicalize_regular(path)
+    }
+
+    fn canonicalize_regular(&mut self, path: &Path) -> PathBuf {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            if let Some(cached) = self.dirs.get(parent) {
+                if let Some(canonical_parent) = cached {
+                    return canonical_parent.join(file_name);
+                }
+            } else {
+                let resolved = std::fs::canonicalize(parent).ok();
+                let result = resolved.as_ref().map(|dir| dir.join(file_name));
+                self.dirs.insert(parent.to_path_buf(), resolved);
+                if let Some(key) = result {
+                    return key;
+                }
+            }
+        }
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 /// Scan a single directory for session files
 pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
+    scan_directory_entries(root, pattern)
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect()
+}
+
+fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
     if !std::path::Path::new(root).exists() {
         return Vec::new();
     }
@@ -569,7 +629,7 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
     // and merely unpruned.
     let prune_extension_siblings = pattern == "codebuddy-extension-log";
 
-    let mut paths: Vec<PathBuf> = WalkDir::new(root)
+    let mut entries: Vec<DiscoveredFile> = WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| {
             if !prune_extension_siblings || !e.file_type().is_dir() {
@@ -861,13 +921,19 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
                 _ => false,
             }
         })
-        .map(|e| e.path().to_path_buf())
+        .map(|e| {
+            let file_type = e.file_type();
+            DiscoveredFile {
+                regular_dirent: e.depth() > 0 && file_type.is_file() && !file_type.is_symlink(),
+                path: e.into_path(),
+            }
+        })
         .collect();
-    // Sort for deterministic ordering. sort_unstable() is sufficient (no stability
+    // Sort for deterministic ordering. sort_unstable_by() is sufficient (no stability
     // requirement for PathBuf) and avoids allocation. Note: ordering is byte-lexical,
     // not case-normalized (known Windows/macOS caveat for mixed-case paths).
-    paths.sort_unstable();
-    paths
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    entries
 }
 
 /// Parse a `TOKSCALE_EXTRA_DIRS`-formatted string into (ClientId, path) pairs.
@@ -3623,8 +3689,14 @@ fn scan_all_clients_with_env_strategy_inner(
                 // `scan_aside_accounts` for why its declared pattern is inert.
                 let files = if client_id == ClientId::Aside {
                     scan_aside_accounts(Path::new(&path))
+                        .into_iter()
+                        .map(|path| DiscoveredFile {
+                            path,
+                            regular_dirent: false,
+                        })
+                        .collect()
                 } else {
-                    scan_directory(&path, pattern)
+                    scan_directory_entries(&path, pattern)
                 };
                 (client_id, path, files)
             })
@@ -3632,17 +3704,18 @@ fn scan_all_clients_with_env_strategy_inner(
     };
     let scan_workers = std::thread::available_parallelism()
         .map_or(2, |cores| cores.get().min(SCAN_WORKER_CEILING));
-    let scan_results: Vec<(ClientId, String, Vec<PathBuf>)> = match rayon::ThreadPoolBuilder::new()
-        .num_threads(scan_workers)
-        .thread_name(|i| format!("tokscale-scan-{i}"))
-        .build()
-    {
-        Ok(pool) => pool.install(|| scan(tasks)),
-        // A pool that will not build is not worth failing the scan over. The
-        // global pool still produces correct results, just with the contention
-        // this cap exists to avoid.
-        Err(_) => scan(tasks),
-    };
+    let scan_results: Vec<(ClientId, String, Vec<DiscoveredFile>)> =
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(scan_workers)
+            .thread_name(|i| format!("tokscale-scan-{i}"))
+            .build()
+        {
+            Ok(pool) => pool.install(|| scan(tasks)),
+            // A pool that will not build is not worth failing the scan over. The
+            // global pool still produces correct results, just with the contention
+            // this cap exists to avoid.
+            Err(_) => scan(tasks),
+        };
 
     // Aggregate results, deduplicating canonical file paths across overlapping
     // roots while preserving one copy per client. Cherry Studio's V1 and V2
@@ -3650,20 +3723,25 @@ fn scan_all_clients_with_env_strategy_inner(
     // its path selection until V2 can win over a V1 counterpart.
     let mut seen: HashSet<(ClientId, PathBuf)> = HashSet::new();
     let mut cherry_files: Vec<(bool, String, PathBuf)> = Vec::new();
+    let mut canonical_cache = CanonicalPathCache::default();
     for (client_id, root, files) in scan_results {
-        for file in files {
+        for discovered in files {
             if client_id == ClientId::CherryStudio {
                 let is_v2 = is_cherrystudio_v2_root(Path::new(&root));
-                let rel = file
+                let rel = discovered
+                    .path
                     .strip_prefix(&root)
-                    .unwrap_or(&file)
+                    .unwrap_or(&discovered.path)
                     .to_string_lossy()
                     .to_string();
-                cherry_files.push((is_v2, rel, file));
+                if !discovered.regular_dirent {
+                    canonical_cache.mark_direct(&discovered.path);
+                }
+                cherry_files.push((is_v2, rel, discovered.path));
             } else {
-                let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                let key = canonical_cache.canonicalize_discovered(&discovered);
                 if seen.insert((client_id, key)) {
-                    result.get_mut(client_id).push(file);
+                    result.get_mut(client_id).push(discovered.path);
                 }
             }
         }
@@ -3679,7 +3757,7 @@ fn scan_all_clients_with_env_strategy_inner(
     result.micode_dbs = dedup_dbs_by_canonical_path(micode_dbs);
 
     for file in dedupe_cherrystudio_transcripts(cherry_files) {
-        let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        let key = canonical_cache.canonicalize_known(&file);
         if seen.insert((ClientId::CherryStudio, key)) {
             result.get_mut(ClientId::CherryStudio).push(file);
         }
@@ -3700,12 +3778,11 @@ fn scan_all_clients_with_env_strategy_inner(
                 crate::sessions::openclaw::classify_openclaw_jsonl(path)
                     == crate::sessions::openclaw::OpenClawJsonlKind::CodexRollout
             })
-            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+            .map(|path| canonical_cache.canonicalize_known(path))
             .collect();
         if !openclaw_rollouts.is_empty() {
             result.get_mut(ClientId::Codex).retain(|path| {
-                let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                !openclaw_rollouts.contains(&key)
+                !openclaw_rollouts.contains(&canonical_cache.canonicalize_known(path))
             });
         }
     }
@@ -10866,5 +10943,99 @@ mod tests {
             Some(epoch + std::time::Duration::from_secs(1)),
             Some(epoch),
         ));
+    }
+
+    #[test]
+    fn canonical_path_cache_matches_fs_canonicalize_across_regular_unicode_and_depth0_entries() {
+        let temp = TempDir::new().unwrap();
+        let nested = temp.path().join("sessions/2026/12");
+        fs::create_dir_all(&nested).unwrap();
+        let regular = nested.join("rollout-café-01.jsonl");
+        let second = nested.join("rollout-02.jsonl");
+        fs::write(&regular, "{}\n").unwrap();
+        fs::write(&second, "{}\n").unwrap();
+
+        let entries = scan_directory_entries(temp.path().to_str().unwrap(), "*.jsonl");
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.regular_dirent));
+
+        let mut cache = CanonicalPathCache::default();
+        for entry in &entries {
+            let expected = fs::canonicalize(&entry.path).unwrap();
+            assert_eq!(cache.canonicalize_discovered(entry), expected);
+            assert_eq!(cache.canonicalize_known(&entry.path), expected);
+        }
+        assert_eq!(cache.dirs.len(), 1);
+
+        // Single-file root (`depth == 0`) falls back to direct canonicalize.
+        let single = scan_directory_entries(regular.to_str().unwrap(), "*.jsonl");
+        assert_eq!(single.len(), 1);
+        assert!(!single[0].regular_dirent);
+        assert_eq!(
+            cache.canonicalize_discovered(&single[0]),
+            fs::canonicalize(&regular).unwrap()
+        );
+
+        let missing = DiscoveredFile {
+            path: temp.path().join("missing-dir/ghost.jsonl"),
+            regular_dirent: true,
+        };
+        assert_eq!(cache.canonicalize_discovered(&missing), missing.path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_cache_preserves_symlink_dedup_and_openclaw_ownership() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let codex_day = home.join(".codex/sessions/2026/12");
+        let oc_dir = home.join(".openclaw/agents/main/agent/codex-home/sessions/2026/12");
+        fs::create_dir_all(&codex_day).unwrap();
+        fs::create_dir_all(&oc_dir).unwrap();
+
+        let real = codex_day.join("rollout-real.jsonl");
+        let oc_file = oc_dir.join("rollout-oc.jsonl");
+        fs::write(&real, "{}\n").unwrap();
+        fs::write(&oc_file, "{}\n").unwrap();
+
+        symlink(&real, codex_day.join("rollout-link.jsonl")).unwrap();
+        // Direct file symlink inside Codex's tree exercises `direct_paths` in `canonicalize_known`.
+        symlink(&oc_file, codex_day.join("rollout-oc-link.jsonl")).unwrap();
+        // Subtree symlink survives scan-root dedup and exercises `CanonicalPathCache`.
+        let dir_link = home.join("linked-codex-subtree");
+        let oc_link = home.join("linked-oc-codex");
+        symlink(home.join(".codex/sessions/2026"), &dir_link).unwrap();
+        symlink(&oc_dir, &oc_link).unwrap();
+
+        let mut settings = ScannerSettings::default();
+        settings
+            .extra_scan_paths
+            .entry("codex".to_string())
+            .or_default()
+            .extend([dir_link, oc_link]);
+
+        let clients = ["codex".to_string(), "openclaw".to_string()];
+        let first = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &clients,
+            false,
+            &settings,
+        );
+        let second = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &clients,
+            false,
+            &settings,
+        );
+
+        assert_eq!(first.get(ClientId::OpenClaw).len(), 1);
+        assert_eq!(first.get(ClientId::Codex).len(), 1);
+        assert_eq!(first.get(ClientId::Codex), second.get(ClientId::Codex));
+        assert_eq!(
+            fs::canonicalize(&first.get(ClientId::Codex)[0]).unwrap(),
+            fs::canonicalize(&real).unwrap()
+        );
     }
 }
