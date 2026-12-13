@@ -2709,8 +2709,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         F: Fn(&Path) -> Vec<UnifiedMessage> + Sync,
     {
         let cache_identity = message_cache::CacheIdentity::for_client(scan_client);
-        let outcomes: Vec<CachedParseOutcome> = scan_result
-            .get(scan_client)
+        let paths = scan_result.get(scan_client);
+        source_cache.preload_namespace(scan_client.as_str(), paths);
+        let outcomes: Vec<CachedParseOutcome> = paths
             .par_iter()
             .map(|path| {
                 let mut outcome =
@@ -3609,6 +3610,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // suppress legacy JSON overlap by message identity.
     let mut opencode_seen: HashSet<String> = HashSet::new();
     let mut opencode_sqlite_locations: HashMap<String, HashSet<String>> = HashMap::new();
+    source_cache.preload_namespace(
+        ClientId::OpenCode.as_str(),
+        scan_result
+            .opencode_dbs
+            .iter()
+            .chain(scan_result.get(ClientId::OpenCode)),
+    );
 
     for db_path in &scan_result.opencode_dbs {
         let CachedParseOutcome {
@@ -3726,8 +3734,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let bb_claude_sessions = sessions::bb::claude_sessions_named(&bb_messages);
 
     let claude_home = PathBuf::from(home_dir);
-    let mut claude_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Claude)
+    let claude_paths = scan_result.get(ClientId::Claude);
+    source_cache.preload_namespace(ClientId::Claude.as_str(), claude_paths);
+    let mut claude_outcomes: Vec<CachedParseOutcome> = claude_paths
         .par_iter()
         .map(|path| {
             // Claude Code rewrites a transcript in place on resume/compact,
@@ -3897,8 +3906,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // and the flush filter decides — a `synthetic` request keeps the ones a
     // synthetic gateway served, whether or not codex was asked for by name.
     let mut recorded_codex_turns = RecordedCodexTurns::default();
-    let codex_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = scan_result
-        .get(ClientId::Codex)
+    let codex_paths = scan_result.get(ClientId::Codex);
+    source_cache.preload_namespace(ClientId::Codex.as_str(), codex_paths);
+    let codex_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = codex_paths
         .par_iter()
         .map(|path| {
             let mut outcome =
@@ -4096,8 +4106,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         );
     }
 
-    let gemini_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
-        .get(ClientId::Gemini)
+    let gemini_paths = scan_result.get(ClientId::Gemini);
+    source_cache.preload_namespace(ClientId::Gemini.as_str(), gemini_paths);
+    let gemini_outcomes: Vec<(PathBuf, CachedParseOutcome)> = gemini_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
@@ -4135,6 +4146,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // so cold and warm scans can build the same proof from the same messages.
     if include_synthetic || clients.iter().any(|client| client == "cursor") {
         let cursor_paths = scan_result.get(ClientId::Cursor);
+        source_cache.preload_namespace(ClientId::Cursor.as_str(), cursor_paths);
         // Readability comes from the lane's own parse. A warm cache hit serves
         // the rows of an unchanged file, so no history is missing there; only a
         // parse can find a source that no longer reads. Probing every source
@@ -4391,8 +4403,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    let droid_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Droid)
+    let droid_paths = scan_result.get(ClientId::Droid);
+    source_cache.preload_namespace(ClientId::Droid.as_str(), droid_paths);
+    let droid_outcomes: Vec<CachedParseOutcome> = droid_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint(
@@ -4453,6 +4466,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
+        source_cache.preload_namespace(
+            ClientId::Codex.as_str(),
+            openclaw_codex_rollouts.iter().copied(),
+        );
         let rollout_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = openclaw_codex_rollouts
             .par_iter()
             .map(|path| {
@@ -4496,6 +4513,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
+        source_cache.preload_namespace(
+            ClientId::OpenClaw.as_str(),
+            scan_result
+                .openclaw_dbs
+                .iter()
+                .chain(openclaw_transcripts.iter().copied()),
+        );
         let openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
             .openclaw_dbs
             .par_iter()

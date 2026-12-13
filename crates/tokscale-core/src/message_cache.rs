@@ -8,8 +8,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::hash::{Hash, Hasher};
+#[cfg(test)]
+use std::io::BufReader;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
@@ -2710,15 +2714,19 @@ impl CacheKey {
         }
     }
 
-    fn shard(&self) -> CacheShardKey {
+    fn shard_index(&self) -> usize {
         let mut hasher = Sha256::new();
         hasher.update(self.namespace.as_bytes());
         hasher.update([0]);
         self.path.update_digest(&mut hasher);
         let digest = hasher.finalize();
+        usize::from(digest[0]) % CACHE_SHARD_COUNT
+    }
+
+    fn shard(&self) -> CacheShardKey {
         CacheShardKey {
             namespace: self.namespace.clone(),
-            index: usize::from(digest[0]) % CACHE_SHARD_COUNT,
+            index: self.shard_index(),
         }
     }
 }
@@ -3875,24 +3883,223 @@ struct CachedShardEnvelope {
     payload: Vec<u8>,
 }
 
+#[derive(Deserialize)]
+struct CachedShardEnvelopeRef<'a> {
+    format_version: u32,
+    parser_namespace: &'a str,
+    parser_version: u32,
+    payload: &'a [u8],
+}
+
 #[derive(Debug, Clone)]
 enum DeletionReason {
     Invalidated(SourceFingerprint),
     Missing,
 }
 
-/// The mutable half of [`SourceMessageCache`].
-///
-/// It lives behind one mutex because the parse lanes hold the cache by shared
-/// reference from inside `rayon` closures, and both of the memory properties
-/// this type is responsible for need to mutate through that shared reference:
-/// a namespace's shards are read on first use, and an entry's message payload
-/// is handed to its one consumer instead of being cloned out from under a copy
-/// the cache keeps forever. Every critical section is a hash lookup plus a
-/// couple of `mem::take`s, except the once-per-namespace shard read.
+const CACHE_BUCKET_COUNT: usize = 64;
+
+fn bucket_index(key: &CacheKey) -> usize {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) & (CACHE_BUCKET_COUNT - 1)
+}
+
+fn namespace_slot(namespace: &str) -> Option<usize> {
+    if namespace == "synthetic" {
+        return Some(ClientId::COUNT);
+    }
+    ClientId::from_str(namespace).map(|client| client as usize)
+}
+
+#[cfg(unix)]
+struct KnownExistingPaths<'a>(HashSet<&'a [u8]>);
+
+#[cfg(not(unix))]
+struct KnownExistingPaths<'a>(HashSet<CachedPath>, std::marker::PhantomData<&'a ()>);
+
+impl<'a> KnownExistingPaths<'a> {
+    fn from_iter<P: AsRef<Path> + ?Sized + 'a>(paths: impl IntoIterator<Item = &'a P>) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Self(
+                paths
+                    .into_iter()
+                    .map(|path| path.as_ref().as_os_str().as_bytes())
+                    .collect(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            Self(
+                paths
+                    .into_iter()
+                    .map(|path| CachedPath::from_path(path.as_ref()))
+                    .collect(),
+                std::marker::PhantomData,
+            )
+        }
+    }
+
+    fn contains(&self, path: &CachedPath) -> bool {
+        #[cfg(unix)]
+        {
+            self.0.contains(path.0.as_slice())
+        }
+        #[cfg(not(unix))]
+        {
+            self.0.contains(path)
+        }
+    }
+}
+
+struct EntrySlot {
+    entry: CachedSourceEntry,
+    dirty: bool,
+}
+
+struct LoadedShardEntry {
+    key: CacheKey,
+    entry: CachedSourceEntry,
+    repaired: bool,
+}
+
+enum LoadedShardOutcome {
+    Missing,
+    Stale,
+    Invalid {
+        path: PathBuf,
+        error: String,
+    },
+    Loaded {
+        migrated: bool,
+        missing_keys: Vec<CacheKey>,
+        entries: Vec<LoadedShardEntry>,
+    },
+}
+
+fn open_namespace_shards(namespace: &'static str) -> Option<(File, Vec<(CacheShardKey, PathBuf)>)> {
+    let shard_root = cache_shard_dir()?;
+    let lock_path = cache_lock_path()?;
+    if let Err(error) = ensure_cache_dir(&shard_root) {
+        warn_cache_failure_once(
+            "source message cache directory is unavailable",
+            &shard_root,
+            &error,
+        );
+        return None;
+    }
+    // The shard directory is now known-usable, which is the point at which
+    // the v1 monolith is provably unreachable. Doing it here rather than at
+    // startup keeps it off the path of runs that never touch the cache.
+    remove_legacy_monolith_cache_once();
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            warn_cache_failure_once(
+                "source message cache lock is unavailable",
+                &lock_path,
+                &error,
+            );
+            return None;
+        }
+    };
+    if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
+        warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
+        return None;
+    }
+
+    let parser_dir = shard_root.join(namespace);
+    let read_dir = match fs::read_dir(&parser_dir) {
+        Ok(read_dir) => read_dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn_cache_failure_once(
+                "source message cache parser directory is unreadable",
+                &parser_dir,
+                &error,
+            );
+            return None;
+        }
+    };
+
+    let mut shard_files = Vec::new();
+    for dir_entry in read_dir.filter_map(Result::ok) {
+        let Some(index) = parse_shard_filename(&dir_entry.file_name()) else {
+            continue;
+        };
+        let shard_key = CacheShardKey {
+            namespace: namespace.to_string(),
+            index,
+        };
+        shard_files.push((shard_key, dir_entry.path()));
+    }
+    shard_files.sort_unstable_by_key(|(shard_key, _)| shard_key.index);
+    Some((lock_file, shard_files))
+}
+
+fn load_shard_file(
+    shard_key: CacheShardKey,
+    path: PathBuf,
+    identity: CacheIdentity,
+    known_existing: Option<&KnownExistingPaths<'_>>,
+) -> (CacheShardKey, LoadedShardOutcome) {
+    debug_assert_eq!(
+        path.file_name().and_then(parse_shard_filename),
+        Some(shard_key.index)
+    );
+    let (raw_entries, migrated) = match read_shard(&path, identity) {
+        ShardReadStatus::Loaded(entries) => (entries, false),
+        ShardReadStatus::Migrated(entries) => (entries, true),
+        ShardReadStatus::Missing => return (shard_key, LoadedShardOutcome::Missing),
+        ShardReadStatus::Stale => return (shard_key, LoadedShardOutcome::Stale),
+        ShardReadStatus::Invalid(error) => {
+            return (shard_key, LoadedShardOutcome::Invalid { path, error });
+        }
+    };
+
+    let mut missing_keys = Vec::new();
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for mut entry in raw_entries {
+        let key = CacheKey::from_entry(&entry);
+        let repaired_billing = entry.remove_legacy_claude_tool_result_billing();
+        // Only retained Claude history can outlive a missing source;
+        // an ordinary deleted session must stop contributing usage.
+        let source_exists = known_existing.is_some_and(|known| known.contains(&key.path))
+            || key.path.to_path_buf().exists();
+        if !source_exists && !entry.holds_retained_history() {
+            missing_keys.push(key);
+            continue;
+        }
+        let repaired_placeholders = entry.remove_claude_synthetic_placeholders();
+        entries.push(LoadedShardEntry {
+            key,
+            entry,
+            repaired: repaired_billing || repaired_placeholders,
+        });
+    }
+
+    (
+        shard_key,
+        LoadedShardOutcome::Loaded {
+            migrated,
+            missing_keys,
+            entries,
+        },
+    )
+}
+
+/// Namespace-load and dirty/rewrite metadata behind one mutex; entry payloads
+/// live in the 64 striped `buckets`.
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<CacheKey, CachedSourceEntry>,
     /// Namespaces whose shards were already read (or attempted). Recorded even
     /// when the read fails so a broken cache directory cannot make every file
     /// in a lane retry the same I/O.
@@ -3944,12 +4151,21 @@ impl Drop for TestSourceCachePersistObserverGuard {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct SourceMessageCache {
     state: Mutex<CacheState>,
+    /// Striped by key hash; lock order is always `state` -> one bucket.
+    buckets: Box<[Mutex<HashMap<CacheKey, EntrySlot>>]>,
+    /// Release-stored after a namespace's shards populate `buckets`; Acquire-read by warm `take()`.
+    loaded_slots: [AtomicBool; ClientId::COUNT + 1],
     /// `false` for [`SourceCachePolicy::InMemory`] callers, who must never
     /// touch the on-disk shards.
     persistent: bool,
+}
+
+impl Default for SourceMessageCache {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 // A shard can be as large as `MAX_CACHE_SHARD_BYTES`, and one transaction
@@ -3997,15 +4213,25 @@ where
 }
 
 impl SourceMessageCache {
+    fn new(persistent: bool) -> Self {
+        let buckets = (0..CACHE_BUCKET_COUNT)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            state: Mutex::new(CacheState::default()),
+            buckets,
+            loaded_slots: std::array::from_fn(|_| AtomicBool::new(false)),
+            persistent,
+        }
+    }
+
     /// Opens the persistent cache without reading any shard.
     ///
     /// Shards are read per namespace on first access, so a scan that only
     /// looks at one client never deserializes another client's history.
     pub(crate) fn load() -> Self {
-        Self {
-            state: Mutex::new(CacheState::default()),
-            persistent: true,
-        }
+        Self::new(true)
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
@@ -4014,7 +4240,148 @@ impl SourceMessageCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Reads `namespace`'s shards into `state` the first time it is needed.
+    fn bucket(&self, key: &CacheKey) -> std::sync::MutexGuard<'_, HashMap<CacheKey, EntrySlot>> {
+        self.buckets[bucket_index(key)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_namespace_loaded_fast(&self, namespace: &str) -> bool {
+        namespace_slot(namespace)
+            .is_some_and(|slot| self.loaded_slots[slot].load(Ordering::Acquire))
+    }
+
+    fn mark_namespace_loaded(&self, namespace: &str) {
+        if let Some(slot) = namespace_slot(namespace) {
+            self.loaded_slots[slot].store(true, Ordering::Release);
+        }
+    }
+
+    fn apply_loaded_shard(
+        state: &mut CacheState,
+        shard_key: CacheShardKey,
+        outcome: LoadedShardOutcome,
+        mut insert_entry: impl FnMut(CacheKey, EntrySlot) -> bool,
+    ) {
+        match outcome {
+            LoadedShardOutcome::Missing => {}
+            LoadedShardOutcome::Stale => {
+                state.rewrite_shards.insert(shard_key);
+                state.dirty = true;
+            }
+            LoadedShardOutcome::Invalid { path, error } => {
+                warn_cache_failure_once("source message cache shard is invalid", &path, &error);
+                state.rewrite_shards.insert(shard_key);
+                state.dirty = true;
+            }
+            LoadedShardOutcome::Loaded {
+                migrated,
+                missing_keys,
+                entries,
+            } => {
+                if migrated {
+                    state.rewrite_shards.insert(shard_key);
+                    state.dirty = true;
+                }
+                for key in missing_keys {
+                    state.deleted_keys.insert(key, DeletionReason::Missing);
+                    state.dirty = true;
+                }
+                for loaded_entry in entries {
+                    // This scan already produced (or deleted) something for
+                    // this source, and that is newer than the bytes on disk.
+                    if state.dirty_keys.contains(&loaded_entry.key)
+                        || state.deleted_keys.contains_key(&loaded_entry.key)
+                    {
+                        continue;
+                    }
+                    let repaired_key = loaded_entry.repaired.then(|| loaded_entry.key.clone());
+                    let slot = EntrySlot {
+                        entry: loaded_entry.entry,
+                        dirty: loaded_entry.repaired,
+                    };
+                    if !insert_entry(loaded_entry.key, slot) {
+                        continue;
+                    }
+                    if let Some(key) = repaired_key {
+                        // Do not bump Claude's parser version here: compacted
+                        // transcripts rely on cached assistant history that a
+                        // full invalidation cannot recover. Persist only the
+                        // safe in-place repairs; live sources still rebuild
+                        // normally.
+                        state.dirty_keys.insert(key);
+                        state.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_if_vacant(
+        bucket: &mut HashMap<CacheKey, EntrySlot>,
+        key: CacheKey,
+        slot: EntrySlot,
+    ) -> bool {
+        match bucket.entry(key) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(slot);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    /// Preloads `namespace`'s shards in parallel before a `par_iter()` lane;
+    /// empty `known_existing` is a no-op to preserve lazy loading (#1100).
+    pub(crate) fn preload_namespace<'a, P: AsRef<Path> + ?Sized + 'a>(
+        &mut self,
+        namespace: &'static str,
+        known_existing: impl IntoIterator<Item = &'a P>,
+    ) {
+        if !self.persistent {
+            return;
+        }
+        let mut known_iter = known_existing.into_iter().peekable();
+        if known_iter.peek().is_none() {
+            return;
+        }
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        if !state.loaded_namespaces.insert(namespace) {
+            return;
+        }
+        let Some(identity) = CacheIdentity::current_for_namespace(namespace) else {
+            return;
+        };
+        let Some((lock_file, shard_files)) = open_namespace_shards(namespace) else {
+            self.mark_namespace_loaded(namespace);
+            return;
+        };
+        if shard_files.is_empty() {
+            drop(lock_file);
+            self.mark_namespace_loaded(namespace);
+            return;
+        }
+
+        let known = KnownExistingPaths::from_iter(known_iter);
+        let loaded_shards: Vec<_> = shard_files
+            .into_par_iter()
+            .map(|(shard_key, path)| load_shard_file(shard_key, path, identity, Some(&known)))
+            .collect();
+        drop(lock_file);
+
+        let buckets = &mut self.buckets;
+        for (shard_key, outcome) in loaded_shards {
+            Self::apply_loaded_shard(state, shard_key, outcome, |key, slot| {
+                let bucket = buckets[bucket_index(&key)]
+                    .get_mut()
+                    .unwrap_or_else(|p| p.into_inner());
+                Self::insert_if_vacant(bucket, key, slot)
+            });
+        }
+        self.mark_namespace_loaded(namespace);
+    }
+
+    /// Reads `namespace`'s shards into the cache the first time it is needed.
     ///
     /// Missing-source pruning happens here rather than in one pass over the
     /// whole cache, so it stays scoped to the namespaces this scan touched.
@@ -4025,124 +4392,16 @@ impl SourceMessageCache {
         let Some(identity) = CacheIdentity::current_for_namespace(namespace) else {
             return;
         };
-        let Some(shard_root) = cache_shard_dir() else {
-            return;
-        };
-        let Some(lock_path) = cache_lock_path() else {
-            return;
-        };
-        if let Err(error) = ensure_cache_dir(&shard_root) {
-            warn_cache_failure_once(
-                "source message cache directory is unavailable",
-                &shard_root,
-                &error,
-            );
-            return;
-        }
-        // The shard directory is now known-usable, which is the point at which
-        // the v1 monolith is provably unreachable. Doing it here rather than at
-        // startup keeps it off the path of runs that never touch the cache.
-        remove_legacy_monolith_cache_once();
-        let lock_file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-        {
-            Ok(file) => file,
-            Err(error) => {
-                warn_cache_failure_once(
-                    "source message cache lock is unavailable",
-                    &lock_path,
-                    &error,
-                );
-                return;
-            }
-        };
-        if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
-            warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
-            return;
-        }
-
-        let parser_dir = shard_root.join(namespace);
-        let read_dir = match fs::read_dir(&parser_dir) {
-            Ok(read_dir) => read_dir,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(error) => {
-                warn_cache_failure_once(
-                    "source message cache parser directory is unreadable",
-                    &parser_dir,
-                    &error,
-                );
-                return;
-            }
-        };
-
-        for dir_entry in read_dir.filter_map(Result::ok) {
-            let Some(index) = parse_shard_filename(&dir_entry.file_name()) else {
-                continue;
-            };
-            let shard_key = CacheShardKey {
-                namespace: namespace.to_string(),
-                index,
-            };
-            let path = dir_entry.path();
-            let (entries, migrated) = match read_shard(&path, identity) {
-                ShardReadStatus::Loaded(entries) => (entries, false),
-                ShardReadStatus::Migrated(entries) => (entries, true),
-                ShardReadStatus::Missing => continue,
-                ShardReadStatus::Stale => {
-                    state.rewrite_shards.insert(shard_key);
-                    state.dirty = true;
-                    continue;
-                }
-                ShardReadStatus::Invalid(error) => {
-                    warn_cache_failure_once("source message cache shard is invalid", &path, &error);
-                    state.rewrite_shards.insert(shard_key);
-                    state.dirty = true;
-                    continue;
-                }
-            };
-            if migrated {
-                state.rewrite_shards.insert(shard_key.clone());
-                state.dirty = true;
-            }
-            for mut entry in entries {
-                let key = CacheKey::from_entry(&entry);
-                if key.shard() != shard_key || !entry.identity_is_current() {
-                    state.rewrite_shards.insert(shard_key.clone());
-                    state.dirty = true;
-                    continue;
-                }
-                let repaired_billing = entry.remove_legacy_claude_tool_result_billing();
-                // Only retained Claude history can outlive a missing source;
-                // an ordinary deleted session must stop contributing usage.
-                if !key.path.to_path_buf().exists() && !entry.holds_retained_history() {
-                    state.deleted_keys.insert(key, DeletionReason::Missing);
-                    state.dirty = true;
-                    continue;
-                }
-                // This scan already produced (or deleted) something for this
-                // source, and that is newer than the bytes on disk.
-                if state.entries.contains_key(&key)
-                    || state.dirty_keys.contains(&key)
-                    || state.deleted_keys.contains_key(&key)
-                {
-                    continue;
-                }
-                let repaired_placeholders = entry.remove_claude_synthetic_placeholders();
-                if repaired_billing || repaired_placeholders {
-                    // Do not bump Claude's parser version here: compacted
-                    // transcripts rely on cached assistant history that a
-                    // full invalidation cannot recover. Persist only the safe
-                    // in-place repairs; live sources still rebuild normally.
-                    state.dirty_keys.insert(key.clone());
-                    state.dirty = true;
-                }
-                state.entries.insert(key, entry);
+        if let Some((_lock_file, shard_files)) = open_namespace_shards(namespace) {
+            for (shard_key, path) in shard_files {
+                let (shard_key, outcome) = load_shard_file(shard_key, path, identity, None);
+                Self::apply_loaded_shard(state, shard_key, outcome, |key, slot| {
+                    let mut bucket = self.bucket(&key);
+                    Self::insert_if_vacant(&mut bucket, key, slot)
+                });
             }
         }
+        self.mark_namespace_loaded(namespace);
     }
 
     #[cfg(test)]
@@ -4155,18 +4414,16 @@ impl SourceMessageCache {
     pub(crate) fn insert(&mut self, entry: CachedSourceEntry) {
         let key = CacheKey::from_entry(&entry);
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        let bucket = self.buckets[bucket_index(&key)]
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
         if entry.parser_namespace == CacheIdentity::zed_observed().namespace {
             state
                 .zed_observation_bases
                 .entry(key.clone())
-                .or_insert_with(|| {
-                    state
-                        .entries
-                        .get(&key)
-                        .map(|previous| previous.fingerprint.clone())
-                });
+                .or_insert_with(|| bucket.get(&key).map(|slot| slot.entry.fingerprint.clone()));
         }
-        state.entries.insert(key.clone(), entry);
+        bucket.insert(key.clone(), EntrySlot { entry, dirty: true });
         state.deleted_keys.remove(&key);
         state.dirty_keys.insert(key);
         state.dirty = true;
@@ -4177,18 +4434,23 @@ impl SourceMessageCache {
     pub(crate) fn missing_claude_history(&self, roots: &[PathBuf]) -> Vec<CachedSourceEntry> {
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, ClientId::Claude.as_str());
-        let mut entries: Vec<_> = state
-            .entries
-            .values()
-            .filter(|entry| {
-                entry.holds_retained_history()
-                    && !entry.path.to_path_buf().exists()
-                    && roots
-                        .iter()
-                        .any(|root| entry.path.to_path_buf().starts_with(root))
-            })
-            .cloned()
-            .collect();
+        let mut entries = Vec::new();
+        for bucket in &self.buckets {
+            let bucket = bucket.lock().unwrap_or_else(|p| p.into_inner());
+            entries.extend(
+                bucket
+                    .values()
+                    .map(|slot| &slot.entry)
+                    .filter(|entry| {
+                        entry.holds_retained_history()
+                            && !entry.path.to_path_buf().exists()
+                            && roots
+                                .iter()
+                                .any(|root| entry.path.to_path_buf().starts_with(root))
+                    })
+                    .cloned(),
+            );
+        }
         entries.sort_by_key(|entry| entry.path.to_path_buf());
         entries
     }
@@ -4200,11 +4462,13 @@ impl SourceMessageCache {
     #[cfg(test)]
     pub(crate) fn get(&self, identity: CacheIdentity, path: &Path) -> Option<CachedSourceEntry> {
         let key = CacheKey::new(identity, path);
-        let mut state = self.state();
-        self.ensure_namespace_loaded(&mut state, identity.namespace);
-        state
-            .entries
+        if self.persistent && !self.is_namespace_loaded_fast(identity.namespace) {
+            let mut state = self.state();
+            self.ensure_namespace_loaded(&mut state, identity.namespace);
+        }
+        self.bucket(&key)
             .get(&key)
+            .map(|slot| &slot.entry)
             .filter(|entry| entry.matches_identity(identity))
             .cloned()
     }
@@ -4233,38 +4497,42 @@ impl SourceMessageCache {
     ///   `save_if_dirty`, so its payload has to still be there.
     pub(crate) fn take(&self, identity: CacheIdentity, path: &Path) -> Option<CachedSourceEntry> {
         let key = CacheKey::new(identity, path);
-        let mut state = self.state();
-        self.ensure_namespace_loaded(&mut state, identity.namespace);
+        if self.persistent && !self.is_namespace_loaded_fast(identity.namespace) {
+            let mut state = self.state();
+            self.ensure_namespace_loaded(&mut state, identity.namespace);
+        }
         let retains_history = retained_history_key_filter(identity.namespace).is_some();
-        let dirty = state.dirty_keys.contains(&key);
-        let entry = state.entries.get_mut(&key)?;
-        if !entry.matches_identity(identity) {
+        let mut bucket = self.bucket(&key);
+        let slot = bucket.get_mut(&key)?;
+        if !slot.entry.matches_identity(identity) {
             return None;
         }
-        if dirty || (retains_history && entry.holds_retained_history()) {
-            return Some(entry.clone());
+        if slot.dirty || (retains_history && slot.entry.holds_retained_history()) {
+            return Some(slot.entry.clone());
         }
-        Some(entry.take_payload())
+        Some(slot.entry.take_payload())
     }
 
     pub(crate) fn remove(&mut self, identity: CacheIdentity, path: &Path) {
         self.invalidate(identity, path);
     }
 
-    /// Retire a failed read from a parallel loader using the same mutex as
-    /// `take`. Persistence stays in the normal bounded lane flush.
+    /// Retire a failed read from a parallel loader using the same lock order
+    /// as `take` (`state` -> `bucket`). Persistence stays in the normal bounded
+    /// lane flush.
     pub(crate) fn invalidate(&self, identity: CacheIdentity, path: &Path) {
         let key = CacheKey::new(identity, path);
         // Load first: an invalidation has to record the fingerprint it is
         // replacing, and an unread namespace holds no entry to record.
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, identity.namespace);
-        if let Some(entry) = state.entries.remove(&key) {
+        let removed = self.bucket(&key).remove(&key);
+        if let Some(slot) = removed {
             state.dirty_keys.remove(&key);
             state.zed_observation_bases.remove(&key);
             state
                 .deleted_keys
-                .insert(key, DeletionReason::Invalidated(entry.fingerprint));
+                .insert(key, DeletionReason::Invalidated(slot.entry.fingerprint));
             state.dirty = true;
         }
     }
@@ -4283,11 +4551,10 @@ impl SourceMessageCache {
     /// whose messages were handed to their consumer.
     #[cfg(test)]
     pub(crate) fn entry_messages_released(&self, identity: CacheIdentity, path: &Path) -> bool {
-        let state = self.state();
-        state
-            .entries
-            .get(&CacheKey::new(identity, path))
-            .is_some_and(|entry| entry.messages.is_empty())
+        let key = CacheKey::new(identity, path);
+        self.bucket(&key)
+            .get(&key)
+            .is_some_and(|slot| slot.entry.messages.is_empty())
     }
 
     #[cfg(test)]
@@ -4296,11 +4563,10 @@ impl SourceMessageCache {
         identity: CacheIdentity,
         path: &Path,
     ) -> Option<SourceFingerprint> {
-        let state = self.state();
-        state
-            .entries
-            .get(&CacheKey::new(identity, path))
-            .map(|entry| entry.fingerprint.clone())
+        let key = CacheKey::new(identity, path);
+        self.bucket(&key)
+            .get(&key)
+            .map(|slot| slot.entry.fingerprint.clone())
     }
 
     #[cfg(test)]
@@ -4325,22 +4591,33 @@ impl SourceMessageCache {
     pub(crate) fn all_entries(&self) -> Vec<CachedSourceEntry> {
         let mut state = self.state();
         self.load_all_namespaces(&mut state);
-        state.entries.values().cloned().collect()
+        let mut entries = Vec::new();
+        for bucket in &self.buckets {
+            let bucket = bucket.lock().unwrap_or_else(|p| p.into_inner());
+            entries.extend(bucket.values().map(|slot| slot.entry.clone()));
+        }
+        entries
     }
 
     #[cfg(test)]
     pub(crate) fn prune_missing_files(&mut self) {
         let mut state = self.state();
         self.load_all_namespaces(&mut state);
-        let removed_keys: Vec<CacheKey> = state
-            .entries
-            .keys()
-            .filter(|key| !key.path.to_path_buf().exists())
-            .cloned()
-            .collect();
+        let mut removed_keys = Vec::new();
+        for bucket in &self.buckets {
+            let mut bucket = bucket.lock().unwrap_or_else(|p| p.into_inner());
+            let missing: Vec<CacheKey> = bucket
+                .keys()
+                .filter(|key| !key.path.to_path_buf().exists())
+                .cloned()
+                .collect();
+            for key in missing {
+                bucket.remove(&key);
+                removed_keys.push(key);
+            }
+        }
 
         for key in removed_keys {
-            state.entries.remove(&key);
             state.dirty_keys.remove(&key);
             state.zed_observation_bases.remove(&key);
             state.deleted_keys.insert(key, DeletionReason::Missing);
@@ -4456,7 +4733,7 @@ impl SourceMessageCache {
             shard_jobs.push((shard_key, identity, final_path));
         }
 
-        let entries_by_key = &state.entries;
+        let buckets = &self.buckets;
         let zed_observation_bases = &state.zed_observation_bases;
         let shard_results =
             run_shard_save_batch(shard_jobs, |(shard_key, identity, final_path)| {
@@ -4467,7 +4744,7 @@ impl SourceMessageCache {
                                 .into_iter()
                                 .filter(|entry| entry.identity_is_current())
                                 .map(|entry| (CacheKey::from_entry(&entry), entry))
-                                .filter(|(key, _)| key.shard() == shard_key)
+                                .filter(|(key, _)| key.shard_index() == shard_key.index)
                                 .collect()
                         }
                         ShardReadStatus::Missing | ShardReadStatus::Stale => HashMap::new(),
@@ -4497,7 +4774,12 @@ impl SourceMessageCache {
                 }
                 if let Some(dirty) = dirty_by_shard.get(&shard_key) {
                     for key in dirty {
-                        if let Some(entry) = entries_by_key.get(key) {
+                        let entry = buckets[bucket_index(key)]
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(key)
+                            .map(|slot| slot.entry.clone());
+                        if let Some(mut entry) = entry {
                             let stored = merged_entries.get(key);
                             if let Some(stored) =
                                 stored.filter(|_| identity == CacheIdentity::zed_observed())
@@ -4523,7 +4805,6 @@ impl SourceMessageCache {
                                     continue;
                                 }
                             }
-                            let mut entry = entry.clone();
                             // Another process holding the lock before us may have
                             // stored history for this same path that our in-memory
                             // entry never saw. Union it in rather than replacing
@@ -4564,18 +4845,27 @@ impl SourceMessageCache {
             }
         }
 
-        state
-            .dirty_keys
-            .retain(|key| !successful_shards.contains(&key.shard()));
-        state
-            .zed_observation_bases
-            .retain(|key, _| state.dirty_keys.contains(key));
-        state
-            .deleted_keys
-            .retain(|key, _| !successful_shards.contains(&key.shard()));
-        state
-            .rewrite_shards
-            .retain(|shard| !successful_shards.contains(shard));
+        for shard_key in &successful_shards {
+            if let Some(keys) = dirty_by_shard.get(shard_key) {
+                for key in keys {
+                    state.dirty_keys.remove(key);
+                    state.zed_observation_bases.remove(key);
+                    if let Some(slot) = self.buckets[bucket_index(key)]
+                        .get_mut()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(key)
+                    {
+                        slot.dirty = false;
+                    }
+                }
+            }
+            if let Some(deleted) = deleted_by_shard.get(shard_key) {
+                for (key, _) in deleted {
+                    state.deleted_keys.remove(key);
+                }
+            }
+            state.rewrite_shards.remove(shard_key);
+        }
         state.dirty = !(state.dirty_keys.is_empty()
             && state.deleted_keys.is_empty()
             && state.rewrite_shards.is_empty());
@@ -4657,7 +4947,7 @@ fn validate_shard_entries(
             ));
         }
         let key = CacheKey::from_entry(entry);
-        if shard_index.is_some_and(|index| key.shard().index != index) {
+        if shard_index.is_some_and(|index| key.shard_index() != index) {
             return ShardReadStatus::Invalid(format!(
                 "cache entry for {} is stored in the wrong shard",
                 entry.path.to_path_buf().display()
@@ -4711,9 +5001,28 @@ fn read_shard_with_limit_unchecked(
         ));
     }
 
-    let envelope: CachedShardEnvelope = match bincode::options()
+    let initial_cap = usize::try_from(metadata.len().saturating_add(1))
+        .unwrap_or(usize::MAX)
+        .min(4 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    if let Err(error) = file
+        .take(max_shard_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        return ShardReadStatus::Invalid(error.to_string());
+    }
+    if (bytes.len() as u64) > max_shard_bytes {
+        return ShardReadStatus::Invalid(format!(
+            "{} bytes exceeds the {}-byte shard limit",
+            bytes.len(),
+            max_shard_bytes
+        ));
+    }
+
+    let envelope: CachedShardEnvelopeRef<'_> = match bincode::options()
         .with_limit(max_shard_bytes)
-        .deserialize_from(BufReader::new(file))
+        .allow_trailing_bytes()
+        .deserialize(&bytes)
     {
         Ok(envelope) => envelope,
         Err(error) => return ShardReadStatus::Invalid(error.to_string()),
@@ -4731,7 +5040,7 @@ fn read_shard_with_limit_unchecked(
         type CodexWireEntry = (CachedSourceEntry, Vec<Option<String>>);
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<CodexWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<CodexWireEntry>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
@@ -4765,7 +5074,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<CopilotWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<CopilotWireEntry>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
@@ -4798,7 +5107,7 @@ fn read_shard_with_limit_unchecked(
         }
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<(CachedSourceEntry, Vec<bool>)>>(&envelope.payload)
+            .deserialize::<Vec<(CachedSourceEntry, Vec<bool>)>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
@@ -4832,7 +5141,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<MiMoWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<MiMoWireEntry>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Loaded(
                 entries
@@ -4863,7 +5172,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<ClaudeWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<ClaudeWireEntry>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
@@ -4898,7 +5207,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<ClaudeWireEntryV13>>(&envelope.payload)
+            .deserialize::<Vec<ClaudeWireEntryV13>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Loaded(
                 entries
@@ -4923,7 +5232,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyClaudeWireEntryV12>>(&envelope.payload)
+            .deserialize::<Vec<LegacyClaudeWireEntryV12>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Migrated(
                 entries
@@ -4949,7 +5258,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntryV11>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntryV11>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Migrated(
                 entries
@@ -4979,7 +5288,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntryV10>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntryV10>>(envelope.payload)
         {
             Ok(entries) => migrated_shard(
                 entries
@@ -5009,7 +5318,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntryV9>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntryV9>>(envelope.payload)
         {
             Ok(entries) => migrated_shard(
                 entries
@@ -5046,7 +5355,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntry>>(envelope.payload)
         {
             Ok(entries) => migrated_shard(
                 entries
@@ -5069,19 +5378,19 @@ fn read_shard_with_limit_unchecked(
 
     match envelope.format_version {
         LEGACY_CACHE_FORMAT_VERSION_V4 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV4>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV4>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V5 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV5>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV5>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V6 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV6>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV6>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V7 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV7>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV7>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V8 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV8>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV8>(envelope.payload, max_shard_bytes)
         }
         // Version 9 already carries `cache_write_1h`, so unlike the older
         // formats it keeps the Claude retention provenance marker: the
@@ -5090,7 +5399,7 @@ fn read_shard_with_limit_unchecked(
         LEGACY_CACHE_FORMAT_VERSION_V9 => {
             match bincode::options()
                 .with_limit(max_shard_bytes)
-                .deserialize::<Vec<LegacyCachedSourceEntryV9>>(&envelope.payload)
+                .deserialize::<Vec<LegacyCachedSourceEntryV9>>(envelope.payload)
             {
                 Ok(entries) => ShardReadStatus::Migrated(
                     entries.into_iter().map(CachedSourceEntry::from).collect(),
@@ -5109,22 +5418,22 @@ fn read_shard_with_limit_unchecked(
             if identity.namespace == ClientId::Codex.as_str() {
                 match identity.parser_version {
                     19 => read_legacy_v10::<LegacyCodexIncrementalV19>(
-                        &envelope.payload,
+                        envelope.payload,
                         max_shard_bytes,
                     ),
                     15 => read_legacy_v10::<LegacyCodexIncrementalV15>(
-                        &envelope.payload,
+                        envelope.payload,
                         max_shard_bytes,
                     ),
                     _ => ShardReadStatus::Stale,
                 }
             } else {
-                read_legacy_v10::<LegacyCodexIncrementalV15>(&envelope.payload, max_shard_bytes)
+                read_legacy_v10::<LegacyCodexIncrementalV15>(envelope.payload, max_shard_bytes)
             }
         }
         CACHE_FORMAT_VERSION => match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize(&envelope.payload)
+            .deserialize(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Loaded(entries),
             Err(error) => ShardReadStatus::Invalid(error.to_string()),
@@ -16486,5 +16795,128 @@ mod tests {
         retry.insert(test_entry(identity, source.path(), "second-process-retry"));
         retry.save_if_dirty();
         assert_eq!(std::fs::read(shard).unwrap(), original);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn preload_namespace_respects_lazy_loading_prunes_deleted_and_preserves_unlisted_and_retained()
+    {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let data_dir = TempDir::new().unwrap();
+
+        let codex = CacheIdentity::for_client(ClientId::Codex);
+        let claude = CacheIdentity::for_client(ClientId::Claude);
+
+        let mut known_codex = Vec::new();
+        for idx in 0..8 {
+            let path = data_dir.path().join(format!("codex-known-{idx}.jsonl"));
+            std::fs::write(&path, format!("known-{idx}")).unwrap();
+            known_codex.push(path);
+        }
+        let unlisted_existing = data_dir.path().join("codex-unlisted-existing.jsonl");
+        std::fs::write(&unlisted_existing, b"unlisted-live").unwrap();
+        let deleted_codex = data_dir.path().join("codex-deleted.jsonl");
+        std::fs::write(&deleted_codex, b"will-delete").unwrap();
+
+        let deleted_claude = data_dir.path().join("claude-retained-deleted.jsonl");
+        std::fs::write(&deleted_claude, b"will-delete-claude").unwrap();
+
+        let mut writer = SourceMessageCache::load();
+        for (idx, path) in known_codex.iter().enumerate() {
+            writer.insert(test_entry(codex, path, &format!("known-{idx}")));
+        }
+        writer.insert(test_entry(codex, &unlisted_existing, "unlisted"));
+        writer.insert(test_entry(codex, &deleted_codex, "deleted"));
+        writer.insert(entry_with_messages(
+            claude,
+            &deleted_claude,
+            vec![keyed_message("claude", "retained-s", "msg:req")],
+        ));
+        writer.save_if_dirty();
+
+        std::fs::remove_file(&deleted_codex).unwrap();
+        std::fs::remove_file(&deleted_claude).unwrap();
+
+        let mut cache = SourceMessageCache::load();
+        cache.preload_namespace(ClientId::Codex.as_str(), std::iter::empty::<&Path>());
+        assert!(!cache.namespace_is_loaded(ClientId::Codex.as_str()));
+        assert_eq!(cache.loaded_namespace_count(), 0);
+
+        cache.preload_namespace(ClientId::Codex.as_str(), &known_codex);
+        assert!(cache.namespace_is_loaded(ClientId::Codex.as_str()));
+        assert!(!cache.namespace_is_loaded(ClientId::Claude.as_str()));
+
+        for path in &known_codex {
+            assert!(cache.get(codex, path).is_some());
+        }
+        assert!(cache.get(codex, &unlisted_existing).is_some());
+        assert!(cache.get(codex, &deleted_codex).is_none());
+        assert!(cache.is_dirty());
+
+        let live_claude = data_dir.path().join("claude-live.jsonl");
+        std::fs::write(&live_claude, b"live").unwrap();
+        cache.preload_namespace(ClientId::Claude.as_str(), [&live_claude]);
+        let retained = cache
+            .get(claude, &deleted_claude)
+            .expect("retained Claude history must survive preload_namespace");
+        assert!(retained.holds_retained_history());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn striped_take_handles_concurrent_reads_dirty_entries_and_failed_save_dirty_flags() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let data_dir = TempDir::new().unwrap();
+        let codex = CacheIdentity::for_client(ClientId::Codex);
+
+        let mut paths = Vec::new();
+        for idx in 0..16 {
+            let path = data_dir.path().join(format!("session-{idx:02}.jsonl"));
+            std::fs::write(&path, format!("payload-{idx}")).unwrap();
+            paths.push(path);
+        }
+
+        let mut writer = SourceMessageCache::load();
+        for (idx, path) in paths.iter().enumerate() {
+            writer.insert(test_entry(codex, path, &format!("s-{idx}")));
+        }
+        writer.save_if_dirty();
+
+        let mut cache = SourceMessageCache::load();
+        cache.preload_namespace(ClientId::Codex.as_str(), &paths);
+
+        let dirty_path = data_dir.path().join("dirty-live.jsonl");
+        std::fs::write(&dirty_path, b"dirty-payload").unwrap();
+        cache.insert(test_entry(codex, &dirty_path, "dirty-session"));
+
+        let taken: Vec<Option<CachedSourceEntry>> = paths
+            .par_iter()
+            .map(|path| cache.take(codex, path))
+            .collect();
+        assert!(taken
+            .iter()
+            .all(|entry| entry.as_ref().is_some_and(|e| !e.messages.is_empty())));
+        for path in &paths {
+            assert!(cache.entry_messages_released(codex, path));
+        }
+
+        let first_dirty = cache.take(codex, &dirty_path).unwrap();
+        assert!(!first_dirty.messages.is_empty());
+        assert!(!cache.entry_messages_released(codex, &dirty_path));
+
+        // Failed save must keep slot.dirty so take() clones instead of draining.
+        cache.save_if_dirty_with_limit(1);
+        assert!(cache.is_dirty());
+        let after_failed_save = cache.take(codex, &dirty_path).unwrap();
+        assert!(!after_failed_save.messages.is_empty());
+        assert!(!cache.entry_messages_released(codex, &dirty_path));
+
+        cache.save_if_dirty();
+        assert!(!cache.is_dirty());
+        let after_commit = cache.take(codex, &dirty_path).unwrap();
+        assert!(!after_commit.messages.is_empty());
+        assert!(cache.entry_messages_released(codex, &dirty_path));
     }
 }
