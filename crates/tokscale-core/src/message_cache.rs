@@ -2193,7 +2193,9 @@ fn parser_version(client: ClientId) -> u32 {
         return version;
     }
     match client {
-        ClientId::Aside => 1,
+        // v1->v2 (#1769): Aside migrated sessions from messages.jsonl into
+        // bayside.sqlite; bump so warm TUI aggregate caches rescan.
+        ClientId::Aside => 2,
         // v1->v2 (#1285): compressed OpenClaw archives were scanned as plain
         // JSONL and cached as empty. Their bytes do not change when decoding is
         // fixed, so only the parser version can retire those entries.

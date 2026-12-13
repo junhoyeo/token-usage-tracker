@@ -4565,15 +4565,49 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    parse_cached_lane_deduped(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::Aside,
-        sessions::aside::parse_aside_file,
-    );
+    {
+        let aside_identity = message_cache::CacheIdentity::for_client(ClientId::Aside);
+        let aside_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
+            .get(ClientId::Aside)
+            .par_iter()
+            .map(|path| {
+                let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
+                    aside_identity,
+                    path,
+                    &source_cache,
+                    pricing,
+                    HistoryRetention::LiveFileOnly,
+                    |path, cached| {
+                        if sessions::aside::is_bayside_sqlite_path(path) {
+                            message_cache::SourceFingerprint::check_sqlite_path(path, cached)
+                        } else {
+                            message_cache::SourceFingerprint::check_path_samples_only(path, cached)
+                        }
+                    },
+                    |path, _| {
+                        let scan = sessions::aside::scan_aside_file(path);
+                        (scan.messages, scan.complete)
+                    },
+                );
+                machine_labeler.label_messages(path, &mut outcome.messages);
+                (path.clone(), outcome)
+            })
+            .collect();
+        let mut aside_seen: HashSet<String> = HashSet::new();
+        for (path, outcome) in aside_outcomes {
+            all_messages.extend(
+                outcome
+                    .messages
+                    .into_iter()
+                    .filter(|message| should_keep_deduped_message(&mut aside_seen, message)),
+            );
+            if let Some(entry) = outcome.cache_entry {
+                source_cache.insert(entry);
+            } else if outcome.invalidate_cache {
+                source_cache.remove(aside_identity, &path);
+            }
+        }
+    }
 
     // Pi branch/fork copies prior assistant records into a new session file
     // (#1306). The parser stamps cross-session keys (`responseId` preferred);

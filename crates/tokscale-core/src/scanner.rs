@@ -491,7 +491,7 @@ fn is_openclaw_compaction_checkpoint(file_name: &str) -> bool {
     !session_id.is_empty() && is_uuid(checkpoint_id)
 }
 
-/// Discover `<account>/sessions/<session>/messages.jsonl` under `~/.aside/u`.
+/// Discover `<account>/bayside.sqlite` and `<account>/sessions/<session>/messages.jsonl` under `~/.aside/u`.
 ///
 /// Deliberately NOT `scan_directory`, and not expressible as a pattern there,
 /// for two reasons that are both load-bearing:
@@ -519,6 +519,10 @@ fn scan_aside_accounts(root: &Path) -> Vec<PathBuf> {
     for account in accounts.flatten() {
         if !account.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
+        }
+        let bayside_db = account.path().join("bayside.sqlite");
+        if std::fs::symlink_metadata(&bayside_db).is_ok_and(|meta| meta.is_file()) {
+            paths.push(bayside_db);
         }
         let sessions = account.path().join("sessions");
         if !std::fs::symlink_metadata(&sessions).is_ok_and(|meta| meta.is_dir()) {
