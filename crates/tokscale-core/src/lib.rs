@@ -1384,6 +1384,10 @@ fn opencode_json_superseded_by_sqlite(
 trait MessageSink {
     fn accept(&mut self, message: UnifiedMessage);
 
+    fn uses_observed_zed_usage(&self) -> bool {
+        false
+    }
+
     fn accept_with_estimate_source(
         &mut self,
         message: UnifiedMessage,
@@ -1402,6 +1406,10 @@ struct GraphMessageCollector {
 }
 
 impl MessageSink for GraphMessageCollector {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         self.messages.push(message);
     }
@@ -1419,6 +1427,10 @@ impl MessageSink for GraphMessageCollector {
 }
 
 impl MessageSink for Vec<UnifiedMessage> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         self.push(message);
     }
@@ -5649,7 +5661,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }));
     }
 
+    let mut zed_observed_growth = false;
     for db_path in scan_result.zed_db_paths() {
+        if sink.uses_observed_zed_usage() {
+            let mut messages =
+                sessions::zed::load_observed_usage(&db_path, &mut source_cache, pricing);
+            machine_labeler.label_messages(&db_path, &mut messages);
+            zed_observed_growth |= messages.iter().any(|row| {
+                row.dedup_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(sessions::zed::OBSERVED_GROWTH_PREFIX))
+            });
+            all_messages.extend(messages);
+            continue;
+        }
         let mut outcome = load_or_parse_sqlite_source(
             message_cache::CacheIdentity::for_client(ClientId::Zed),
             &db_path,
@@ -5662,6 +5687,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
+    }
+
+    if zed_observed_growth {
+        tui_signal::note_zed_observed_growth();
     }
 
     let kiro_outcomes: Vec<CachedParseOutcome> = scan_result
@@ -6617,6 +6646,10 @@ impl<'a> ModelReportSink<'a> {
 }
 
 impl MessageSink for ModelReportSink<'_> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         if !message_passes_report_filter(&message, self.options) {
             return;
@@ -7230,6 +7263,10 @@ impl<'a> GraphSink<'a> {
 }
 
 impl MessageSink for GraphSink<'_> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        matches!(self.requirement, GraphPricingRequirement::Lenient)
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         let source = self
             .pricing

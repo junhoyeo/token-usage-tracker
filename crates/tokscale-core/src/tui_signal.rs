@@ -16,6 +16,7 @@ struct DeferredStderr {
     messages: Vec<String>,
     codex_scan_warnings: Vec<String>,
     dsh_scan_warnings: Vec<String>,
+    zed_observed_growth: bool,
 }
 
 impl DeferredStderr {
@@ -23,6 +24,9 @@ impl DeferredStderr {
         let mut messages = std::mem::take(&mut self.messages);
         messages.append(&mut self.codex_scan_warnings);
         messages.append(&mut self.dsh_scan_warnings);
+        if std::mem::take(&mut self.zed_observed_growth) {
+            messages.push(ZED_OBSERVED_GROWTH_NOTE.to_owned());
+        }
         messages
     }
 }
@@ -94,6 +98,18 @@ fn route_scan_warnings(
 
 fn route_codex_scan_warnings(messages: Vec<String>) -> Vec<String> {
     route_scan_warnings(messages, |state| &mut state.codex_scan_warnings)
+}
+
+const ZED_OBSERVED_GROWTH_NOTE: &str =
+    "tokscale: local Zed dates include observed usage growth, dated to the thread update.";
+
+pub(crate) fn note_zed_observed_growth() {
+    let mut deferred = deferred_stderr().lock().unwrap_or_else(|p| p.into_inner());
+    if is_tui_active() {
+        deferred.zed_observed_growth = true;
+    } else {
+        eprintln!("{ZED_OBSERVED_GROWTH_NOTE}");
+    }
 }
 
 pub(crate) fn update_dsh_scan_warnings(messages: Vec<String>) {
@@ -212,6 +228,20 @@ mod tests {
             route_stderr("immediate diagnostic".to_string()),
             Some("immediate diagnostic".to_string())
         );
+    }
+
+    #[test]
+    #[serial]
+    fn emits_zed_observed_growth_once_on_tui_exit() {
+        let _restore = TuiActiveGuard::capture();
+        let _ = transition_tui_active(false);
+        assert!(transition_tui_active(true).is_empty());
+
+        note_zed_observed_growth();
+        note_zed_observed_growth();
+
+        assert_eq!(transition_tui_active(false), [ZED_OBSERVED_GROWTH_NOTE]);
+        assert!(transition_tui_active(false).is_empty());
     }
 
     #[test]
