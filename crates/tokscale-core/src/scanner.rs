@@ -893,10 +893,17 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                             .unwrap_or(false)
                 }
                 "wire.jsonl" => file_name == "wire.jsonl",
-                // fx (vercel-labs/fx): one `usage-v2.json` per session
-                // directory under `~/.fx/sessions/<id>/`. WalkDir recursion
-                // picks up every session's snapshot.
-                "usage-v2.json" => file_name == "usage-v2.json",
+                "fx-usage" => {
+                    file_name == "usage-v2.json"
+                        || (file_name == "log.jsonl"
+                            && path.parent().and_then(Path::parent).is_some_and(|dir| {
+                                dir == Path::new(root).join("v2")
+                                    || (Path::new(root)
+                                        .file_name()
+                                        .is_some_and(|name| name == "v2")
+                                        && dir == Path::new(root))
+                            }))
+                }
                 "updates.jsonl" => file_name == "updates.jsonl",
                 "unified.jsonl" => file_name == "unified.jsonl",
                 "events.jsonl" => file_name == "events.jsonl",

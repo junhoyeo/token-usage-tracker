@@ -5385,6 +5385,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
+    sessions::fx::prefer_native_sessions(&mut fx_lane);
     sessions::fx::apply_session_titles(&mut fx_lane);
     for (_, messages) in fx_lane {
         all_messages.extend(messages);
@@ -9301,17 +9302,18 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     // here: `ParsedMessage` has no title field, so the shared
     // `sessions/index.json` lookup the submit lane runs would have nothing to
     // write to.
-    let fx_msgs: Vec<ParsedMessage> = scan_result
+    let mut fx_sources: Vec<_> = scan_result
         .get(ClientId::Fx)
         .par_iter()
-        .flat_map(|path| {
-            sessions::fx::parse_fx_file(path)
-                .into_iter()
-                .map(|mut msg| {
-                    msg.refresh_derived_fields();
-                    unified_to_parsed(&msg)
-                })
-                .collect::<Vec<_>>()
+        .map(|path| (path.clone(), sessions::fx::parse_fx_file(path)))
+        .collect();
+    sessions::fx::prefer_native_sessions(&mut fx_sources);
+    let fx_msgs: Vec<ParsedMessage> = fx_sources
+        .into_iter()
+        .flat_map(|(_, messages)| messages)
+        .map(|mut msg| {
+            msg.refresh_derived_fields();
+            unified_to_parsed(&msg)
         })
         .collect();
     let fx_count = summed_parsed_message_count(&fx_msgs);
@@ -18331,6 +18333,53 @@ mod tests {
         // fx records `request_count` as the row's message count, so the client
         // count is the summed count and not the row count.
         assert_eq!(parsed.counts.get(ClientId::Fx), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn local_fx_report_prefers_native_store_without_double_counting() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let root = home.path().join(".fx/sessions");
+        let legacy = root.join("same");
+        let native = root.join("v2/same");
+        let other = root.join("unrelated");
+        for dir in [&legacy, &native, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            legacy.join("usage-v2.json"),
+            r#"{"session_id":"same","snapshot":{"models":[{"model":"legacy-model","input_tokens":3}]}}"#,
+        )
+        .unwrap();
+        let log = concat!(
+            r#"{"v":1,"seq":1,"ts":1780000000000,"kind":"session_created","workspace":"/tmp/project"}"#,
+            "\n",
+            r#"{"v":1,"seq":2,"ts":1780000000100,"kind":"snapshot","state":{"usage":{"input_tokens":4,"output_tokens":2}}}"#,
+            "\n",
+            r#"{"v":1,"seq":3,"ts":1780000000200,"kind":"set","key":"usage","value":{"input_tokens":11,"output_tokens":5,"cache_read_tokens":7,"reasoning_tokens":2}}"#,
+            "\n",
+            r#"{"v":1,"seq":4,"ts":1780000000300,"kind":"set","key":"usage","value":"#,
+        );
+        std::fs::write(native.join("log.jsonl"), log).unwrap();
+        std::fs::write(other.join("log.jsonl"), log).unwrap();
+
+        let parsed = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(vec!["fx".to_string()]),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: scanner::ScannerSettings::default(),
+        })
+        .unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        let message = &parsed.messages[0];
+        assert_eq!(message.client, "fx");
+        assert_eq!(message.input, 11);
+        assert_eq!(message.output, 5);
     }
 
     #[test]
