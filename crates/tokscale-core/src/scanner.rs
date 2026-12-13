@@ -612,7 +612,13 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
     }
 
     if pattern == "mcode-runtime" {
-        return crate::sessions::mcode::runtime::manifests(Path::new(root));
+        return crate::sessions::mcode::runtime::manifests(Path::new(root))
+            .into_iter()
+            .map(|path| DiscoveredFile {
+                path,
+                regular_dirent: true,
+            })
+            .collect();
     }
 
     // #1153: `~/.config/Code/logs` can hold tens of thousands of entries
