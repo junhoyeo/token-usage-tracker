@@ -462,10 +462,17 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
         return Vec::new();
     }
 
+    // Date the session-granular row by `start_time`, falling back to
+    // `end_time`. `end_time` moves forward every time an old session is
+    // resumed — even a resume whose turn fails before any billable call —
+    // which relocates the session's entire cumulative usage (envelope
+    // included) to the resume day and rewrites historical daily totals
+    // retroactively. `start_time` is stable, and for the common single-day
+    // session both fall on the same day anyway.
     let timestamp = meta
-        .get("end_time")
+        .get("start_time")
         .and_then(parse_timestamp_value)
-        .or_else(|| meta.get("start_time").and_then(parse_timestamp_value))
+        .or_else(|| meta.get("end_time").and_then(parse_timestamp_value))
         .filter(|&ts| ts > 0)
         .unwrap_or_else(|| file_modified_timestamp_ms(path));
 
@@ -940,6 +947,43 @@ mod tests {
         assert_eq!(msg.tokens.output, 20000);
         assert_eq!(msg.tokens.cache_read, 400000);
         assert_eq!(msg.tokens.total(), 520000);
+    }
+
+    #[test]
+    fn test_parse_vibe_unified_dates_multi_day_session_by_start_time() {
+        let dir = tempdir().unwrap();
+
+        // A session that ran Dec 5 and was resumed Dec 10 (the resume turn
+        // failed, so it added no usage). The journal retains only the
+        // cumulative envelope from the resume, whose `updatedAt` is Dec 10.
+        // The row must stay dated by the session's `start_time`: dating it by
+        // `end_time` would relocate the whole session onto the resume day and
+        // rewrite every earlier daily total retroactively.
+        let meta_json = r#"{
+            "session_id": "resumed-multiday-session",
+            "start_time": "2026-12-05T12:04:19.087000+00:00",
+            "end_time": "2026-12-10T04:31:42.636000+00:00",
+            "config": {"active_model": "mistral-large-4-0"}
+        }"#;
+        let journal = concat!(
+            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"tokenUsage\":{\"inputTokens\":1000000,\"outputTokens\":5000,\"cachedInputTokens\":900000,\"totalTokens\":1005000},\"updatedAt\":1796877102636}}}]}}\n",
+        );
+
+        let meta_file = write_unified_session(
+            dir.path(),
+            meta_json,
+            &[("0000000000008307.jsonl", journal)],
+        );
+
+        let msgs = parse_vibe_file(&meta_file);
+        assert_eq!(msgs.len(), 1);
+        let msg = &msgs[0];
+        assert_eq!(msg.session_id, "resumed-multiday-session");
+        assert_eq!(msg.tokens.input, 100000);
+        assert_eq!(msg.tokens.output, 5000);
+        assert_eq!(msg.tokens.cache_read, 900000);
+        // `start_time` (Dec 5), not `end_time` / envelope `updatedAt` (Dec 10).
+        assert_eq!(msg.timestamp, 1796472259087);
     }
 
     #[test]

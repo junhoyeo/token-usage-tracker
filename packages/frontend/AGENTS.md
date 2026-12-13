@@ -15,6 +15,11 @@ Constraints of `packages/frontend` that are easy to break without noticing. Each
 - A prerendered page is published as a whole and kept until the next rebuild. Let a failed load throw there, as `section()` in `src/app/(main)/page.tsx` does, so the last complete page stays up. Catching the error publishes an empty section instead.
 - Hiding or deleting public usage must reach prerendered pages at once. A page carries the cache tags of the data it reads, so `expireExploreCache()` already covers pages built from the explore rollups. A page that reads usage through an untagged path would stay stale: tag it or call `revalidatePath`.
 
+## Hidden clients and models
+
+- `users.hidden_usage` is display only: a hidden client or model is not named on public pages, while totals, ranks and the stored rows keep it. A new public page that lists a user's clients or models by name must filter them: `filterSourceBreakdown` in `src/lib/hiddenUsage/index.ts` for JSON read in code, the predicates in `src/lib/hiddenUsage/sql.ts` for cells expanded in SQL.
+- Do not subtract hidden usage from totals in cross-user queries. Expanding every hider's JSON there pushes the plan past `jit_above_cost`, and JIT compilation costs more than the query itself.
+
 ## Links, metadata and images
 
 - `generateMetadata` runs for link prefetches as well as page views. Keep it to cached reads such as `getModelSummary`; never run a usage scan there.

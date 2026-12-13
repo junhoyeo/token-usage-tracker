@@ -96,6 +96,8 @@ export interface ProfileData {
   /** True once any accepted submission carried a backfill provenance tag. */
   hasBackfill?: boolean;
   modelUsage?: ModelUsage[];
+  /** Usage the owner hid by client or model; counted in every total, never named. */
+  hiddenUsage?: { tokens: number; cost: number };
   contributions: DailyContribution[];
   period?: ProfilePeriod;
 }
@@ -491,6 +493,7 @@ export default function ProfilePageClient({
               <ProfileModels
                 models={data.models}
                 modelUsage={data.modelUsage}
+                hiddenUsage={data.hiddenUsage}
                 rankBy={modelRankBy}
                 onRankByChange={commitModelRankBy}
               />

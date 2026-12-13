@@ -260,6 +260,13 @@
       "when": 1796610447983,
       "tag": "0036_user_display_name_custom",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796823336666,
+      "tag": "0037_user_hidden_usage",
+      "breakpoints": true
     }
   ]
 }

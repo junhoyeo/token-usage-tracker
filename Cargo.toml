@@ -134,6 +134,7 @@ fs2 = "0.4"
 
 # Trae iCubeAuthInfo decryption: AES-128-CBC + base64
 aes = "0.8"
+aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["std"] }
 base64 = "0.22"
 

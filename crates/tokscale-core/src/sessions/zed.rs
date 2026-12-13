@@ -10,10 +10,14 @@
 
 use super::utils::{open_readonly_sqlite, parse_timestamp_str, sqlite_for_each_row_on};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use crate::message_cache::{
+    CacheIdentity, CachedSourceEntry, FingerprintStatus, SourceFingerprint, SourceMessageCache,
+};
+use crate::pricing::PricingService;
 use crate::TokenBreakdown;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use tracing::warn;
@@ -34,6 +38,21 @@ struct ZedThreadRow {
 }
 
 pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
+    scan_zed_threads(db_path)
+        .0
+        .into_iter()
+        .map(|thread| thread.usage)
+        .collect()
+}
+
+/// The aggregate still belongs to the original thread. The update time is for
+/// dating growth between observed snapshots in local reports only.
+struct ThreadSnapshot {
+    usage: UnifiedMessage,
+    updated_at: Option<i64>,
+}
+
+fn scan_zed_threads(db_path: &Path) -> (Vec<ThreadSnapshot>, bool) {
     let conn = match open_readonly_sqlite(db_path) {
         Ok(conn) => conn,
         Err(err) => {
@@ -42,13 +61,13 @@ pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
                 error = %err,
                 "Failed to open Zed threads database"
             );
-            return Vec::new();
+            return (Vec::new(), false);
         }
     };
 
     let query = build_threads_query(db_path, &conn);
-    let mut messages = Vec::new();
-    sqlite_for_each_row_on(&conn, db_path, &query, Some("Zed thread"), &mut |row| {
+    let mut threads = Vec::new();
+    let scan = sqlite_for_each_row_on(&conn, db_path, &query, Some("Zed thread"), &mut |row| {
         let thread = ZedThreadRow {
             id: row.get(0)?,
             updated_at: row.get(1)?,
@@ -58,13 +77,13 @@ pub fn parse_zed_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             data_type: row.get(5)?,
             data: row.get(6)?,
         };
-        if let Some(message) = parse_thread_row(db_path, thread) {
-            messages.push(message);
+        if let Some(snapshot) = parse_thread_row(db_path, thread) {
+            threads.push(snapshot);
         }
         Ok(())
     });
 
-    messages
+    (threads, scan.completed())
 }
 
 fn build_threads_query(db_path: &Path, conn: &Connection) -> String {
@@ -103,7 +122,7 @@ fn thread_columns(db_path: &Path, conn: &Connection) -> HashSet<String> {
     columns
 }
 
-fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<UnifiedMessage> {
+fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<ThreadSnapshot> {
     let json = match decode_thread_json(&row.data_type, &row.data) {
         Ok(json) => json,
         Err(err) => {
@@ -195,7 +214,200 @@ fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<UnifiedMessage>
         message.set_workspace(Some(workspace_key), workspace_label);
     }
 
-    Some(message)
+    Some(ThreadSnapshot {
+        usage: message,
+        updated_at: subscribed
+            .then(|| parse_timestamp_str(&row.updated_at))
+            .flatten(),
+    })
+}
+
+// A checkpoint is stored alongside its local report rows in the Zed observed
+// cache. Its counters and timestamp are the latest source snapshot, never a
+// second report row. The submission parser/cache never sees these entries.
+const OBSERVATION_CHECKPOINT: &str = "zed-observation-checkpoint";
+pub(crate) const OBSERVED_GROWTH_PREFIX: &str = "zed-observed:";
+
+fn is_observation_checkpoint(message: &UnifiedMessage) -> bool {
+    message.dedup_key.as_deref() == Some(OBSERVATION_CHECKPOINT)
+}
+
+fn observe_usage(threads: Vec<ThreadSnapshot>, previous: &[UnifiedMessage]) -> Vec<UnifiedMessage> {
+    let mut by_thread: HashMap<&str, Vec<&UnifiedMessage>> = HashMap::new();
+    for row in previous {
+        by_thread
+            .entry(row.session_id.as_str())
+            .or_default()
+            .push(row);
+    }
+
+    let mut rows = Vec::new();
+    for ThreadSnapshot { usage, updated_at } in threads {
+        let Some(updated_at) = updated_at.filter(|&time| time >= usage.timestamp) else {
+            rows.push(usage);
+            continue;
+        };
+        let mut checkpoint = usage.clone();
+        checkpoint.timestamp = updated_at;
+        checkpoint.dedup_key = Some(OBSERVATION_CHECKPOINT.to_owned());
+        rows.push(checkpoint);
+
+        let prior = by_thread
+            .remove(usage.session_id.as_str())
+            .unwrap_or_default();
+        if let Some((last, history)) = prior.split_first() {
+            let same_thread = is_observation_checkpoint(last)
+                && last.provider_id == usage.provider_id
+                && last.model_id == usage.model_id
+                && history
+                    .first()
+                    .is_some_and(|first| first.timestamp == usage.timestamp)
+                && updated_at >= last.timestamp;
+            if same_thread {
+                if let Some(tokens) = observed_delta(&usage.tokens, &last.tokens) {
+                    let count = usage.message_count - last.message_count;
+                    let grew = tokens.total() != 0 || count > 0;
+                    if count >= 0 && (!grew || updated_at > last.timestamp) {
+                        rows.extend(history.iter().map(|old| {
+                            let mut row = usage.clone();
+                            row.timestamp = old.timestamp;
+                            row.dedup_key.clone_from(&old.dedup_key);
+                            row.tokens.clone_from(&old.tokens);
+                            row.message_count = old.message_count;
+                            row
+                        }));
+                        if grew {
+                            let mut delta = usage;
+                            delta.timestamp = updated_at;
+                            delta.dedup_key = Some(format!(
+                                "{OBSERVED_GROWTH_PREFIX}{}:{updated_at}",
+                                delta.session_id
+                            ));
+                            delta.tokens = tokens;
+                            delta.message_count = count;
+                            rows.push(delta);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        // First observation, a corrected/replaced balance, or no advancing
+        // time with which to date growth. Keep the whole live balance.
+        rows.push(usage);
+    }
+    rows
+}
+
+pub(crate) fn load_observed_usage(
+    path: &Path,
+    cache: &mut SourceMessageCache,
+    pricing: Option<&PricingService>,
+) -> Vec<UnifiedMessage> {
+    let identity = CacheIdentity::zed_observed();
+    let previous = cache.take(identity, path);
+    let status = SourceFingerprint::check_sqlite_path(
+        path,
+        previous.as_ref().map(|entry| &entry.fingerprint),
+    );
+    if matches!(status, Some(FingerprintStatus::Unchanged)) {
+        let rows = previous.expect("cache hit has an entry").messages;
+        return price_observed_rows(rows, pricing);
+    }
+
+    let (threads, complete) = scan_zed_threads(path);
+    if let Some(FingerprintStatus::Changed(fingerprint)) = status.filter(|_| complete) {
+        if matches!(
+            SourceFingerprint::check_sqlite_path(path, Some(&fingerprint)),
+            Some(FingerprintStatus::Unchanged)
+        ) {
+            let rows = observe_usage(
+                threads,
+                previous
+                    .as_ref()
+                    .map_or(&[], |entry| entry.messages.as_slice()),
+            );
+            cache.insert(CachedSourceEntry::new(
+                identity,
+                path,
+                fingerprint,
+                rows.clone(),
+                Vec::new(),
+                None,
+            ));
+            return price_observed_rows(rows, pricing);
+        }
+    }
+    price_observed_rows(
+        threads.into_iter().map(|thread| thread.usage).collect(),
+        pricing,
+    )
+}
+
+fn price_observed_rows(
+    mut rows: Vec<UnifiedMessage>,
+    pricing: Option<&PricingService>,
+) -> Vec<UnifiedMessage> {
+    for thread in rows.chunk_by_mut(|left, right| left.session_id == right.session_id) {
+        let (snapshot, slices) = if is_observation_checkpoint(&thread[0]) {
+            let (first, rest) = thread.split_first_mut().expect("thread has rows");
+            (Some(first), rest)
+        } else {
+            (None, thread)
+        };
+        for row in &mut *slices {
+            row.refresh_derived_fields();
+            crate::apply_pricing_if_available(row, pricing);
+        }
+        if let Some((pricing, snapshot)) = pricing.zip(snapshot).filter(|_| slices.len() > 1) {
+            // A split can cross a pricing tier that the old aggregate hit.
+            // Keep the original whole-thread estimate and use the slice
+            // estimates as weights when allocating it across dates.
+            crate::apply_pricing_if_available(snapshot, Some(pricing));
+            let origin = pricing.take_cost_estimate_source(snapshot);
+            let split_cost = slices.iter().map(|row| row.cost).sum::<f64>();
+            if (split_cost - snapshot.cost).abs() > f64::EPSILON
+                && split_cost.is_finite()
+                && snapshot.cost.is_finite()
+            {
+                let mut remaining = snapshot.cost;
+                let final_slice = slices.len() - 1;
+                for (index, row) in slices.iter_mut().enumerate() {
+                    let _ = pricing.take_cost_estimate_source(row);
+                    let share = if split_cost > 0.0 {
+                        row.cost / split_cost
+                    } else {
+                        row.tokens.total() as f64 / snapshot.tokens.total() as f64
+                    };
+                    row.cost = if index == final_slice {
+                        remaining
+                    } else {
+                        (snapshot.cost * share).min(remaining)
+                    };
+                    remaining -= row.cost;
+                    row.cost_source = snapshot.cost_source;
+                    row.estimate_status = snapshot.estimate_status;
+                    if let Some(origin) = origin {
+                        pricing.record_cost_estimate_source(row, origin);
+                    }
+                }
+            }
+        }
+    }
+    rows.retain(|row| !is_observation_checkpoint(row));
+    rows
+}
+
+fn observed_delta(current: &TokenBreakdown, previous: &TokenBreakdown) -> Option<TokenBreakdown> {
+    let delta = TokenBreakdown {
+        input: current.input - previous.input,
+        output: current.output - previous.output,
+        cache_read: current.cache_read - previous.cache_read,
+        cache_write: current.cache_write - previous.cache_write,
+        cache_write_1h: current.cache_write_1h - previous.cache_write_1h,
+        reasoning: current.reasoning - previous.reasoning,
+    };
+    (delta == delta.clamped_non_negative()).then_some(delta)
 }
 
 fn decode_thread_json(data_type: &str, data: &[u8]) -> Result<Vec<u8>, String> {

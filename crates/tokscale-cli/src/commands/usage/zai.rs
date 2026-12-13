@@ -5,8 +5,18 @@ use serde::Deserialize;
 use super::helpers::capitalize;
 use super::{UsageMetric, UsageOutput};
 
+const ZAI_GLOBAL_ORIGIN: &str = "https://api.z.ai";
+const ZAI_CN_ORIGIN: &str = "https://open.bigmodel.cn";
+const QUOTA_LIMIT_PATH: &str = "/api/monitor/usage/quota/limit";
+const SUBSCRIPTION_LIST_PATH: &str = "/api/biz/subscription/list";
+const API_KEY_ENVS: &[&str] = &["ZAI_API_KEY", "GLM_API_KEY"];
+const REGION_ENVS: &[&str] = &["ZAI_API_REGION", "GLM_API_REGION"];
+
 #[derive(Debug, Deserialize)]
 struct QuotaResp {
+    code: Option<i64>,
+    msg: Option<String>,
+    success: Option<bool>,
     data: Option<QuotaData>,
 }
 
@@ -143,9 +153,22 @@ fn parse_reset_time(val: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
-async fn fetch_quota(client: &reqwest::Client, key: &str) -> Result<QuotaResp> {
+fn read_api_key() -> Result<String> {
+    super::helpers::first_non_empty_env(API_KEY_ENVS)
+        .ok_or_else(|| anyhow::anyhow!("No ZAI_API_KEY or GLM_API_KEY set."))
+}
+
+fn zai_origin(region: Option<&str>, env_name: &str) -> Result<&'static str> {
+    match super::helpers::parse_api_region(region, env_name)? {
+        super::helpers::ApiRegion::Cn => Ok(ZAI_CN_ORIGIN),
+        super::helpers::ApiRegion::Global => Ok(ZAI_GLOBAL_ORIGIN),
+    }
+}
+
+async fn fetch_quota(client: &reqwest::Client, origin: &str, key: &str) -> Result<QuotaResp> {
+    let url = format!("{}{QUOTA_LIMIT_PATH}", origin.trim_end_matches('/'));
     let resp = client
-        .get("https://api.z.ai/api/monitor/usage/quota/limit")
+        .get(&url)
         .header("Authorization", format!("Bearer {key}"))
         .header("Accept", "application/json")
         .send()
@@ -153,12 +176,26 @@ async fn fetch_quota(client: &reqwest::Client, key: &str) -> Result<QuotaResp> {
     if !resp.status().is_success() {
         anyhow::bail!("Z.ai quota request failed (HTTP {})", resp.status());
     }
-    Ok(resp.json().await?)
+    let parsed: QuotaResp = resp.json().await?;
+    if parsed.success == Some(false) {
+        let msg = parsed
+            .msg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown error");
+        match parsed.code {
+            Some(code) => anyhow::bail!("Z.ai quota request failed (code {code}): {msg}"),
+            None => anyhow::bail!("Z.ai quota request failed: {msg}"),
+        }
+    }
+    Ok(parsed)
 }
 
-async fn fetch_sub(client: &reqwest::Client, key: &str) -> Result<SubResp> {
+async fn fetch_sub(client: &reqwest::Client, origin: &str, key: &str) -> Result<SubResp> {
+    let url = format!("{}{SUBSCRIPTION_LIST_PATH}", origin.trim_end_matches('/'));
     let resp = client
-        .get("https://api.z.ai/api/biz/subscription/list")
+        .get(&url)
         .header("Authorization", format!("Bearer {key}"))
         .header("Accept", "application/json")
         .send()
@@ -170,9 +207,7 @@ async fn fetch_sub(client: &reqwest::Client, key: &str) -> Result<SubResp> {
 }
 
 pub fn has_credentials() -> bool {
-    std::env::var("ZAI_API_KEY")
-        .or_else(|_| std::env::var("GLM_API_KEY"))
-        .is_ok()
+    read_api_key().is_ok()
 }
 
 /// Translate Z.ai's limit windows into the session/weekly/web-search metrics
@@ -241,88 +276,96 @@ fn build_metrics(
     }
 }
 
+async fn fetch_from_origin(
+    client: &reqwest::Client,
+    origin: &str,
+    api_key: &str,
+) -> Result<UsageOutput> {
+    let quota = fetch_quota(client, origin, api_key).await?;
+    let sub = fetch_sub(client, origin, api_key).await.ok();
+
+    let base_plan = sub
+        .as_ref()
+        .and_then(|s| s.data.as_ref())
+        .and_then(|d| d.first())
+        .and_then(|s| s.product_name.clone())
+        .or_else(|| {
+            quota
+                .data
+                .as_ref()
+                .and_then(|d| d.level.clone())
+                .map(|l| capitalize(&l))
+        });
+
+    let next_renew = sub
+        .as_ref()
+        .and_then(|s| s.data.as_ref())
+        .and_then(|d| d.first())
+        .and_then(|s| s.next_renew_time.clone());
+
+    let plan = match (base_plan, next_renew.as_deref()) {
+        (Some(tier), Some(renew)) if !renew.trim().is_empty() => {
+            Some(format!("{tier} (renews {})", renew.trim()))
+        }
+        (Some(tier), _) => Some(tier),
+        (None, Some(renew)) if !renew.trim().is_empty() => Some(format!("Renews {}", renew.trim())),
+        (None, _) => None,
+    };
+
+    let mut session_metric = None;
+    let mut weekly_metric = None;
+    let mut search_metric = None;
+
+    let search_reset = next_renew.as_deref().and_then(parse_reset_time_str);
+
+    if let Some(limits) = quota.data.as_ref().and_then(|d| d.limits.as_ref()) {
+        build_metrics(
+            limits,
+            search_reset,
+            &mut session_metric,
+            &mut weekly_metric,
+            &mut search_metric,
+        );
+    }
+
+    let mut metrics = Vec::new();
+    if let Some(m) = session_metric {
+        metrics.push(m);
+    }
+    if let Some(m) = weekly_metric {
+        metrics.push(m);
+    }
+    if let Some(m) = search_metric {
+        metrics.push(m);
+    }
+
+    Ok(UsageOutput {
+        freshness: None,
+        provider: "Z.ai".into(),
+        account: None,
+        credential_source: None,
+        plan,
+        email: None,
+        metrics,
+        reset_credits: None,
+        credit_status: None,
+        spend_control: None,
+    })
+}
+
 pub fn fetch() -> Result<UsageOutput> {
-    let api_key = std::env::var("ZAI_API_KEY")
-        .or_else(|_| std::env::var("GLM_API_KEY"))
-        .map_err(|_| anyhow::anyhow!("No ZAI_API_KEY or GLM_API_KEY set."))?;
+    let api_key = read_api_key()?;
+    let (region_env, region) = super::helpers::first_non_empty_env_with_name(REGION_ENVS)
+        .map(|(name, val)| (name, Some(val)))
+        .unwrap_or(("ZAI_API_REGION", None));
+    let origin = zai_origin(region.as_deref(), region_env)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
         let client = super::helpers::http_client()?;
-        let quota = fetch_quota(&client, &api_key).await?;
-        let sub = fetch_sub(&client, &api_key).await.ok();
-
-        let base_plan = sub
-            .as_ref()
-            .and_then(|s| s.data.as_ref())
-            .and_then(|d| d.first())
-            .and_then(|s| s.product_name.clone())
-            .or_else(|| {
-                quota
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.level.clone())
-                    .map(|l| capitalize(&l))
-            });
-
-        let next_renew = sub
-            .as_ref()
-            .and_then(|s| s.data.as_ref())
-            .and_then(|d| d.first())
-            .and_then(|s| s.next_renew_time.clone());
-
-        let plan = match (base_plan, next_renew.as_deref()) {
-            (Some(tier), Some(renew)) if !renew.trim().is_empty() => {
-                Some(format!("{tier} (renews {})", renew.trim()))
-            }
-            (Some(tier), _) => Some(tier),
-            (None, Some(renew)) if !renew.trim().is_empty() => {
-                Some(format!("Renews {}", renew.trim()))
-            }
-            (None, _) => None,
-        };
-
-        let mut session_metric = None;
-        let mut weekly_metric = None;
-        let mut search_metric = None;
-
-        let search_reset = next_renew.as_deref().and_then(parse_reset_time_str);
-
-        if let Some(limits) = quota.data.as_ref().and_then(|d| d.limits.as_ref()) {
-            build_metrics(
-                limits,
-                search_reset,
-                &mut session_metric,
-                &mut weekly_metric,
-                &mut search_metric,
-            );
-        }
-
-        let mut metrics = Vec::new();
-        if let Some(m) = session_metric {
-            metrics.push(m);
-        }
-        if let Some(m) = weekly_metric {
-            metrics.push(m);
-        }
-        if let Some(m) = search_metric {
-            metrics.push(m);
-        }
-
-        Ok(UsageOutput {
-            freshness: None,
-            provider: "Z.ai".into(),
-            account: None,
-            credential_source: None,
-            plan,
-            email: None,
-            metrics,
-            reset_credits: None,
-            credit_status: None,
-            spend_control: None,
-        })
+        fetch_from_origin(&client, origin, &api_key).await
     })
 }
 
@@ -717,5 +760,179 @@ mod tests {
             search.resets_at.as_deref(),
             Some("2026-11-30T00:00:00+00:00")
         );
+    }
+
+    #[test]
+    fn zai_origin_defaults_to_global_maps_cn_aliases_and_rejects_typos() {
+        assert_eq!(
+            zai_origin(None, "ZAI_API_REGION").unwrap(),
+            ZAI_GLOBAL_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("global"), "ZAI_API_REGION").unwrap(),
+            ZAI_GLOBAL_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("cn"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some(" CN_ZH "), "GLM_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("cn-zh"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("china"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("zh"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        let err = zai_origin(Some("china-mainland"), "GLM_API_REGION").unwrap_err();
+        assert!(err.to_string().contains("GLM_API_REGION"));
+    }
+
+    #[test]
+    fn fetch_from_origin_queries_quota_and_subscription_endpoints() {
+        use crate::commands::usage::test_server::spawn_server;
+
+        let (origin, seen) = spawn_server(|path, _calls| match path {
+            "/api/monitor/usage/quota/limit" => (
+                200,
+                r#"{
+                    "code": 200,
+                    "msg": "操作成功",
+                    "success": true,
+                    "data": {
+                        "limits": [
+                            {
+                                "type": "TOKENS_LIMIT",
+                                "unit": 3,
+                                "number": 5,
+                                "percentage": 25,
+                                "nextResetTime": 1767373239187
+                            },
+                            {
+                                "type": "TIME_LIMIT",
+                                "unit": 5,
+                                "number": 1,
+                                "remaining": 80,
+                                "percentage": 20
+                            }
+                        ]
+                    }
+                }"#
+                .to_string(),
+            ),
+            "/api/biz/subscription/list" => (
+                200,
+                r#"{
+                    "data": [
+                        {
+                            "productName": "GLM Coding Pro",
+                            "nextRenewTime": "2026-12-31"
+                        }
+                    ]
+                }"#
+                .to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let output = rt
+            .block_on(async {
+                let client = crate::commands::usage::helpers::http_client().unwrap();
+                fetch_from_origin(&client, &origin, "zai-test-key").await
+            })
+            .expect("z.ai usage output");
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].request, "GET /api/monitor/usage/quota/limit");
+        assert_eq!(requests[0].bearer.as_deref(), Some("zai-test-key"));
+        assert_eq!(requests[1].request, "GET /api/biz/subscription/list");
+        assert_eq!(requests[1].bearer.as_deref(), Some("zai-test-key"));
+
+        assert_eq!(output.provider, "Z.ai");
+        assert_eq!(
+            output.plan.as_deref(),
+            Some("GLM Coding Pro (renews 2026-12-31)")
+        );
+        assert_eq!(output.metrics.len(), 2);
+        assert_eq!(output.metrics[0].label, "Session");
+        assert_eq!(output.metrics[0].used_percent, 25.0);
+        assert_eq!(output.metrics[1].label, "Web Search");
+        assert_eq!(
+            output.metrics[1].remaining_label.as_deref(),
+            Some("80 left")
+        );
+    }
+
+    #[test]
+    fn fetch_from_origin_surfaces_application_level_failure_payloads() {
+        use crate::commands::usage::test_server::spawn_server;
+
+        let (origin, _) = spawn_server(|_path, _calls| {
+            (
+                200,
+                r#"{"code": 401, "msg": "invalid token", "success": false, "data": null}"#
+                    .to_string(),
+            )
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = crate::commands::usage::helpers::http_client().unwrap();
+        let err = rt
+            .block_on(fetch_from_origin(&client, &origin, "bad-key"))
+            .unwrap_err();
+        assert!(err.to_string().contains("code 401"));
+        assert!(err.to_string().contains("invalid token"));
+    }
+
+    #[test]
+    fn fetch_from_origin_succeeds_when_subscription_endpoint_is_unavailable() {
+        use crate::commands::usage::test_server::spawn_server;
+
+        let (origin, _) = spawn_server(|path, _calls| match path {
+            "/api/monitor/usage/quota/limit" => (
+                200,
+                r#"{
+                    "code": 200,
+                    "success": true,
+                    "data": {
+                        "level": "pro",
+                        "limits": [
+                            { "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 15 }
+                        ]
+                    }
+                }"#
+                .to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = crate::commands::usage::helpers::http_client().unwrap();
+        let output = rt
+            .block_on(fetch_from_origin(&client, &origin, "zai-test-key"))
+            .expect("quota should still succeed without subscription list");
+
+        assert_eq!(output.plan.as_deref(), Some("Pro"));
+        assert_eq!(output.metrics.len(), 1);
+        assert_eq!(output.metrics[0].used_percent, 15.0);
     }
 }

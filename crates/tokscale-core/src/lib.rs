@@ -1384,6 +1384,10 @@ fn opencode_json_superseded_by_sqlite(
 trait MessageSink {
     fn accept(&mut self, message: UnifiedMessage);
 
+    fn uses_observed_zed_usage(&self) -> bool {
+        false
+    }
+
     fn accept_with_estimate_source(
         &mut self,
         message: UnifiedMessage,
@@ -1402,6 +1406,10 @@ struct GraphMessageCollector {
 }
 
 impl MessageSink for GraphMessageCollector {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         self.messages.push(message);
     }
@@ -1419,6 +1427,10 @@ impl MessageSink for GraphMessageCollector {
 }
 
 impl MessageSink for Vec<UnifiedMessage> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         self.push(message);
     }
@@ -3749,7 +3761,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     );
                     SourceParse {
                         messages: parsed.messages,
-                        cacheable: true,
+                        cacheable: parsed.cacheable,
                         claude_checkpoint: parsed.checkpoint,
                     }
                 },
@@ -3895,7 +3907,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             (path.clone(), outcome)
         })
         .collect();
-    let mut codex_seen: HashSet<String> = HashSet::new();
+    let mut codex_seen = HashMap::new();
     let inspected_codex_files = codex_outcomes.len();
     let include_codex_diagnostic = include_all || clients.iter().any(|client| client == "codex");
     let mut codex_usage_gaps = CodexUsageGaps::default();
@@ -3915,15 +3927,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     owned_thread = Some(message.session_id.to_string());
                 }
                 openclaw_owned_rollouts.push(message);
-            } else if should_keep_deduped_message(&mut codex_seen, &message) {
-                counted_under_codex |= flush_context.include_all
+            } else {
+                let selected = flush_context.include_all
                     || retain_for_requested_clients(
                         &message.client,
                         &message.model_id,
                         &message.provider_id,
                         &flush_context.requested,
                     );
-                all_messages.push(message);
+                counted_under_codex |=
+                    push_codex_usage(&mut codex_seen, &mut all_messages, message) && selected;
             }
         }
         if let Some(thread) = owned_thread {
@@ -3948,21 +3961,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // virtual combo or include an originally ineligible row.
     all_messages.retain(|message| matches_flush_filter(message, &flush_context));
 
-    // Correlate successful Responses-only OpenCodex combo attempts with
-    // physical models. This changes attribution, never token-counted rows.
-    let (opencodex_attributed, opencodex_claims) =
-        sessions::opencodex::attribute_codex_messages_with_claims(
-            home_dir,
-            use_env_roots,
-            &mut all_messages,
-        );
-    let magpie_attributed = sessions::magpie::attribute_codex_responses(
-        home_dir,
-        use_env_roots,
-        &mut all_messages,
-        &opencodex_claims,
-    );
-    if opencodex_attributed + magpie_attributed > 0 {
+    if attribute_codex_responses(home_dir, use_env_roots, &mut all_messages) > 0 {
         apply_pricing_to_messages(&mut all_messages, pricing);
     }
 
@@ -4198,15 +4197,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    parse_cached_lane_deduped(
+    // Cache source rows independently. A capture can appear or disappear
+    // without changing any of the files in its corresponding runtime session.
+    let mut mcode = Vec::new();
+    parse_cached_lane_deduped_with_fingerprint(
         &scan_result,
         &mut source_cache,
         pricing,
-        &mut all_messages,
+        &mut mcode,
         &machine_labeler,
         ClientId::Mcode,
+        |_| true,
+        message_cache::SourceFingerprint::check_mcode_path,
         sessions::mcode::parse_mcode_file,
     );
+    all_messages.extend(sessions::mcode::runtime::reconcile(mcode));
 
     parse_cached_lane(
         &scan_result,
@@ -4280,7 +4285,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
-    let mut selected_grok_messages = sessions::grok::prefer_unified_log_messages(grok_messages);
+    // When a unified row replaces a legacy usage record, the record's
+    // provider-reported cost is split across the unified rows by their
+    // list-price estimates, priced once the selector has attributed a model.
+    let mut selected_grok_messages =
+        sessions::grok::prefer_unified_log_messages_with_estimates(grok_messages, |message| {
+            apply_pricing_to_messages(std::slice::from_mut(message), pricing)
+        });
     apply_pricing_to_messages(&mut selected_grok_messages, pricing);
     all_messages.extend(selected_grok_messages);
 
@@ -4566,15 +4577,49 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    parse_cached_lane_deduped(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::Aside,
-        sessions::aside::parse_aside_file,
-    );
+    {
+        let aside_identity = message_cache::CacheIdentity::for_client(ClientId::Aside);
+        let aside_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
+            .get(ClientId::Aside)
+            .par_iter()
+            .map(|path| {
+                let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
+                    aside_identity,
+                    path,
+                    &source_cache,
+                    pricing,
+                    HistoryRetention::LiveFileOnly,
+                    |path, cached| {
+                        if sessions::aside::is_bayside_sqlite_path(path) {
+                            message_cache::SourceFingerprint::check_sqlite_path(path, cached)
+                        } else {
+                            message_cache::SourceFingerprint::check_path_samples_only(path, cached)
+                        }
+                    },
+                    |path, _| {
+                        let scan = sessions::aside::scan_aside_file(path);
+                        (scan.messages, scan.complete)
+                    },
+                );
+                machine_labeler.label_messages(path, &mut outcome.messages);
+                (path.clone(), outcome)
+            })
+            .collect();
+        let mut aside_seen: HashSet<String> = HashSet::new();
+        for (path, outcome) in aside_outcomes {
+            all_messages.extend(
+                outcome
+                    .messages
+                    .into_iter()
+                    .filter(|message| should_keep_deduped_message(&mut aside_seen, message)),
+            );
+            if let Some(entry) = outcome.cache_entry {
+                source_cache.insert(entry);
+            } else if outcome.invalidate_cache {
+                source_cache.remove(aside_identity, &path);
+            }
+        }
+    }
 
     // Pi branch/fork copies prior assistant records into a new session file
     // (#1306). The parser stamps cross-session keys (`responseId` preferred);
@@ -5617,7 +5662,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }));
     }
 
+    let mut zed_observed_growth = false;
     for db_path in scan_result.zed_db_paths() {
+        if sink.uses_observed_zed_usage() {
+            let mut messages =
+                sessions::zed::load_observed_usage(&db_path, &mut source_cache, pricing);
+            machine_labeler.label_messages(&db_path, &mut messages);
+            zed_observed_growth |= messages.iter().any(|row| {
+                row.dedup_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(sessions::zed::OBSERVED_GROWTH_PREFIX))
+            });
+            all_messages.extend(messages);
+            continue;
+        }
         let mut outcome = load_or_parse_sqlite_source(
             message_cache::CacheIdentity::for_client(ClientId::Zed),
             &db_path,
@@ -5630,6 +5688,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
+    }
+
+    if zed_observed_growth {
+        tui_signal::note_zed_observed_growth();
     }
 
     let kiro_outcomes: Vec<CachedParseOutcome> = scan_result
@@ -6585,6 +6647,10 @@ impl<'a> ModelReportSink<'a> {
 }
 
 impl MessageSink for ModelReportSink<'_> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         if !message_passes_report_filter(&message, self.options) {
             return;
@@ -7198,6 +7264,10 @@ impl<'a> GraphSink<'a> {
 }
 
 impl MessageSink for GraphSink<'_> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        matches!(self.requirement, GraphPricingRequirement::Lenient)
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         let source = self
             .pricing
@@ -8357,8 +8427,8 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     // the ones a synthetic gateway served whether or not codex was named.
     let mut openclaw_owned_rollouts: Vec<UnifiedMessage> = Vec::new();
     let mut recorded_codex_turns = RecordedCodexTurns::default();
-    let mut codex_seen: HashSet<String> = HashSet::new();
-    let mut codex_msgs: Vec<ParsedMessage> = Vec::new();
+    let mut codex_seen = HashMap::new();
+    let mut codex_msgs = Vec::new();
     let inspected_codex_files = codex_files.len();
     let include_codex_diagnostic = include_all || requested.contains("codex");
     let mut codex_usage_gaps = CodexUsageGaps::default();
@@ -8378,17 +8448,16 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
                     owned_thread = Some(message.session_id.to_string());
                 }
                 openclaw_owned_rollouts.push(message);
-            } else if should_keep_deduped_message(&mut codex_seen, &message)
-                && (include_all
+            } else {
+                let selected = include_all
                     || retain_for_requested_clients(
                         &message.client,
                         &message.model_id,
                         &message.provider_id,
                         &requested,
-                    ))
-            {
-                counted_under_codex = true;
-                codex_msgs.push(unified_to_parsed(&message));
+                    );
+                counted_under_codex |=
+                    push_codex_usage(&mut codex_seen, &mut codex_msgs, message) && selected;
             }
         }
         if let Some(thread) = owned_thread {
@@ -8399,9 +8468,22 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
             }
         }
     }
+    // Keep the original source filter and the same gateway precedence as
+    // the priced lane. Local client counts must agree with warm reports.
+    codex_msgs.retain(|message| {
+        include_all
+            || retain_for_requested_clients(
+                &message.client,
+                &message.model_id,
+                &message.provider_id,
+                &requested,
+            )
+    });
+    attribute_codex_responses(&home_dir, options.use_env_roots, &mut codex_msgs);
     let codex_count = codex_msgs.len() as i32;
     counts.set(ClientId::Codex, codex_count);
-    messages.extend(codex_msgs);
+    messages.extend(codex_msgs.iter().map(unified_to_parsed));
+    drop(codex_msgs);
 
     let mut copilot_unified_msgs: Vec<_> = scan_result
         .get(ClientId::Copilot)
@@ -9073,9 +9155,12 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .flat_map(|path| sessions::mcode::parse_mcode_file(path))
         .collect();
     let mut mcode_seen = HashSet::new();
-    let mcode_msgs: Vec<ParsedMessage> = mcode_raw
+    let mcode = mcode_raw
         .into_iter()
         .filter(|message| should_keep_deduped_message(&mut mcode_seen, message))
+        .collect();
+    let mcode_msgs: Vec<ParsedMessage> = sessions::mcode::runtime::reconcile(mcode)
+        .into_iter()
         .map(|message| unified_to_parsed(&message))
         .collect();
     let mcode_count = summed_parsed_message_count(&mcode_msgs);
@@ -9798,6 +9883,38 @@ fn should_keep_deduped_message(seen_keys: &mut HashSet<String>, message: &Unifie
         .is_none_or(|key| seen_keys.insert(key.clone()))
 }
 
+/// Preserve the first usage row as before. A copied rollout that disagrees
+/// about the response cannot supply reliable gateway evidence in either order.
+fn push_codex_usage(
+    seen: &mut HashMap<String, usize>,
+    messages: &mut Vec<UnifiedMessage>,
+    message: UnifiedMessage,
+) -> bool {
+    if let Some(key) = &message.dedup_key {
+        if let Some(&index) = seen.get(key) {
+            let kept = &mut messages[index];
+            if kept.codex_response_id != message.codex_response_id || kept.tokens != message.tokens
+            {
+                kept.codex_response_id = None;
+            }
+            return false;
+        }
+        seen.insert(key.clone(), messages.len());
+    }
+    messages.push(message);
+    true
+}
+
+fn attribute_codex_responses(
+    home: &str,
+    use_env_roots: bool,
+    messages: &mut [UnifiedMessage],
+) -> usize {
+    let (attributed, claims) =
+        sessions::opencodex::attribute_codex_messages_with_claims(home, use_env_roots, messages);
+    attributed + sessions::magpie::attribute_codex_responses(home, use_env_roots, messages, &claims)
+}
+
 fn reconcile_omp_responses(
     home: &str,
     use_env_roots: bool,
@@ -9838,6 +9955,32 @@ fn reconcile_omp_responses(
     let mut seen = HashSet::new();
     messages.retain(|message| should_keep_deduped_message(&mut seen, message));
     messages
+}
+
+/// Orca can copy a conversation from the default CLI home and then
+/// append to it. Keep every database, including divergent tails and
+/// unreadable replicas that must block incomplete recount proofs.
+fn orca_replica_names(scan: &scanner::ScanResult) -> HashSet<&std::ffi::OsStr> {
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    let mut orca = HashSet::new();
+    for path in scan.get(ClientId::AntigravityCli) {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if !seen.insert(name) {
+            duplicates.insert(name);
+        }
+        if path
+            .ancestors()
+            .nth(3)
+            .is_some_and(|p| p.ends_with("orca/agy-sessions"))
+        {
+            orca.insert(name);
+        }
+    }
+    orca.retain(|name| duplicates.contains(name));
+    orca
 }
 
 type AntigravitySourceParser = fn(&Path) -> Vec<UnifiedMessage>;
@@ -9891,13 +10034,20 @@ fn parse_antigravity_family_messages(
         ),
     ];
 
+    let replicas = orca_replica_names(scan_result);
     let mut db_messages = Vec::new();
     for (client, parse) in db_sources {
         let mut source_messages: Vec<UnifiedMessage> = scan_result
             .get(client)
             .par_iter()
             .flat_map_iter(|path| {
-                let mut messages = parse(path);
+                let mut messages = if client == ClientId::AntigravityCli
+                    && path.file_name().is_some_and(|name| replicas.contains(name))
+                {
+                    sessions::antigravity_cli::parse_cli_replica(path, false).0
+                } else {
+                    parse(path)
+                };
                 machine_labeler.label_messages(path, &mut messages);
                 messages
             })
@@ -9985,13 +10135,20 @@ fn parse_antigravity_family_messages_with_recount_proofs(
     ];
 
     let mut db_messages = Vec::new();
+    let replicas = orca_replica_names(scan_result);
     let mut db_v1_messages = Vec::new();
     for (client, parse) in db_sources {
         let paths = scan_result.get(client);
         let parsed_triplets: Vec<(Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool)> = paths
             .par_iter()
             .map(|path| {
-                let (mut current, mut v1, ok) = parse(path);
+                let (mut current, mut v1, ok) = if client == ClientId::AntigravityCli
+                    && path.file_name().is_some_and(|name| replicas.contains(name))
+                {
+                    sessions::antigravity_cli::parse_cli_replica(path, true)
+                } else {
+                    parse(path)
+                };
                 machine_labeler.label_messages(path, &mut current);
                 machine_labeler.label_messages(path, &mut v1);
                 (current, v1, ok)
@@ -10074,9 +10231,8 @@ fn parse_antigravity_family_messages_with_recount_proofs(
     (messages, proofs)
 }
 
-/// Deduplicate only response IDs within the Antigravity family. Missing IDs
-/// stay separate because identical token counts and timestamps are not proof
-/// that two independent generations are the same call.
+/// Use response IDs across the family and exact generation identities
+/// within Orca replicas. Equal counts and timestamps alone are insufficient.
 fn dedupe_antigravity_family_messages(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
     let mut seen_response_ids = HashSet::new();
     messages
@@ -10158,6 +10314,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         estimate_status: msg.estimate_status,
         copilot_context: None,
         claude_entry_uuid: Default::default(),
+        codex_response_id: None,
         machine_label: None,
     }
 }
@@ -10368,6 +10525,71 @@ mod tests {
                 &transcript,
             )
             .is_some());
+    }
+
+    #[test]
+    fn antigravity_orca_replicas_preserve_both_tails_and_recount_coverage() {
+        use crate::sessions::antigravity_cli::write_test_conversation_for_cache;
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join(".gemini/antigravity-cli/conversations");
+        let orca = dir
+            .path()
+            .join(".config/orca/agy-sessions/abc/conversations");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&orca).unwrap();
+        let model = Some("gemini-3-flash-a");
+        let common = [(model, None, "shared"), (model, None, "")];
+        let mut original = common.to_vec();
+        original.push((model, None, "old-tail"));
+        original.push((model, None, ""));
+        write_test_conversation_for_cache(&default.join("same.db"), &original);
+
+        let mut migrated = common.to_vec();
+        migrated.push((model, None, "new-tail"));
+        // Different blob at the same position, and a repeated blob at a
+        // new position, must both survive without a response ID.
+        migrated.push((Some("other-model"), None, ""));
+        migrated.push((model, None, ""));
+        write_test_conversation_for_cache(&orca.join("same.db"), &migrated);
+        write_test_conversation_for_cache(&orca.join("independent.db"), &[(model, None, "")]);
+        let mut scan = scanner::scan_all_clients_with_scanner_settings(
+            dir.path().to_str().unwrap(),
+            &["antigravity-cli".into()],
+            false,
+            &Default::default(),
+        );
+        let labeler = machine_label::MachineLabeler::default();
+        assert_eq!(scan.get(ClientId::AntigravityCli).len(), 3);
+        let report = parse_antigravity_family_messages(&scan, None, &labeler);
+        assert_eq!(report.len(), 8);
+        assert_eq!(report.iter().map(|m| m.tokens.input).sum::<i64>(), 4000);
+        assert!(report
+            .iter()
+            .any(|m| m.session_id == "independent" && m.dedup_key.is_none()));
+
+        let context = FlushContext {
+            pricing: None,
+            include_all: true,
+            requested: HashSet::new(),
+            include_synthetic: true,
+            timezone: Some(crate::bucket_tz::BucketTimezone::Local),
+            local_machine_label: None,
+        };
+        let mut reads = BTreeMap::new();
+        let (submitted, _) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan, None, &labeler, &context, &mut reads,
+        );
+        assert_eq!(submitted.len(), report.len());
+        assert_eq!(reads["antigravity-cli"].discovered, 3);
+        assert_eq!(reads["antigravity-cli"].unreadable, 0);
+        scan.get_mut(ClientId::AntigravityCli)
+            .push(orca.join("missing.db"));
+        let (partial, proofs) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan, None, &labeler, &context, &mut reads,
+        );
+        assert_eq!(partial.len(), report.len());
+        assert_eq!(reads["antigravity-cli"].unreadable, 1);
+        assert!(!proofs.contains_key("antigravity-cli"));
     }
 
     #[test]
@@ -14152,6 +14374,7 @@ mod tests {
             ("openai/gpt-5.4(high)", "gpt-5.4"),
             ("x-ai/grok-4.7", "grok-4.7"),
             ("Google/Gemini-3.8-Flash", "gemini-3.8-flash"),
+            ("nodecode/nodecode-cyber-v1", "nodecode-cyber-v1"),
         ] {
             assert_eq!(normalize_syntactic(raw), canonical, "{raw}");
         }
@@ -14170,6 +14393,8 @@ mod tests {
             // reseller or nested path
             "openrouter/anthropic/claude-opus-5-5",
             "anthropic/claude/opus-5-5",
+            "nodecode/cyber-v1",
+            "nano-gpt/nodecode/cyber-v1",
             // nothing after the prefix
             "anthropic/",
         ] {
@@ -14187,6 +14412,7 @@ mod tests {
             "google/ungeminied-1",
             "xai/ungrokked",
             "anthropic/preclaude-3",
+            "nodecode/prenodecoded",
         ] {
             assert_eq!(normalize_syntactic(raw), raw, "{raw}");
         }
@@ -16100,6 +16326,53 @@ mod tests {
             assert!(messages[0].has_authoritative_cost());
             assert!(validate_priced_messages(&messages, Some(&pricing)).is_ok());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_claude_compressed_transcript_matches_plain_and_counts_once() {
+        let fixture = tempfile::TempDir::new().unwrap();
+        let scan_home = fixture.path().join("home");
+        let project = client_scan_root(&scan_home, ClientId::Claude).join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let plain = project.join("conversation.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        // Omit the optional IDs so cross-file message dedup cannot hide a
+        // duplicate or an altered filename-based session identity.
+        let content = concat!(
+            r#"{"type":"assistant","timestamp":"2024-12-01T10:00:00Z","message":{"model":"claude-3-5-sonnet","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n"
+        );
+        let cache = fixture.path().join("profile");
+        std::fs::create_dir(&cache).unwrap();
+        let _cache_env = redirect_cache_home(&cache);
+        let clients = [String::from("claude")];
+        let scan = || {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                scan_home.to_str().unwrap(),
+                &clients,
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].session_id, "conversation");
+            assert_eq!(messages[0].tokens.input, 100);
+            assert_eq!(messages[0].tokens.output, 50);
+        };
+        std::fs::write(&plain, content).unwrap();
+        scan();
+        std::fs::write(
+            &compressed,
+            zstd::encode_all(content.as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+        scan();
+        std::fs::remove_file(&plain).unwrap();
+        scan();
+        scan();
+        std::fs::write(project.join("invalid.jsonl.zst"), b"not a zstd frame").unwrap();
+        scan();
     }
 
     /// Claude Code rewrites a session transcript in place on resume/compact:
@@ -21778,6 +22051,99 @@ mod tests {
                 .sum();
             assert_eq!(grouped_tokens, original_tokens);
         }
+    }
+
+    #[test]
+    #[serial]
+    fn magpie_confirmed_codex_rows_survive_cache_without_changing_replay_identity() {
+        let cache = tempfile::tempdir().unwrap();
+        let _guard = redirect_cache_home(cache.path());
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_str().unwrap();
+        let sessions = temp.path().join(".codex/sessions");
+        let ledger = temp.path().join(".config/magpie/usage.jsonl");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let source = sessions.join("rollout.jsonl");
+        let transcript = concat!(
+            r#"{"type":"session_meta","payload":{"id":"session","model_provider":"openai"}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"turn_id":"t","model":"group/auto"}}"#,
+            "\n",
+            r#"{"type":"token_usage_record","payload":{"turn_id":"t","thread_id":"session","response_id":"resp-ok","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-10-01T00:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}}"#,
+            "\n"
+        );
+        std::fs::write(&source, transcript).unwrap();
+        let clients = vec!["codex".to_string()];
+        let scan = || {
+            parse_all_messages_with_pricing_with_env_strategy(
+                home,
+                &clients,
+                None,
+                false,
+                &Default::default(),
+            )
+        };
+        let cold = scan();
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].model_id, "group/auto");
+        let original_key = cold[0].dedup_key.clone();
+        assert!(!original_key.as_deref().unwrap().contains("resp-ok"));
+        let loaded = message_cache::SourceMessageCache::load();
+        let cached = loaded
+            .get(
+                message_cache::CacheIdentity::for_client(ClientId::Codex),
+                &source,
+            )
+            .unwrap();
+        assert_eq!(
+            cached.messages[0].codex_response_id.as_deref(),
+            Some("resp-ok")
+        );
+        assert!(!serde_json::to_string(&cached.messages[0])
+            .unwrap()
+            .contains("resp-ok"));
+
+        let row = serde_json::json!({"agent":"codex", "response_id":"resp-ok", "provider":"openai",
+            "req":"group/auto", "served":"gpt-fixture", "in":300, "out":40, "cache_read":200,
+            "reasoning":10, "status":200});
+        std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        let warm = scan();
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].tokens.total(), 540);
+        assert_eq!(warm[0].dedup_key, original_key);
+        assert_eq!(warm[0].model_id, "gpt-fixture");
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.to_owned()),
+            use_env_roots: false,
+            clients: Some(clients.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(local.messages.len(), 1);
+        assert_eq!(local.messages[0].model_id, "gpt-fixture");
+        for (key, value) in [
+            ("cache_read", serde_json::json!(199)),
+            ("req", serde_json::json!(null)),
+            ("req", serde_json::json!("other")),
+            ("err", serde_json::json!("failed")),
+        ] {
+            let mut invalid = row.clone();
+            invalid[key] = value;
+            std::fs::write(&ledger, format!("{invalid}\n")).unwrap();
+            assert_eq!(scan()[0].model_id, "group/auto");
+        }
+        std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        let copy = sessions.join("copy.jsonl");
+        std::fs::write(&copy, transcript).unwrap();
+        assert_eq!(scan().len(), 1);
+        std::fs::write(&copy, transcript.replace("resp-ok", "resp-no")).unwrap();
+        let conflict = scan();
+        assert_eq!(conflict.len(), 1);
+        assert_eq!(conflict[0].model_id, "group/auto");
+        assert_eq!(conflict[0].tokens.total(), 540);
     }
 
     #[test]

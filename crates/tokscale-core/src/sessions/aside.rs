@@ -1,13 +1,20 @@
-//! Aside browser's flat, per-response JSONL usage records.
+//! Aside browser's per-response usage records (`messages.jsonl` and `bayside.sqlite`).
 
 use super::utils::{
     file_modified_timestamp_ms, for_each_json_line_with_bytes, parse_timestamp_value,
+    sqlite_for_each_row, SqliteScan,
 };
 use super::{BillingIdentityOrigin, UnifiedMessage};
 use crate::{provider_identity::inferred_provider_from_model_delimited, TokenBreakdown};
 use serde::Deserialize;
 use std::ops::ControlFlow;
 use std::path::Path;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BaysideEnvelope {
+    message: Option<Record>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,8 +74,145 @@ fn route_provider_vendor(raw: &str) -> Option<Option<&'static str>> {
     }
 }
 
-/// Parse usage metadata only; message content and account credentials are ignored.
-pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
+/// Whether `path` points at an Aside `bayside.sqlite` database rather than a
+/// legacy `messages.jsonl` transcript.
+pub fn is_bayside_sqlite_path(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()) == Some("bayside.sqlite")
+}
+
+fn record_to_message(
+    record: Record,
+    session_id: &str,
+    fallback_timestamp: i64,
+) -> Option<UnifiedMessage> {
+    if record.role != "assistant" {
+        return None;
+    }
+    let usage = record.usage?;
+    let output = usage.output.unwrap_or(0).max(0);
+    // Aside output includes reasoning; Tokscale's buckets are disjoint.
+    let reasoning = usage.reasoning.unwrap_or(0).clamp(0, output);
+    let cache_write = usage.cache_write.unwrap_or(0).max(0);
+    let tokens = TokenBreakdown {
+        input: usage.input.unwrap_or(0).max(0),
+        output: output - reasoning,
+        cache_read: usage.cache_read.unwrap_or(0).max(0),
+        cache_write,
+        // `cache_write_1h` is a subset of `cache_write`, never an extra
+        // bucket: `TokenBreakdown::total()` does not add it, and pricing
+        // bills it at 2x input instead of 1.25x. Clamping to `cache_write`
+        // restores that invariant on a source that contradicts itself.
+        cache_write_1h: usage.cache_write_1h.unwrap_or(0).clamp(0, cache_write),
+        reasoning,
+    };
+    let cost = usage
+        .cost
+        .and_then(|cost| cost.total)
+        .filter(|cost| cost.is_finite() && *cost > 0.0)
+        .unwrap_or(0.0);
+    if tokens.total() == 0 && cost == 0.0 {
+        return None;
+    }
+    let model = record
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    // Explicit vendor ids stay authoritative; only the route ids Aside is
+    // known to write are rewritten, and a route that names no vendor falls
+    // back to the delimiter-aware model-family inference.
+    let provider = record
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(Some(None), |raw| {
+            route_provider_vendor(raw).or(Some(Some(raw)))
+        })
+        .flatten()
+        .or_else(|| inferred_provider_from_model_delimited(model))
+        .unwrap_or("unknown");
+    let timestamp = record
+        .timestamp
+        .as_ref()
+        .and_then(parse_timestamp_value)
+        .unwrap_or(fallback_timestamp);
+    let mut message = UnifiedMessage::new(
+        "aside", model, provider, session_id, timestamp, tokens, cost,
+    )
+    .with_billing(
+        record.provider.as_deref(),
+        BillingIdentityOrigin::ExplicitRecord,
+    );
+    if cost > 0.0 {
+        message.mark_provider_reported_cost();
+    }
+    // Length framing prevents delimiter collisions; no ID means no dedup.
+    message.dedup_key = record
+        .response_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("aside:response:{}:{provider}:{id}", provider.len()));
+    Some(message)
+}
+
+/// Result of scanning an Aside source file (`messages.jsonl` or `bayside.sqlite`).
+///
+/// The cached lane uses `complete` to avoid retaining a partial prefix when a
+/// SQLite scan stops partway (`SqliteScan::Incomplete`) or cannot run.
+pub(crate) struct AsideSourceScan {
+    pub(crate) messages: Vec<UnifiedMessage>,
+    pub(crate) complete: bool,
+}
+
+fn scan_aside_bayside_db(db_path: &Path) -> AsideSourceScan {
+    let fallback_timestamp = file_modified_timestamp_ms(db_path);
+    let account = db_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown");
+    let query =
+        "SELECT session, at, body FROM bayside_events WHERE kind = 'message' ORDER BY session, seq";
+    let mut messages = Vec::new();
+    // `bayside_events` is optional on uninitialized databases, so pass `None`
+    // to keep missing-table probes silent.
+    let status = sqlite_for_each_row(db_path, query, None, &mut |row| {
+        let session: String = row.get(0)?;
+        let at: Option<i64> = row.get(1)?;
+        let body: String = row.get(2)?;
+        let record = serde_json::from_str::<BaysideEnvelope>(&body)
+            .ok()
+            .and_then(|envelope| envelope.message)
+            .or_else(|| serde_json::from_str::<Record>(&body).ok());
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let session = session.trim();
+        let session = if session.is_empty() {
+            "unknown"
+        } else {
+            session
+        };
+        let session_id = format!("{account}/{session}");
+        let row_fallback = at.filter(|&ts| ts > 0).unwrap_or(fallback_timestamp);
+        if let Some(message) = record_to_message(record, &session_id, row_fallback) {
+            messages.push(message);
+        }
+        Ok(())
+    });
+    AsideSourceScan {
+        messages,
+        complete: status == SqliteScan::Ran,
+    }
+}
+
+pub(crate) fn scan_aside_file(path: &Path) -> AsideSourceScan {
+    if is_bayside_sqlite_path(path) {
+        return scan_aside_bayside_db(path);
+    }
     let fallback_timestamp = file_modified_timestamp_ms(path);
     let session = path
         .parent()
@@ -91,88 +235,20 @@ pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
         let Ok(record) = serde_json::from_str::<Record>(line.trimmed) else {
             return ControlFlow::Continue(());
         };
-        if record.role != "assistant" {
-            return ControlFlow::Continue(());
+        if let Some(message) = record_to_message(record, &session_id, fallback_timestamp) {
+            messages.push(message);
         }
-        let Some(usage) = record.usage else {
-            return ControlFlow::Continue(());
-        };
-        let output = usage.output.unwrap_or(0).max(0);
-        // Aside output includes reasoning; Tokscale's buckets are disjoint.
-        let reasoning = usage.reasoning.unwrap_or(0).clamp(0, output);
-        let cache_write = usage.cache_write.unwrap_or(0).max(0);
-        let tokens = TokenBreakdown {
-            input: usage.input.unwrap_or(0).max(0),
-            output: output - reasoning,
-            cache_read: usage.cache_read.unwrap_or(0).max(0),
-            cache_write,
-            // `cache_write_1h` is a subset of `cache_write`, never an extra
-            // bucket: `TokenBreakdown::total()` does not add it, and pricing
-            // bills it at 2x input instead of 1.25x. Clamping to `cache_write`
-            // restores that invariant on a source that contradicts itself.
-            cache_write_1h: usage.cache_write_1h.unwrap_or(0).clamp(0, cache_write),
-            reasoning,
-        };
-        let cost = usage
-            .cost
-            .and_then(|cost| cost.total)
-            .filter(|cost| cost.is_finite() && *cost > 0.0)
-            .unwrap_or(0.0);
-        if tokens.total() == 0 && cost == 0.0 {
-            return ControlFlow::Continue(());
-        }
-        let model = record
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown");
-        // Explicit vendor ids stay authoritative; only the route ids Aside is
-        // known to write are rewritten, and a route that names no vendor falls
-        // back to the delimiter-aware model-family inference.
-        let provider = record
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or(Some(None), |raw| {
-                route_provider_vendor(raw).or(Some(Some(raw)))
-            })
-            .flatten()
-            .or_else(|| inferred_provider_from_model_delimited(model))
-            .unwrap_or("unknown");
-        let timestamp = record
-            .timestamp
-            .as_ref()
-            .and_then(parse_timestamp_value)
-            .unwrap_or(fallback_timestamp);
-        let mut message = UnifiedMessage::new(
-            "aside",
-            model,
-            provider,
-            &session_id,
-            timestamp,
-            tokens,
-            cost,
-        )
-        .with_billing(
-            record.provider.as_deref(),
-            BillingIdentityOrigin::ExplicitRecord,
-        );
-        if cost > 0.0 {
-            message.mark_provider_reported_cost();
-        }
-        // Length framing prevents delimiter collisions; no ID means no dedup.
-        message.dedup_key = record
-            .response_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(|id| format!("aside:response:{}:{provider}:{id}", provider.len()));
-        messages.push(message);
         ControlFlow::Continue(())
     });
-    messages
+    AsideSourceScan {
+        messages,
+        complete: true,
+    }
+}
+
+/// Parse usage metadata only; message content and account credentials are ignored.
+pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
+    scan_aside_file(path).messages
 }
 
 #[cfg(test)]
