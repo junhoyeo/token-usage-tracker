@@ -9071,7 +9071,7 @@ mod tests {
         setup_mock_claude_dir(home);
         setup_mock_codex_dir(home);
 
-        let result = scan_all_clients(home.to_str().unwrap(), &["fidaryn-code".to_string()]);
+        let result = scan_without_extra_dirs(home.to_str().unwrap(), &["fidaryn-code".to_string()]);
 
         assert_eq!(result.get(ClientId::Claude).len(), 1);
         assert!(result.get(ClientId::Codex).is_empty());
