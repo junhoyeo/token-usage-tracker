@@ -4273,7 +4273,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
-    let mut selected_grok_messages = sessions::grok::prefer_unified_log_messages(grok_messages);
+    // When a unified row replaces a legacy usage record, the record's
+    // provider-reported cost is split across the unified rows by their
+    // list-price estimates, priced once the selector has attributed a model.
+    let mut selected_grok_messages =
+        sessions::grok::prefer_unified_log_messages_with_estimates(grok_messages, |message| {
+            apply_pricing_to_messages(std::slice::from_mut(message), pricing)
+        });
     apply_pricing_to_messages(&mut selected_grok_messages, pricing);
     all_messages.extend(selected_grok_messages);
 
