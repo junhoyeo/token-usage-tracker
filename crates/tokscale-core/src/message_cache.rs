@@ -12229,6 +12229,85 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn test_kiro_v6_cache_is_rebuilt_with_per_request_context() {
+        let cache_home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let source_home = TempDir::new().unwrap();
+        let dir = PathBuf::from(
+            ClientId::Kiro
+                .data()
+                .resolve_path_with_env_strategy(&source_home.path().to_string_lossy(), false),
+        )
+        .join("workspace")
+        .join("sess_cache_v6");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("session.json");
+        std::fs::write(&source, r#"{"modelId":"claude-sonnet-5-5"}"#).unwrap();
+        std::fs::write(
+            dir.join("messages.jsonl"),
+            r#"{"payload":{"type":"user","content":"12345678"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":10}}}
+{"payload":{"type":"assistant","content":"done"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":20}}}
+{"payload":{"type":"usage_summary","requestIds":["first","second"],"promptTurnSummaries":[{"unit":"credit","usage":1}],"contextBreakdown":{"modelCalls":2,"window":{"sizeTokens":1000000}}}}
+{"payload":{"type":"turn_end"}}
+"#,
+        )
+        .unwrap();
+        let FingerprintStatus::Changed(fingerprint) =
+            SourceFingerprint::check_kiro_path_samples_only(&source, None).unwrap()
+        else {
+            panic!("an uncached source must build a fingerprint");
+        };
+        let mut stale_messages = crate::sessions::kiro::parse_kiro_file(&source);
+        assert_eq!(stale_messages.len(), 1);
+        // Version 6 used just the final 20% sample from the same 1M window.
+        stale_messages[0].tokens.cache_read = 200_000 - stale_messages[0].tokens.input;
+        let stale_identity = CacheIdentity::for_client_at_version(ClientId::Kiro, 6);
+        let identity = CacheIdentity::for_client(ClientId::Kiro);
+        let stale_entry = CachedSourceEntry::new(
+            stale_identity,
+            &source,
+            fingerprint.clone(),
+            stale_messages,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(identity, &source);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(
+            &shard,
+            stale_identity,
+            &[stale_entry],
+            MAX_CACHE_SHARD_BYTES,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_shard(&shard, stale_identity),
+            ShardReadStatus::Loaded(entries) if entries.len() == 1
+        ));
+        assert!(SourceMessageCache::load().get(identity, &source).is_none());
+
+        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+            source_home.path().to_str().unwrap(),
+            &["kiro".to_string()],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        );
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(message.tokens.input + message.tokens.cache_read, 300_000);
+        assert_eq!(message.message_count, 2);
+        assert!((message.cost - 0.04).abs() < 1e-9);
+        assert!(message.has_authoritative_cost());
+        let rebuilt = SourceMessageCache::load().get(identity, &source).unwrap();
+        assert_eq!(rebuilt.fingerprint, fingerprint);
+        assert_eq!(rebuilt.messages, messages);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_kimi_stale_parser_cache_is_rejected_and_rebuilt_with_same_fingerprint() {
         let temp_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(temp_home.path());

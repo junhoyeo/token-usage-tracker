@@ -9,14 +9,13 @@
 //!    session.json (metadata) + messages.jsonl (conversation). This is the
 //!    VS Code-based Kiro IDE layout, distinct from the CLI's cli/*.json layout.
 //!
-//! Real per-turn token counts win when present and > 0. They are commonly
-//! zero (the Auto agent persists zeros), so usage is then ESTIMATED with a
-//! shared hybrid model across all three paths: fresh `input` is the turn's own
-//! new content — the user prompt bytes PLUS this turn's tool_result bytes (a
-//! tool_result is fresh input on the turn it first appears; on later turns it
-//! becomes resent context) — `cache_read` is the cumulative context
-//! (context_usage_percentage/100 * context_window) minus that fresh input
-//! clamped at zero, and `output` is estimated from response_size / 4.
+//! Real token counts take precedence when available. The hybrid estimate counts
+//! the turn's new user prompt and tool results as fresh input. It estimates cache
+//! read as total context minus fresh input, clamped at zero. CLI session files
+//! and SQLite use the final context percentage for this estimate. Structured
+//! turns use their reported context window when available and sum the context
+//! samples when their count matches the distinct request IDs and any reported
+//! call count. Otherwise the structured estimate uses the last context sample.
 
 use super::utils::{
     back_anchor_timestamp, estimate_tokens, file_modified_timestamp_ms, for_each_json_line,
