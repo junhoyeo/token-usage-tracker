@@ -9838,6 +9838,32 @@ fn reconcile_omp_responses(
     messages
 }
 
+/// Orca can copy a conversation from the default CLI home and then
+/// append to it. Keep every database, including divergent tails and
+/// unreadable replicas that must block incomplete recount proofs.
+fn orca_replica_names(scan: &scanner::ScanResult) -> HashSet<&std::ffi::OsStr> {
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    let mut orca = HashSet::new();
+    for path in scan.get(ClientId::AntigravityCli) {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if !seen.insert(name) {
+            duplicates.insert(name);
+        }
+        if path
+            .ancestors()
+            .nth(3)
+            .is_some_and(|p| p.ends_with("orca/agy-sessions"))
+        {
+            orca.insert(name);
+        }
+    }
+    orca.retain(|name| duplicates.contains(name));
+    orca
+}
+
 type AntigravitySourceParser = fn(&Path) -> Vec<UnifiedMessage>;
 type AntigravitySourceParserWithV1 = fn(&Path) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool);
 
@@ -9889,13 +9915,20 @@ fn parse_antigravity_family_messages(
         ),
     ];
 
+    let replicas = orca_replica_names(scan_result);
     let mut db_messages = Vec::new();
     for (client, parse) in db_sources {
         let mut source_messages: Vec<UnifiedMessage> = scan_result
             .get(client)
             .par_iter()
             .flat_map_iter(|path| {
-                let mut messages = parse(path);
+                let mut messages = if client == ClientId::AntigravityCli
+                    && path.file_name().is_some_and(|name| replicas.contains(name))
+                {
+                    sessions::antigravity_cli::parse_cli_replica(path, false).0
+                } else {
+                    parse(path)
+                };
                 machine_labeler.label_messages(path, &mut messages);
                 messages
             })
@@ -9983,13 +10016,20 @@ fn parse_antigravity_family_messages_with_recount_proofs(
     ];
 
     let mut db_messages = Vec::new();
+    let replicas = orca_replica_names(scan_result);
     let mut db_v1_messages = Vec::new();
     for (client, parse) in db_sources {
         let paths = scan_result.get(client);
         let parsed_triplets: Vec<(Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool)> = paths
             .par_iter()
             .map(|path| {
-                let (mut current, mut v1, ok) = parse(path);
+                let (mut current, mut v1, ok) = if client == ClientId::AntigravityCli
+                    && path.file_name().is_some_and(|name| replicas.contains(name))
+                {
+                    sessions::antigravity_cli::parse_cli_replica(path, true)
+                } else {
+                    parse(path)
+                };
                 machine_labeler.label_messages(path, &mut current);
                 machine_labeler.label_messages(path, &mut v1);
                 (current, v1, ok)
@@ -10072,9 +10112,8 @@ fn parse_antigravity_family_messages_with_recount_proofs(
     (messages, proofs)
 }
 
-/// Deduplicate only response IDs within the Antigravity family. Missing IDs
-/// stay separate because identical token counts and timestamps are not proof
-/// that two independent generations are the same call.
+/// Use response IDs across the family and exact generation identities
+/// within Orca replicas. Equal counts and timestamps alone are insufficient.
 fn dedupe_antigravity_family_messages(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
     let mut seen_response_ids = HashSet::new();
     messages
@@ -10366,6 +10405,71 @@ mod tests {
                 &transcript,
             )
             .is_some());
+    }
+
+    #[test]
+    fn antigravity_orca_replicas_preserve_both_tails_and_recount_coverage() {
+        use crate::sessions::antigravity_cli::write_test_conversation_for_cache;
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join(".gemini/antigravity-cli/conversations");
+        let orca = dir
+            .path()
+            .join(".config/orca/agy-sessions/abc/conversations");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&orca).unwrap();
+        let model = Some("gemini-3-flash-a");
+        let common = [(model, None, "shared"), (model, None, "")];
+        let mut original = common.to_vec();
+        original.push((model, None, "old-tail"));
+        original.push((model, None, ""));
+        write_test_conversation_for_cache(&default.join("same.db"), &original);
+
+        let mut migrated = common.to_vec();
+        migrated.push((model, None, "new-tail"));
+        // Different blob at the same position, and a repeated blob at a
+        // new position, must both survive without a response ID.
+        migrated.push((Some("other-model"), None, ""));
+        migrated.push((model, None, ""));
+        write_test_conversation_for_cache(&orca.join("same.db"), &migrated);
+        write_test_conversation_for_cache(&orca.join("independent.db"), &[(model, None, "")]);
+        let mut scan = scanner::scan_all_clients_with_scanner_settings(
+            dir.path().to_str().unwrap(),
+            &["antigravity-cli".into()],
+            false,
+            &Default::default(),
+        );
+        let labeler = machine_label::MachineLabeler::default();
+        assert_eq!(scan.get(ClientId::AntigravityCli).len(), 3);
+        let report = parse_antigravity_family_messages(&scan, None, &labeler);
+        assert_eq!(report.len(), 8);
+        assert_eq!(report.iter().map(|m| m.tokens.input).sum::<i64>(), 4000);
+        assert!(report
+            .iter()
+            .any(|m| m.session_id == "independent" && m.dedup_key.is_none()));
+
+        let context = FlushContext {
+            pricing: None,
+            include_all: true,
+            requested: HashSet::new(),
+            include_synthetic: true,
+            timezone: Some(crate::bucket_tz::BucketTimezone::Local),
+            local_machine_label: None,
+        };
+        let mut reads = BTreeMap::new();
+        let (submitted, _) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan, None, &labeler, &context, &mut reads,
+        );
+        assert_eq!(submitted.len(), report.len());
+        assert_eq!(reads["antigravity-cli"].discovered, 3);
+        assert_eq!(reads["antigravity-cli"].unreadable, 0);
+        scan.get_mut(ClientId::AntigravityCli)
+            .push(orca.join("missing.db"));
+        let (partial, proofs) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan, None, &labeler, &context, &mut reads,
+        );
+        assert_eq!(partial.len(), report.len());
+        assert_eq!(reads["antigravity-cli"].unreadable, 1);
+        assert!(!proofs.contains_key("antigravity-cli"));
     }
 
     #[test]

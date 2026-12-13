@@ -1980,7 +1980,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         name: "antigravity generation database",
         base: crate::sessions::antigravity_cli::ANTIGRAVITY_DB_PARSER_BASE_VERSION,
         members: &[
-            (ClientId::AntigravityCli, 0),
+            // CLI v4 includes isolated Orca homes and reconciles copied generations.
+            (ClientId::AntigravityCli, 1),
             (ClientId::AntigravityExtension, 0),
         ],
     },
@@ -11034,7 +11035,7 @@ mod tests {
             (
                 "antigravity generation database",
                 &[
-                    (ClientId::AntigravityCli, 0),
+                    (ClientId::AntigravityCli, 1),
                     (ClientId::AntigravityExtension, 0),
                 ],
             ),
@@ -12399,10 +12400,10 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 3);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 4);
         assert_eq!(parser_version(ClientId::AntigravityExtension), 3);
 
-        for stale_version in [1, 2] {
+        for stale_version in [1, 2, 3] {
             let stale_generation = parser_generation_for_versions(
                 ClientId::ALL.iter().copied().map(|c| {
                     if c == ClientId::Antigravity
@@ -12419,15 +12420,15 @@ mod tests {
             assert_ne!(
                 parser_generation(),
                 stale_generation,
-                "bumping Antigravity family to v3 must invalidate v{stale_version} parser_generation(), \
-                 preventing stale warm caches from reusing pre-v3 totals"
+                "the current Antigravity family must invalidate v{stale_version} parser_generation(), \
+                 preventing stale warm caches from reusing pre-Orca totals"
             );
         }
     }
 
     #[test]
     #[serial_test::serial]
-    fn test_antigravity_v2_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
+    fn test_antigravity_previous_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -12509,10 +12510,11 @@ mod tests {
             ),
         ] {
             let current_identity = CacheIdentity::for_client(client);
-            assert_eq!(current_identity.parser_version, 3);
+            let version = parser_version(client);
+            assert_eq!(current_identity.parser_version, version);
             let stale_identity = CacheIdentity {
                 namespace: current_identity.namespace,
-                parser_version: 2,
+                parser_version: current_identity.parser_version - 1,
             };
             let fingerprint = SourceFingerprint::from_path(path).unwrap();
             let stale_message = UnifiedMessage::new(
@@ -12551,7 +12553,7 @@ mod tests {
                 SourceMessageCache::load()
                     .get(current_identity, path)
                     .is_none(),
-                "stale v2 entry for {client:?} must not match v3 lookup identity"
+                "previous entry for {client:?} must not match v{version} lookup identity"
             );
         }
 

@@ -62,6 +62,7 @@ use super::utils::{open_readonly_sqlite_opt, sqlite_for_each_row_on, SqliteScan}
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::{pricing, provider_identity, TokenBreakdown};
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -102,20 +103,30 @@ pub fn parse_antigravity_extension_file_with_v1(
 }
 
 fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
-    parse_antigravity_db_file_inner(path, client, false).0
+    parse_antigravity_db_file_inner(path, client, false, false).0
 }
 
 fn parse_antigravity_db_file_with_v1(
     path: &Path,
     client: &'static str,
 ) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool) {
-    parse_antigravity_db_file_inner(path, client, true)
+    parse_antigravity_db_file_inner(path, client, true, false)
+}
+
+/// Parse a CLI database whose filename also occurs in an Orca agent home.
+/// Assign copy keys to ID-less rows in both the default and Orca stores.
+pub(crate) fn parse_cli_replica(
+    path: &Path,
+    include_v1: bool,
+) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool) {
+    parse_antigravity_db_file_inner(path, "antigravity-cli", include_v1, true)
 }
 
 fn parse_antigravity_db_file_inner(
     path: &Path,
     client: &'static str,
     include_v1: bool,
+    replica: bool,
 ) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool) {
     let Some(conn) = open_readonly_sqlite_opt(path) else {
         return (Vec::new(), Vec::new(), false);
@@ -171,7 +182,28 @@ fn parse_antigravity_db_file_inner(
     let mut seen_response_ids: HashSet<String> = HashSet::new();
     let mut v1_messages = Vec::new();
     let mut seen_v1_response_ids: HashSet<String> = HashSet::new();
+    let mut unindexed_occurrences = HashMap::new();
     for (gen_idx, blob) in &rows {
+        // NULL indices have no guaranteed order in SQL. Number occurrences
+        // per payload so a reordered copy still matches, and identical calls
+        // within one database survive. Both recounts use the same ordinal.
+        let mut copy_key = None;
+        let mut identify_copy = |message: &mut UnifiedMessage| {
+            if replica && message.dedup_key.is_none() {
+                let key = copy_key.get_or_insert_with(|| {
+                    let digest = Sha256::digest(blob);
+                    match gen_idx {
+                        Some(idx) => format!("orca:gen:{session_id}:{idx}:{digest:x}"),
+                        None => {
+                            let occurrence = unindexed_occurrences.entry(digest).or_insert(0usize);
+                            *occurrence += 1;
+                            format!("orca:unindexed:{session_id}:{occurrence}:{digest:x}")
+                        }
+                    }
+                });
+                message.dedup_key = Some(key.clone());
+            }
+        };
         // `fallback_ms` is the per-row timestamp fallback; each row prefers its
         // own per-generation wall-clock stamp (see `parse_gen_metadata`).
         // `created_ms` travels separately because only a genuinely decoded
@@ -181,6 +213,7 @@ fn parse_antigravity_db_file_inner(
             if meta.workspace_key.is_some() {
                 message.set_workspace(meta.workspace_key.clone(), meta.workspace_label.clone());
             }
+            identify_copy(&mut message);
             messages.push(message);
         }
         if include_v1 {
@@ -191,6 +224,7 @@ fn parse_antigravity_db_file_inner(
                     v1_message
                         .set_workspace(meta.workspace_key.clone(), meta.workspace_label.clone());
                 }
+                identify_copy(&mut v1_message);
                 v1_messages.push(v1_message);
             }
         }
@@ -1293,6 +1327,37 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn orca_null_indices_preserve_multiplicity_when_replicas_reorder_rows() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let a = build_row(Some("gemini-3-flash-a"), None, "");
+        let b = build_row(Some("other-model"), None, "");
+        let keys = |dir: &Path, rows: &[Vec<u8>]| {
+            let path = dir.join("same.db");
+            write_conversation(&path, rows);
+            Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE gen_metadata SET idx = NULL", [])
+                .unwrap();
+            let (messages, legacy, complete) = parse_cli_replica(&path, true);
+            assert!(complete);
+            let collect = |rows: Vec<UnifiedMessage>| {
+                rows.into_iter()
+                    .map(|m| m.dedup_key.unwrap())
+                    .collect::<HashSet<_>>()
+            };
+            let current = collect(messages);
+            assert_eq!(current, collect(legacy));
+            current
+        };
+        let original = keys(left.path(), &[a.clone(), a.clone(), b.clone()]);
+        let copy = keys(right.path(), &[b, a]);
+        assert_eq!(original.len(), 3);
+        assert_eq!(copy.len(), 2);
+        assert!(copy.is_subset(&original));
     }
 
     fn build_trajectory_meta() -> Vec<u8> {

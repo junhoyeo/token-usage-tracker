@@ -951,6 +951,50 @@ fn discover_t3_antigravity_cli_conversation_roots(home_dir: &str) -> Vec<PathBuf
     roots
 }
 
+/// Electron's userData location varies by platform. Check the conventional
+/// home-relative layouts as well so an offline copy works with --home.
+/// An explicit home must never pick up the host's roaming/config directory.
+fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut bases = ["AppData/Roaming", "Library/Application Support", ".config"]
+        .map(|dir| join_native_path(Path::new(home_dir), dir))
+        .to_vec();
+    if use_env_roots && cfg!(any(windows, target_os = "linux")) {
+        let variable = if cfg!(windows) {
+            "APPDATA"
+        } else {
+            "XDG_CONFIG_HOME"
+        };
+        if let Some(root) = std::env::var_os(variable)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            bases.push(root);
+        }
+    }
+
+    let mut roots = Vec::new();
+    for base in dedup_dbs_by_canonical_path(bases) {
+        let agents = join_native_path(&base, "orca/agy-sessions");
+        let Ok(entries) = std::fs::read_dir(agents) else {
+            continue;
+        };
+        for agent in entries.flatten() {
+            if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let conversations = agent.path().join("conversations");
+            if conversations
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+            {
+                roots.push(conversations);
+            }
+        }
+    }
+    roots.sort_unstable();
+    roots
+}
+
 pub fn built_in_extra_scan_paths_for(
     home_dir: &str,
     enabled: &HashSet<ClientId>,
@@ -962,6 +1006,7 @@ pub fn built_in_extra_scan_paths_for(
         paths.extend(
             discover_t3_antigravity_cli_conversation_roots(home_dir)
                 .into_iter()
+                .chain(orca_conversation_roots(home_dir, use_env_roots))
                 .map(|path| (ClientId::AntigravityCli, path)),
         );
     }
@@ -6391,6 +6436,67 @@ mod tests {
             &settings,
         );
         assert_eq!(hermes_only.hermes_db_paths(), vec![profile_db]);
+    }
+
+    #[test]
+    #[serial]
+    fn orca_discovery_respects_home_scope_and_skips_non_conversation_data() {
+        let mut env = EnvGuard::capture(&["APPDATA", "XDG_CONFIG_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let external = tmp.path().join("config");
+        env.set(
+            if cfg!(windows) {
+                "APPDATA"
+            } else {
+                "XDG_CONFIG_HOME"
+            },
+            &external,
+        );
+        let home_str = home.to_str().unwrap();
+        let enabled = HashSet::from([ClientId::AntigravityCli]);
+        assert!(orca_conversation_roots(home_str, true).is_empty());
+        let mut expected = Vec::new();
+        for base in [
+            home.join("AppData/Roaming"),
+            home.join(".config"),
+            home.join("Library/Application Support"),
+            external.clone(),
+        ] {
+            let agent = base.join("orca/agy-sessions/abc123");
+            let conversations = agent.join("conversations");
+            fs::create_dir_all(&conversations).unwrap();
+            fs::write(conversations.join("session.db"), []).unwrap();
+            fs::write(agent.join("conversation_summaries.db"), []).unwrap();
+            fs::create_dir_all(agent.join("brain/other/conversations")).unwrap();
+            fs::write(agent.join("brain/other/conversations/ignored.db"), []).unwrap();
+            if base != external {
+                expected.push(conversations);
+            }
+        }
+        expected.sort();
+        assert_eq!(orca_conversation_roots(home_str, false), expected);
+        assert_eq!(
+            built_in_extra_scan_paths_for(home_str, &enabled, true).len(),
+            expected.len() + usize::from(cfg!(any(windows, target_os = "linux")))
+        );
+        assert!(built_in_extra_scan_paths_for(home_str, &HashSet::new(), true).is_empty());
+        let settings = serde_json::from_value(serde_json::json!({
+            "extraScanPaths": {"antigravity-cli":[expected[0]]}
+        }))
+        .unwrap();
+        let scan = scan_all_clients_with_scanner_settings(
+            home_str,
+            &["antigravity-cli".into()],
+            false,
+            &settings,
+        );
+        assert_eq!(scan.get(ClientId::AntigravityCli).len(), 3);
+        assert!(scan
+            .get(ClientId::AntigravityCli)
+            .iter()
+            .all(|p| p.ends_with("session.db")));
     }
 
     #[test]
