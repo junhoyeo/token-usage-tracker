@@ -14,6 +14,7 @@
     "test:moderation:db": "MODERATION_CANDIDATES_DB_INTEGRATION=1 vitest run __tests__/integration/moderationCandidatesPostgres.test.ts",
     "test:withholding:db": "SUBMISSION_WITHHOLDING_DB_INTEGRATION=1 vitest run __tests__/integration/submitWithholdingPostgres.test.ts __tests__/integration/submissionSecurityPostgres.test.ts",
     "test:leaderboard:db": "LEADERBOARD_TOTALS_DB_INTEGRATION=1 vitest run __tests__/integration/leaderboardTotalsPostgres.test.ts",
+    "test:hidden-usage:db": "HIDDEN_USAGE_DB_INTEGRATION=1 vitest run __tests__/integration/hiddenUsagePostgres.test.ts",
     "test:migrations": "drizzle-kit migrate && bun scripts/check-migrations.ts",
     "gallery": "bun scripts/gallery/build-gallery.ts",
     "db:generate": "drizzle-kit generate",

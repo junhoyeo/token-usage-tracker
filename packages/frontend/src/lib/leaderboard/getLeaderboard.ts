@@ -19,6 +19,7 @@ import {
   hasDirectives,
   parseSearchDirectives,
 } from "@/lib/leaderboard/searchDirectives";
+import { isHiddenClientSql, isHiddenModelSql } from "@/lib/hiddenUsage/sql";
 
 export type {
   LeaderboardData,
@@ -154,6 +155,18 @@ function userTextCondition(text: string): ReturnType<typeof sql> {
   return sql`(LOWER(username) LIKE ${pattern} ESCAPE '!' OR LOWER(COALESCE(display_name, '')) LIKE ${pattern} ESCAPE '!')`;
 }
 
+/**
+ * A scoped search never ranks a user under a client or model they hid, which
+ * would name it. Unscoped boards keep every total as submitted.
+ */
+function visibleDirectiveMatch(usesModels: boolean): ReturnType<typeof sql> {
+  const hidden = sql`u.hidden_usage`;
+  const client = sql`NOT ${isHiddenClientSql(hidden, sql`client.key`)}`;
+  return usesModels
+    ? sql`${client} AND NOT ${isHiddenModelSql(hidden, sql`model.key`)}`
+    : client;
+}
+
 function escapeLeaderboardLike(value: string): string {
   return value.replace(/[!%_]/g, "!$&");
 }
@@ -253,6 +266,7 @@ async function fetchPeriodLeaderboardData(
       LEFT JOIN LATERAL jsonb_each(COALESCE(client.value->'models', '{}'::jsonb)) AS model(key, value) ON ${usesModels}
       WHERE d.date >= ${range.start} AND d.date <= ${range.end}
         AND ${clientMatch} AND (${usesModels} = false OR ${modelMatch})
+        AND ${visibleDirectiveMatch(usesModels)}
       GROUP BY s.user_id, u.username, u.display_name, u.avatar_url, u.leaderboard_hidden
     `;
   }
@@ -272,7 +286,9 @@ function scopedAllTimeAggregateQuery(
   const modelRows = usesModels
     ? sql`CROSS JOIN LATERAL jsonb_each(COALESCE(client.value->'models', '{}'::jsonb)) AS model(key, value)`
     : sql``;
-  const modelFilter = usesModels ? sql`WHERE ${likeAny(sql`model.key`, models)}` : sql``;
+  const modelFilter = usesModels
+    ? sql`WHERE ${likeAny(sql`model.key`, models)} AND NOT ${isHiddenModelSql(sql`u.hidden_usage`, sql`model.key`)}`
+    : sql``;
 
   return sql`
     SELECT
@@ -281,10 +297,11 @@ function scopedAllTimeAggregateQuery(
       SUM(COALESCE((${selectedBreakdown}->>'cost')::numeric, 0))::text AS "totalCost"
     FROM daily_breakdown d
     INNER JOIN submissions s ON d.submission_id = s.id
+    INNER JOIN users u ON s.user_id = u.id
     CROSS JOIN LATERAL (
       SELECT client.key, client.value
       FROM jsonb_each(COALESCE(d.source_breakdown, '{}'::jsonb)) AS client(key, value)
-      WHERE ${clientMatch}
+      WHERE ${clientMatch} AND NOT ${isHiddenClientSql(sql`u.hidden_usage`, sql`client.key`)}
     ) AS client
     ${modelRows}
     ${modelFilter}

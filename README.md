@@ -1334,6 +1334,10 @@ You can also use a shields.io-style badge for a more compact display:
 2. **Submit** - Run `tokscale submit` to upload your usage data
 3. **View** - Visit the web platform to see your profile and the leaderboard
 
+### Hiding Clients or Models
+
+Settings > Hidden clients and models stops naming chosen clients (for example a local LM Studio setup) or models on your public profile, model pages, explore rankings and filtered leaderboard searches. Totals and ranks still include them. In the profile's model table, their combined usage appears as one unnamed "Hidden by owner" row. Your submitted data is not changed.
+
 ### Data Validation
 
 Submitted data goes through Level 1 validation:

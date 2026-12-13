@@ -55,6 +55,13 @@ export const users = pgTable(
      * join against users.
      */
     leaderboardHidden: boolean("leaderboard_hidden").notNull().default(false),
+    /**
+     * Clients and models the user chose not to list by name on public pages.
+     * Display only: totals, ranks and the stored usage rows are unchanged,
+     * and the profile shows what is hidden as one unnamed "hidden" amount.
+     * See lib/hiddenUsage for the matching rules. NULL when nothing is hidden.
+     */
+    hiddenUsage: jsonb("hidden_usage").$type<{ clients: string[]; models: string[] }>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
