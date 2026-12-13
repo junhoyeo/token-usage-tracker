@@ -7,6 +7,7 @@ mod commands;
 mod cursor;
 mod device;
 mod devin_cloud;
+mod factory_auth;
 mod factory_cloud;
 mod hindsight;
 mod paths;
