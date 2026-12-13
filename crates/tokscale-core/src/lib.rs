@@ -3895,7 +3895,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             (path.clone(), outcome)
         })
         .collect();
-    let mut codex_seen: HashSet<String> = HashSet::new();
+    let mut codex_seen = HashMap::new();
     let inspected_codex_files = codex_outcomes.len();
     let include_codex_diagnostic = include_all || clients.iter().any(|client| client == "codex");
     let mut codex_usage_gaps = CodexUsageGaps::default();
@@ -3915,15 +3915,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     owned_thread = Some(message.session_id.to_string());
                 }
                 openclaw_owned_rollouts.push(message);
-            } else if should_keep_deduped_message(&mut codex_seen, &message) {
-                counted_under_codex |= flush_context.include_all
+            } else {
+                let selected = flush_context.include_all
                     || retain_for_requested_clients(
                         &message.client,
                         &message.model_id,
                         &message.provider_id,
                         &flush_context.requested,
                     );
-                all_messages.push(message);
+                counted_under_codex |=
+                    push_codex_usage(&mut codex_seen, &mut all_messages, message) && selected;
             }
         }
         if let Some(thread) = owned_thread {
@@ -3948,21 +3949,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // virtual combo or include an originally ineligible row.
     all_messages.retain(|message| matches_flush_filter(message, &flush_context));
 
-    // Correlate successful Responses-only OpenCodex combo attempts with
-    // physical models. This changes attribution, never token-counted rows.
-    let (opencodex_attributed, opencodex_claims) =
-        sessions::opencodex::attribute_codex_messages_with_claims(
-            home_dir,
-            use_env_roots,
-            &mut all_messages,
-        );
-    let magpie_attributed = sessions::magpie::attribute_codex_responses(
-        home_dir,
-        use_env_roots,
-        &mut all_messages,
-        &opencodex_claims,
-    );
-    if opencodex_attributed + magpie_attributed > 0 {
+    if attribute_codex_responses(home_dir, use_env_roots, &mut all_messages) > 0 {
         apply_pricing_to_messages(&mut all_messages, pricing);
     }
 
@@ -8356,8 +8343,8 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     // the ones a synthetic gateway served whether or not codex was named.
     let mut openclaw_owned_rollouts: Vec<UnifiedMessage> = Vec::new();
     let mut recorded_codex_turns = RecordedCodexTurns::default();
-    let mut codex_seen: HashSet<String> = HashSet::new();
-    let mut codex_msgs: Vec<ParsedMessage> = Vec::new();
+    let mut codex_seen = HashMap::new();
+    let mut codex_msgs = Vec::new();
     let inspected_codex_files = codex_files.len();
     let include_codex_diagnostic = include_all || requested.contains("codex");
     let mut codex_usage_gaps = CodexUsageGaps::default();
@@ -8377,17 +8364,16 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
                     owned_thread = Some(message.session_id.to_string());
                 }
                 openclaw_owned_rollouts.push(message);
-            } else if should_keep_deduped_message(&mut codex_seen, &message)
-                && (include_all
+            } else {
+                let selected = include_all
                     || retain_for_requested_clients(
                         &message.client,
                         &message.model_id,
                         &message.provider_id,
                         &requested,
-                    ))
-            {
-                counted_under_codex = true;
-                codex_msgs.push(unified_to_parsed(&message));
+                    );
+                counted_under_codex |=
+                    push_codex_usage(&mut codex_seen, &mut codex_msgs, message) && selected;
             }
         }
         if let Some(thread) = owned_thread {
@@ -8398,9 +8384,22 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
             }
         }
     }
+    // Keep the original source filter and the same gateway precedence as
+    // the priced lane. Local client counts must agree with warm reports.
+    codex_msgs.retain(|message| {
+        include_all
+            || retain_for_requested_clients(
+                &message.client,
+                &message.model_id,
+                &message.provider_id,
+                &requested,
+            )
+    });
+    attribute_codex_responses(&home_dir, options.use_env_roots, &mut codex_msgs);
     let codex_count = codex_msgs.len() as i32;
     counts.set(ClientId::Codex, codex_count);
-    messages.extend(codex_msgs);
+    messages.extend(codex_msgs.iter().map(unified_to_parsed));
+    drop(codex_msgs);
 
     let mut copilot_unified_msgs: Vec<_> = scan_result
         .get(ClientId::Copilot)
@@ -9796,6 +9795,38 @@ fn should_keep_deduped_message(seen_keys: &mut HashSet<String>, message: &Unifie
         .is_none_or(|key| seen_keys.insert(key.clone()))
 }
 
+/// Preserve the first usage row as before. A copied rollout that disagrees
+/// about the response cannot supply reliable gateway evidence in either order.
+fn push_codex_usage(
+    seen: &mut HashMap<String, usize>,
+    messages: &mut Vec<UnifiedMessage>,
+    message: UnifiedMessage,
+) -> bool {
+    if let Some(key) = &message.dedup_key {
+        if let Some(&index) = seen.get(key) {
+            let kept = &mut messages[index];
+            if kept.codex_response_id != message.codex_response_id || kept.tokens != message.tokens
+            {
+                kept.codex_response_id = None;
+            }
+            return false;
+        }
+        seen.insert(key.clone(), messages.len());
+    }
+    messages.push(message);
+    true
+}
+
+fn attribute_codex_responses(
+    home: &str,
+    use_env_roots: bool,
+    messages: &mut [UnifiedMessage],
+) -> usize {
+    let (attributed, claims) =
+        sessions::opencodex::attribute_codex_messages_with_claims(home, use_env_roots, messages);
+    attributed + sessions::magpie::attribute_codex_responses(home, use_env_roots, messages, &claims)
+}
+
 fn reconcile_omp_responses(
     home: &str,
     use_env_roots: bool,
@@ -10195,6 +10226,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         estimate_status: msg.estimate_status,
         copilot_context: None,
         claude_entry_uuid: Default::default(),
+        codex_response_id: None,
         machine_label: None,
     }
 }
@@ -21833,6 +21865,99 @@ mod tests {
                 .sum();
             assert_eq!(grouped_tokens, original_tokens);
         }
+    }
+
+    #[test]
+    #[serial]
+    fn magpie_confirmed_codex_rows_survive_cache_without_changing_replay_identity() {
+        let cache = tempfile::tempdir().unwrap();
+        let _guard = redirect_cache_home(cache.path());
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_str().unwrap();
+        let sessions = temp.path().join(".codex/sessions");
+        let ledger = temp.path().join(".config/magpie/usage.jsonl");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let source = sessions.join("rollout.jsonl");
+        let transcript = concat!(
+            r#"{"type":"session_meta","payload":{"id":"session","model_provider":"openai"}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"turn_id":"t","model":"group/auto"}}"#,
+            "\n",
+            r#"{"type":"token_usage_record","payload":{"turn_id":"t","thread_id":"session","response_id":"resp-ok","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-10-01T00:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}}"#,
+            "\n"
+        );
+        std::fs::write(&source, transcript).unwrap();
+        let clients = vec!["codex".to_string()];
+        let scan = || {
+            parse_all_messages_with_pricing_with_env_strategy(
+                home,
+                &clients,
+                None,
+                false,
+                &Default::default(),
+            )
+        };
+        let cold = scan();
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].model_id, "group/auto");
+        let original_key = cold[0].dedup_key.clone();
+        assert!(!original_key.as_deref().unwrap().contains("resp-ok"));
+        let loaded = message_cache::SourceMessageCache::load();
+        let cached = loaded
+            .get(
+                message_cache::CacheIdentity::for_client(ClientId::Codex),
+                &source,
+            )
+            .unwrap();
+        assert_eq!(
+            cached.messages[0].codex_response_id.as_deref(),
+            Some("resp-ok")
+        );
+        assert!(!serde_json::to_string(&cached.messages[0])
+            .unwrap()
+            .contains("resp-ok"));
+
+        let row = serde_json::json!({"agent":"codex", "response_id":"resp-ok", "provider":"openai",
+            "req":"group/auto", "served":"gpt-fixture", "in":300, "out":40, "cache_read":200,
+            "reasoning":10, "status":200});
+        std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        let warm = scan();
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].tokens.total(), 540);
+        assert_eq!(warm[0].dedup_key, original_key);
+        assert_eq!(warm[0].model_id, "gpt-fixture");
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.to_owned()),
+            use_env_roots: false,
+            clients: Some(clients.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(local.messages.len(), 1);
+        assert_eq!(local.messages[0].model_id, "gpt-fixture");
+        for (key, value) in [
+            ("cache_read", serde_json::json!(199)),
+            ("req", serde_json::json!(null)),
+            ("req", serde_json::json!("other")),
+            ("err", serde_json::json!("failed")),
+        ] {
+            let mut invalid = row.clone();
+            invalid[key] = value;
+            std::fs::write(&ledger, format!("{invalid}\n")).unwrap();
+            assert_eq!(scan()[0].model_id, "group/auto");
+        }
+        std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        let copy = sessions.join("copy.jsonl");
+        std::fs::write(&copy, transcript).unwrap();
+        assert_eq!(scan().len(), 1);
+        std::fs::write(&copy, transcript.replace("resp-ok", "resp-no")).unwrap();
+        let conflict = scan();
+        assert_eq!(conflict.len(), 1);
+        assert_eq!(conflict[0].model_id, "group/auto");
+        assert_eq!(conflict[0].tokens.total(), 540);
     }
 
     #[test]

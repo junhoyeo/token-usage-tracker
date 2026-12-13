@@ -73,6 +73,10 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Copilot is dispatched by namespace before the other envelope versions.
 const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
+// Store confirmed response IDs outside the shared message layout. This
+// preserves unrelated clients' shards, especially retained Claude history.
+const CODEX_CACHE_FORMAT_VERSION: u32 = 18;
+const _: () = assert!(CODEX_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 // Gemini appends the headless request scope beside each entry's messages.
 const GEMINI_CACHE_FORMAT_VERSION: u32 = 15;
 const _: () = assert!(GEMINI_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
@@ -1279,6 +1283,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1423,6 +1428,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1569,6 +1575,11 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: state
+                .pending_usage_record
+                .as_ref()
+                .map(|record| record.legacy_usage_fields())
+                .unwrap_or_default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             current_model: state.current_model,
             thread_service_tier: state.thread_service_tier,
@@ -2245,7 +2256,8 @@ fn parser_version(client: ClientId) -> u32 {
         // The parse state gained `has_entered_review_mode` and
         // `has_own_turn_context`. A finished review never rewrites its parent,
         // so a warm v19 entry would keep reporting it without the parser running.
-        ClientId::Codex => 20,
+        // v20->v21: preserve exact token_count response evidence across scans.
+        ClientId::Codex => 21,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -2861,6 +2873,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -2956,6 +2969,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3049,6 +3063,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3217,6 +3232,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             model_attribution_conflicted: message.model_attribution_conflicted,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -4612,6 +4628,34 @@ fn read_shard_with_limit_unchecked(
         return ShardReadStatus::Stale;
     }
 
+    if identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21 {
+        if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        type CodexWireEntry = (CachedSourceEntry, Vec<Option<String>>);
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<CodexWireEntry>>(&envelope.payload)
+        {
+            Ok(entries) => {
+                let mut restored = Vec::with_capacity(entries.len());
+                for (mut entry, ids) in entries {
+                    if entry.messages.len() != ids.len() {
+                        return ShardReadStatus::Invalid(
+                            "Codex response ID length mismatch".into(),
+                        );
+                    }
+                    for (message, id) in entry.messages.iter_mut().zip(ids) {
+                        message.codex_response_id = id;
+                    }
+                    restored.push(entry);
+                }
+                ShardReadStatus::Loaded(restored)
+            }
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
+    }
+
     if identity.namespace == ClientId::Copilot.as_str() {
         if envelope.format_version != COPILOT_CACHE_FORMAT_VERSION {
             return ShardReadStatus::Stale;
@@ -5039,7 +5083,23 @@ fn write_shard_with_limit(
     let is_claude = identity.namespace == ClientId::Claude.as_str();
     let is_gemini = identity.namespace == ClientId::Gemini.as_str();
     let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
-    let payload = if is_copilot {
+    let is_codex = identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21;
+    let payload = if is_codex {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let ids: Vec<_> = entry
+                    .messages
+                    .iter()
+                    .map(|message| message.codex_response_id.as_deref())
+                    .collect();
+                (entry, ids)
+            })
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_copilot {
         let entries: Vec<_> = entries
             .iter()
             .map(|entry| {
@@ -5105,7 +5165,9 @@ fn write_shard_with_limit(
     }
     .map_err(std::io::Error::other)?;
     let envelope = CachedShardEnvelope {
-        format_version: if is_copilot {
+        format_version: if is_codex {
+            CODEX_CACHE_FORMAT_VERSION
+        } else if is_copilot {
             COPILOT_CACHE_FORMAT_VERSION
         } else if is_micode {
             MICODE_CACHE_FORMAT_VERSION
@@ -5524,6 +5586,10 @@ mod tests {
         assert!(pending.parse_succeeded);
         assert_eq!(pending.messages.len(), 1);
         assert_eq!(pending.messages[0].tokens.total(), 330);
+        assert_eq!(
+            pending.messages[0].codex_response_id.as_deref(),
+            Some("response-pending")
+        );
         assert_eq!(pending.messages[0].billing_identity.id(), Some("gateway"));
         assert_eq!(
             pending.messages[0].service_tier.as_deref(),
@@ -5806,7 +5872,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 20);
+        assert_eq!(identity.parser_version, 21);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -7332,9 +7398,10 @@ mod tests {
         // v18->v19 re-attributes OpenCodex combo traffic to the observed
         // physical model so cached rows cannot keep the virtual selector, and
         // v19->v20 exempts `codex review` parent rollouts from missing usage.
+        // v20->v21 keeps confirmed response IDs for local Magpie attribution.
         // Each bump is what stops an existing cache from replaying the old
         // rows, so it has to be asserted rather than assumed.
-        assert_eq!(parser_version(ClientId::Codex), 20);
+        assert_eq!(parser_version(ClientId::Codex), 21);
         assert_eq!(parser_version(ClientId::Claude), 2);
     }
 
@@ -7559,6 +7626,39 @@ mod tests {
             read_shard(&shard, identity),
             ShardReadStatus::Stale
         ));
+    }
+
+    #[test]
+    fn codex_response_cache_rejects_misaligned_ids_and_legacy_messages() {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("source.jsonl");
+        fs::write(&source, "{}").unwrap();
+        let path = dir.path().join("shard.bin");
+        let identity = CacheIdentity::for_client(ClientId::Codex);
+        let entry = test_entry(identity, &source, "session");
+        let mut envelope = CachedShardEnvelope {
+            format_version: CODEX_CACHE_FORMAT_VERSION,
+            parser_namespace: identity.namespace.to_owned(),
+            parser_version: identity.parser_version,
+            payload: bincode::options()
+                .serialize(&vec![(&entry, Vec::<Option<String>>::new())])
+                .unwrap(),
+        };
+        fs::write(&path, bincode::options().serialize(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            read_shard(&path, identity),
+            ShardReadStatus::Invalid(_)
+        ));
+        envelope.payload = bincode::options().serialize(&vec![entry]).unwrap();
+        envelope.format_version = CACHE_FORMAT_VERSION;
+        for version in [20, identity.parser_version] {
+            envelope.parser_version = version;
+            fs::write(&path, bincode::options().serialize(&envelope).unwrap()).unwrap();
+            assert!(matches!(
+                read_shard(&path, identity),
+                ShardReadStatus::Stale
+            ));
+        }
     }
 
     #[test]
@@ -8889,7 +8989,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 20);
+        assert_eq!(cached.parser_version, 21);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -8997,8 +9097,8 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v20 replacement");
-        assert_eq!(fresh_entry.parser_version, 20);
+            .expect("the production scan must persist a v21 replacement");
+        assert_eq!(fresh_entry.parser_version, 21);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -9117,8 +9217,8 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v20 replacement");
-        assert_eq!(fresh_entry.parser_version, 20);
+            .expect("the production scan must persist a v21 replacement");
+        assert_eq!(fresh_entry.parser_version, 21);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -9204,13 +9304,13 @@ mod tests {
                 .count()
         };
 
-        // Cold (stale v19 entry rejected) and warm (fresh v20 entry).
+        // Cold (stale v19 entry rejected) and warm (fresh v21 entry).
         for _ in 0..2 {
             assert!(scan().is_empty());
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 20);
+        assert_eq!(entry.parser_version, 21);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
