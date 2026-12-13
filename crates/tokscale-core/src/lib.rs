@@ -4247,17 +4247,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::capy::parse_capy_file,
     );
 
-    parse_cached_lane_deduped_with_fingerprint(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::FactoryCloud,
-        sessions::factory_cloud::usage_cache_is_eligible,
-        message_cache::SourceFingerprint::check_path_samples_only,
-        sessions::factory_cloud::parse_factory_cloud_file,
-    );
+    // Factory Cloud's daily summaries are scoped independently to an analytics
+    // credential and a Droid session. Reparse them on every report: either
+    // scope can change without modifying usage.json.
+    let mut factory_cloud_seen = HashSet::new();
+    for path in scan_result.get(ClientId::FactoryCloud) {
+        let mut messages = sessions::factory_cloud::parse_factory_cloud_file(path);
+        apply_pricing_to_messages(&mut messages, pricing);
+        machine_labeler.label_messages(path, &mut messages);
+        all_messages.extend(
+            messages
+                .into_iter()
+                .filter(|message| should_keep_deduped_message(&mut factory_cloud_seen, message)),
+        );
+    }
 
     let grok_outcomes: Vec<CachedParseOutcome> = scan_result
         .get(ClientId::Grok)
@@ -28767,6 +28770,94 @@ mod tests {
         .unwrap();
 
         assert_cloud_submission_scope(&home, ClientId::FactoryCloud);
+    }
+
+    #[test]
+    #[serial]
+    fn factory_cloud_reports_recheck_both_scopes_without_resyncing() {
+        use sessions::factory_cloud::{credentials_identity, FactoryCloudCredentials};
+
+        let cache_home = tempfile::tempdir().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_str().unwrap();
+        let cache_dir = PathBuf::from(
+            ClientId::FactoryCloud
+                .data()
+                .resolve_path_with_env_strategy(home, false),
+        );
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let write_credentials = |key: &str| {
+            let credentials = FactoryCloudCredentials {
+                api_key: key.to_owned(),
+                user_ids: Vec::new(),
+                created_at: String::new(),
+            };
+            std::fs::write(
+                cache_dir.join("credentials.json"),
+                serde_json::to_vec(&credentials).unwrap(),
+            )
+            .unwrap();
+            credentials_identity(&credentials)
+        };
+        let write_active_session = |identity: &str| {
+            std::fs::write(cache_dir.join("active-identity"), identity).unwrap();
+        };
+        let identity = write_credentials("synthetic-original-key");
+        let original_session = "user:test-user:org:org-1";
+        write_active_session(original_session);
+        std::fs::write(
+            cache_dir.join("usage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "identity": identity,
+                "subscriptionIdentity": original_session,
+                "items": [{
+                    "date": "2026-12-06", "group_key": "claude-opus-4-5",
+                    "input_tokens": 10, "output_tokens": 5,
+                }],
+                "subscriptionItems": [{"date": "2026-12-06", "billable_tokens": 90}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let report = || {
+            let mut rows = runtime
+                .block_on(crate::parse_local_unified_messages_with_pricing(
+                    LocalParseOptions {
+                        home_dir: Some(home.to_owned()),
+                        use_env_roots: false,
+                        clients: Some(vec![ClientId::FactoryCloud.as_str().to_owned()]),
+                        since: None,
+                        until: None,
+                        year: None,
+                        scanner_settings: scanner::ScannerSettings::default(),
+                    },
+                    None,
+                ))
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.model_id.to_string(), row.tokens.total()))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        let analytics = ("claude-opus-4-5".to_owned(), 15);
+        let subscription = ("factory-subscription".to_owned(), 90);
+        assert_eq!(report(), vec![analytics.clone(), subscription.clone()]);
+
+        // No sync or usage.json rewrite occurs between these report loads.
+        write_active_session("user:test-user:org:org-2");
+        let after_org_switch = report();
+        write_active_session(original_session);
+        write_credentials("synthetic-replacement-key");
+        let after_key_switch = report();
+
+        assert_eq!(
+            (after_org_switch, after_key_switch),
+            (vec![analytics], vec![subscription]),
+        );
     }
 
     fn assert_cloud_submission_scope(home: &str, client: ClientId) {
