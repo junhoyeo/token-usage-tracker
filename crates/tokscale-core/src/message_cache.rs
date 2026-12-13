@@ -2401,7 +2401,8 @@ fn parser_version(client: ClientId) -> u32 {
         // so cached Unknown costs cannot be token-priced a second time.
         // v4 also reads credits from the structured messages.jsonl turn summary.
         // v5 retains structured turns billed in credits even without text.
-        ClientId::Kiro => 5,
+        // v6 uses the context window reported by structured turn summaries.
+        ClientId::Kiro => 6,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -7946,7 +7947,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
         assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 5);
+        assert_eq!(parser_version(ClientId::Kiro), 6);
     }
 
     #[test]

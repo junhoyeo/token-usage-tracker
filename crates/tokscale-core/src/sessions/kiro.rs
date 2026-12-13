@@ -673,6 +673,7 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
         prompt_timestamp_ms: Option<i64>,
         end_timestamp_ms: Option<i64>,
         context_usage_percentage: f64,
+        context_window_tokens: Option<u32>,
         elapsed_ms: Option<i64>,
         request_count: i32,
         credits: f64,
@@ -769,6 +770,14 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                     }
                     "usage_summary" => {
                         if let Some(turn) = current_turn.as_mut() {
+                            if let Some(tokens) = payload
+                                .pointer("/contextBreakdown/window/sizeTokens")
+                                .and_then(Value::as_u64)
+                                .and_then(|tokens| u32::try_from(tokens).ok())
+                                .filter(|&tokens| tokens > 0)
+                            {
+                                turn.context_window_tokens = Some(tokens);
+                            }
                             if let Some(elapsed) =
                                 payload.get("elapsedTime").and_then(Value::as_i64)
                             {
@@ -836,9 +845,12 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                 // `cache_read` via `max(total_context - input, 0)`, and
                 // `output` is assistant text only.
                 let input = estimate_tokens(turn.prompt_chars + turn.tool_result_chars);
+                let window = turn
+                    .context_window_tokens
+                    .map(f64::from)
+                    .unwrap_or(DEFAULT_CONTEXT_WINDOW as f64);
                 let total_context = if turn.context_usage_percentage > 0.0 {
-                    ((DEFAULT_CONTEXT_WINDOW as f64) * turn.context_usage_percentage / 100.0)
-                        .floor() as i64
+                    (window * turn.context_usage_percentage / 100.0).floor() as i64
                 } else {
                     0
                 };
@@ -5925,6 +5937,53 @@ not valid json at all
         assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
         assert_eq!(messages[1].cost_source, CostSource::ProviderReported);
         assert_eq!(messages[2].cost_source, CostSource::Unknown);
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_uses_reported_window_for_its_own_turn() {
+        let dir = TempDir::new().unwrap();
+        let mut records = String::new();
+        for window in [
+            serde_json::json!({"sizeTokens": 1_000_000}),
+            serde_json::json!({"sizeTokens": 0}),
+            Value::Null,
+        ] {
+            for payload in [
+                serde_json::json!({"type": "user", "content": "12345678"}),
+                serde_json::json!({
+                    "type": "session_metadata", "key": "contextUsage",
+                    "value": {"usagePercentage": 20}
+                }),
+                serde_json::json!({"type": "assistant", "content": "abcd"}),
+                serde_json::json!({
+                    "type": "usage_summary",
+                    "requestIds": ["request"],
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 1}],
+                    "contextBreakdown": {"window": window},
+                }),
+                serde_json::json!({"type": "turn_end"}),
+            ] {
+                records.push_str(&serde_json::json!({"payload": payload}).to_string());
+                records.push('\n');
+            }
+        }
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_window",
+            r#"{"modelId":"claude-sonnet-5-5"}"#,
+            &records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), 3);
+        for (message, cache_read) in messages.iter().zip([199_998, 39_998, 39_998]) {
+            assert_eq!(message.tokens.input, 2);
+            assert_eq!(message.tokens.output, 1);
+            assert_eq!(message.tokens.cache_read, cache_read);
+            assert_eq!(message.message_count, 1);
+            assert_cost_approx(message.cost, 0.04, "reported window");
+            assert!(message.has_authoritative_cost());
+        }
     }
 
     #[test]
