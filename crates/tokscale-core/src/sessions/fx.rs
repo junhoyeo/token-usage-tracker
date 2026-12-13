@@ -36,14 +36,18 @@
 //! presence is preserved rather than defaulted: a snapshot that never carried a
 //! cost must not be submitted as an authoritative $0.00. See `reported_cost`.
 
-use super::utils::{file_modified_timestamp_ms, for_each_json_line, read_file_or_none};
+use super::utils::{file_modified_timestamp_ms, read_file_or_none};
 use super::{normalize_workspace_key, workspace_label_from_key, CostSource, UnifiedMessage};
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 const CLIENT_ID: &str = "fx";
+// fx 0.0.20 limits each native frame, including its newline, to 4 MiB.
+const MAX_NATIVE_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 // `fx-unknown` follows the `<client>-unknown` convention (trae.rs) for
 // session usage whose per-model breakdown is unavailable: the session totals
 // are still attributed instead of disappearing into an empty Model cell.
@@ -200,17 +204,17 @@ fn collect_index_titles(sessions_dir: &Path, titles: &mut HashMap<String, String
 /// invalidated, the index is parsed once per scan rather than once per session,
 /// and a cache-served message still gets the current title.
 ///
-/// The title is assigned, not filled in: a message restored from the cache
-/// carries whatever title the index held when it was written, so an edited or
-/// removed title has to be able to overwrite it back to `None`.
+/// Replace legacy titles (including clearing a title removed from the index).
+/// For native logs, the recorded title wins. Only fall back to a title from
+/// the legacy index in the same store when the native log has none.
 ///
-/// `sources` pairs each scanned `usage-v2.json` path with the messages that
+/// `sources` pairs each scanned usage snapshot or native log path with the messages that
 /// path produced, freshly parsed or restored from the cache. That pairing is
 /// the provenance the lookup needs: an fx session id is only unique inside one
 /// `sessions/` tree, and a second configured scan root (`extra_scan_paths`)
 /// holding the same id used to hand its title to the first root's session,
 /// because the map was keyed by id alone. Titles are collected per sessions
-/// directory — the usage path's grandparent — and each message is resolved
+/// directory, and each message is resolved
 /// under the directory it actually came from.
 ///
 /// Only fx messages are touched, so a group that also carries another client's
@@ -218,10 +222,10 @@ fn collect_index_titles(sessions_dir: &Path, titles: &mut HashMap<String, String
 pub fn apply_session_titles(sources: &mut [(PathBuf, Vec<UnifiedMessage>)]) {
     let mut titles: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
     for (path, messages) in sources.iter() {
-        if messages.is_empty() || is_native_log(path) {
+        if messages.is_empty() {
             continue;
         }
-        let Some(sessions_dir) = path.parent().and_then(Path::parent) else {
+        let Some(sessions_dir) = sessions_root(path) else {
             continue;
         };
         if titles.contains_key(sessions_dir) {
@@ -233,15 +237,10 @@ pub fn apply_session_titles(sources: &mut [(PathBuf, Vec<UnifiedMessage>)]) {
     }
 
     for (path, messages) in sources.iter_mut() {
-        if is_native_log(path) {
-            continue;
-        }
-        let per_root = path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(|sessions_dir| titles.get(sessions_dir));
+        let native = is_native_log(path);
+        let per_root = sessions_root(path).and_then(|sessions_dir| titles.get(sessions_dir));
         for message in messages.iter_mut() {
-            if message.client != CLIENT_ID {
+            if message.client != CLIENT_ID || (native && message.session_title.is_some()) {
                 continue;
             }
             message.session_title = per_root
@@ -328,12 +327,30 @@ fn read_native_log(path: &Path) -> Option<(FxSnapshot, Option<String>, i64, Opti
     let mut title = None;
     let mut last_seq = 0;
     let mut timestamp = 0;
-    for_each_json_line(path, &mut |_, line| {
-        let Ok(frame) = serde_json::from_str::<FxNativeFrame>(line) else {
-            return;
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let Ok(size) = (&mut reader)
+            .take(MAX_NATIVE_FRAME_BYTES)
+            .read_until(b'\n', &mut line)
+        else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            if (size as u64) < MAX_NATIVE_FRAME_BYTES || reader.skip_until(b'\n').is_err() {
+                break;
+            }
+            continue;
+        }
+        let Ok(frame) = serde_json::from_slice::<FxNativeFrame>(&line) else {
+            continue;
         };
         if frame.v != 1 || frame.seq <= last_seq {
-            return;
+            continue;
         }
         last_seq = frame.seq;
         let next = match frame.kind.as_str() {
@@ -360,7 +377,7 @@ fn read_native_log(path: &Path) -> Option<(FxSnapshot, Option<String>, i64, Opti
             usage = Some(next);
             timestamp = frame.ts;
         }
-    });
+    }
     Some((usage?, workspace, timestamp, title))
 }
 
@@ -374,6 +391,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
         let Some((snapshot, workspace, timestamp, title)) = read_native_log(path) else {
             return Vec::new();
         };
+        let title = title.filter(|value| !value.trim().is_empty());
         (snapshot, None, workspace, timestamp, title)
     } else {
         let Some(file) = read_json::<FxUsageFile>(path) else {
@@ -1133,6 +1151,98 @@ mod tests {
             Some("Fix the cache")
         );
         assert_eq!(sources[0].1[0].session_id, sources[1].1[0].session_id);
+    }
+
+    fn native_usage_frame(seq: u32, input: u32) -> String {
+        format!(
+            r#"{{"v":1,"seq":{seq},"ts":1,"kind":"set","key":"usage","value":{{"input_tokens":{input}}}}}"#
+        )
+    }
+
+    fn padded_native_frame(seq: u32, input: u32, total_bytes: usize) -> String {
+        let frame = native_usage_frame(seq, input);
+        format!("{frame}{}\n", " ".repeat(total_bytes - frame.len() - 1))
+    }
+
+    #[test]
+    fn native_log_accepts_the_frame_limit_and_skips_oversized_records() {
+        let (_dir, session) = fixture();
+        let limit = MAX_NATIVE_FRAME_BYTES as usize;
+        let log = write_file(
+            &session,
+            "log.jsonl",
+            &format!(
+                "{}{}{}",
+                padded_native_frame(99, 99, limit + 1),
+                padded_native_frame(1, 7, limit),
+                native_usage_frame(2, 44)
+            ),
+        );
+        let messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 7);
+    }
+
+    #[test]
+    fn native_log_keeps_the_last_good_usage_after_an_oversized_partial_tail() {
+        let (_dir, session) = fixture();
+        let log = write_file(
+            &session,
+            "log.jsonl",
+            &format!(
+                "{}\n{}",
+                native_usage_frame(1, 7),
+                "x".repeat(MAX_NATIVE_FRAME_BYTES as usize + 1)
+            ),
+        );
+        let messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 7);
+    }
+
+    #[test]
+    fn native_usage_keeps_its_title_or_falls_back_within_the_same_store() {
+        let (dir, legacy_session) = fixture();
+        let sessions = legacy_session.parent().unwrap();
+        write_file(
+            sessions,
+            "index.json",
+            r#"{"sessions":[{"id":"sess-123","title":"Legacy title"}]}"#,
+        );
+        let legacy = write_file(
+            &legacy_session,
+            "usage-v2.json",
+            r#"{"session_id":"sess-123","snapshot":{"input_tokens":99}}"#,
+        );
+        let own_native = sessions.join("v2/sess-123");
+        let other_native = dir.path().join("other/sessions/v2/sess-123");
+        std::fs::create_dir_all(&own_native).unwrap();
+        std::fs::create_dir_all(&other_native).unwrap();
+        let frame = format!("{}\n", native_usage_frame(1, 7));
+        let other_log = write_file(&other_native, "log.jsonl", &frame);
+        for (extra, expected) in [
+            ("", "Legacy title"),
+            (
+                concat!(
+                    r#"{"v":1,"seq":2,"ts":2,"kind":"set","key":"title","value":"Native title"}"#,
+                    "\n"
+                ),
+                "Native title",
+            ),
+        ] {
+            let own_log = write_file(&own_native, "log.jsonl", &format!("{frame}{extra}"));
+            let mut sources = vec![
+                (legacy.clone(), parse_fx_file(&legacy)),
+                (own_log.clone(), parse_fx_file(&own_log)),
+                (other_log.clone(), parse_fx_file(&other_log)),
+            ];
+            prefer_native_sessions(&mut sources);
+            apply_session_titles(&mut sources);
+            assert_eq!(sources.len(), 2, "only the migrated legacy row is dropped");
+            assert_eq!(sources[0].1[0].tokens.input, 7);
+            assert_eq!(sources[0].1[0].session_title.as_deref(), Some(expected));
+            assert_eq!(sources[1].1[0].session_title, None);
+        }
     }
 
     #[test]
