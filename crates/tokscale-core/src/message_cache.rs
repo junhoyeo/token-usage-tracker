@@ -2609,7 +2609,8 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Trae => 1,
         ClientId::Warp => 1,
         ClientId::Gjc => 1,
-        ClientId::CommandCode => 1,
+        // Refresh derived reports that counted the cache buckets twice.
+        ClientId::CommandCode => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         ClientId::Augment => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
@@ -10733,6 +10734,11 @@ mod tests {
     #[test]
     fn test_bb_parser_version() {
         assert_eq!(parser_version(ClientId::Bb), 3);
+    }
+
+    #[test]
+    fn test_commandcode_parser_version() {
+        assert_eq!(parser_version(ClientId::CommandCode), 2);
     }
 
     #[test]

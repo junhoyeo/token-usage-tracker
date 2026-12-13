@@ -14,18 +14,10 @@
 //! - `{"type":"model_change","timestamp":...,"model":"provider/model"}` —
 //!   mid-session model switches.
 //!
-//! Unlike earlier versions of this parser (which assumed Command Code never
-//! persisted usage locally and estimated tokens at ~4 chars/token from message
-//! text), the v3 transcript DOES persist per-request usage and cost. When a
-//! message line carries a `usage` block, its token counts and `costUsd` are
-//! used verbatim and marked provider-reported, so the cost is not overwritten
-//! by tokscale's estimated pricing. The usage buckets are DISJOINT:
-//! `inputTokens` is cache-exclusive and `cacheReadTokens`/`cacheWriteTokens`
-//! are billed on top of it — the vendor's own cost arithmetic reproduces the
-//! recorded `costUsd` exactly only when the full `inputTokens` is charged at
-//! the input rate plus the cache buckets, so no subtraction is applied. Lines
-//! without `usage` (user turns, tool results) contribute nothing themselves —
-//! the assistant turn that follows them carries the full request accounting.
+//! Command Code v3 records per-request usage and cost. Its prompt total
+//! includes cache reads and writes, so the parser subtracts both to get
+//! uncached input. The reported cost stays intact. The assistant response
+//! carries the request usage for user turns and tool results.
 //!
 //! The transcript is a TREE, not a log: `/rewind` moves the leaf pointer
 //! backwards and `persistEntry` is append-only, so orphaned assistant entries
@@ -112,15 +104,8 @@ struct CommandCodeUsage {
 impl CommandCodeUsage {
     /// Token breakdown with every field clamped at zero.
     ///
-    /// Command Code's buckets are DISJOINT: `inputTokens` is cache-exclusive
-    /// and `cacheReadTokens`/`cacheWriteTokens` are billed on top of it. The
-    /// vendor's own cost function charges the full `inputTokens` at the input
-    /// rate plus the cache buckets, and that arithmetic reproduces the
-    /// transcript's recorded `costUsd` exactly (verified: input 28534, output
-    /// 205, cacheRead 7424 at deepseek-v4-flash rates yields 0.006464748, the
-    /// exact recorded value; subtracting cache from input yields 0.004831468,
-    /// which does not). So the buckets are passed through verbatim, and
-    /// `total()` sums them without double-counting.
+    /// The transcript keeps the SDK's prompt total and its cache details.
+    /// Separate out cache reads and writes before building the breakdown.
     ///
     /// Returns `None` ONLY when the block reports no counts at all (every
     /// bucket field absent) — the caller's signal that it may estimate. An
@@ -153,15 +138,17 @@ impl CommandCodeUsage {
         // real session by orders of magnitude, and four clamped buckets still
         // sum well inside i64.
         const TOKEN_CEILING: i64 = 1_000_000_000_000;
-        let input = self.input_tokens.unwrap_or(0).clamp(0, TOKEN_CEILING);
-        let output = self.output_tokens.unwrap_or(0).clamp(0, TOKEN_CEILING);
-        let cache_read = self.cache_read_tokens.unwrap_or(0).clamp(0, TOKEN_CEILING);
-        let cache_write = self.cache_write_tokens.unwrap_or(0).clamp(0, TOKEN_CEILING);
+        let prompt = self.input_tokens.unwrap_or(0).max(0);
+        let cache_read = self.cache_read_tokens.unwrap_or(0).max(0);
+        let cache_write = self.cache_write_tokens.unwrap_or(0).max(0);
         Some(TokenBreakdown {
-            input,
-            output,
-            cache_read,
-            cache_write,
+            input: prompt
+                .saturating_sub(cache_read)
+                .saturating_sub(cache_write)
+                .clamp(0, TOKEN_CEILING),
+            output: self.output_tokens.unwrap_or(0).clamp(0, TOKEN_CEILING),
+            cache_read: cache_read.min(TOKEN_CEILING),
+            cache_write: cache_write.min(TOKEN_CEILING),
             cache_write_1h: 0,
             reasoning: 0,
         })
@@ -813,8 +800,7 @@ mod tests {
         let tool_call = &messages[0];
         assert_eq!(tool_call.model_id, "deepseek-v4-flash");
         assert_eq!(tool_call.provider_id, "deepseek");
-        // Disjoint buckets: input is the full inputTokens, cache on top.
-        assert_eq!(tool_call.tokens.input, 21000);
+        assert_eq!(tool_call.tokens.input, 17000);
         assert_eq!(tool_call.tokens.output, 90);
         assert_eq!(tool_call.tokens.cache_read, 4000);
         assert!((tool_call.cost - 0.002).abs() < 1e-9);
@@ -826,9 +812,7 @@ mod tests {
         assert_eq!(msg.model_id, "deepseek-v4-flash");
         assert_eq!(msg.provider_id, "deepseek");
         assert_eq!(msg.session_id, "sess-1");
-        // Disjoint buckets: full inputTokens (28534) + output (205), cache on
-        // top, NOT subtracted.
-        assert_eq!(msg.tokens.input, 28534);
+        assert_eq!(msg.tokens.input, 21110);
         assert_eq!(msg.tokens.output, 205);
         assert_eq!(msg.tokens.cache_read, 7424);
         assert!((msg.cost - 0.006464748).abs() < 1e-9);
@@ -883,7 +867,7 @@ mod tests {
         assert_eq!(messages.len(), 1, "orphaned branch entries must be dropped");
         let msg = &messages[0];
         assert_eq!(msg.model_id, "model-x");
-        assert_eq!(msg.tokens.input, 6000);
+        assert_eq!(msg.tokens.input, 4000);
         assert_eq!(msg.tokens.output, 300);
         assert_eq!(msg.tokens.cache_read, 2000);
         assert!((msg.cost - 0.02).abs() < 1e-9);
@@ -1001,7 +985,7 @@ mod tests {
             1,
             "a complete chain to a null root must still drop the abandoned branch"
         );
-        assert_eq!(messages[0].tokens.input, 6000);
+        assert_eq!(messages[0].tokens.input, 4000);
         assert!((messages[0].cost - 0.02).abs() < 1e-9);
     }
 
@@ -1175,17 +1159,12 @@ mod tests {
         assert_eq!(msg.provider_id, "deepseek");
         assert_eq!(msg.model_id, "deepseek-v4-flash");
         assert_eq!(msg.session_id, "sess-1");
-        // Authoritative counts, not estimates. Buckets are DISJOINT: input is
-        // the full inputTokens, cache on top (verified: charging full input +
-        // cache at deepseek-v4-flash rates reproduces the recorded costUsd
-        // exactly; subtracting cache does not).
-        assert_eq!(msg.tokens.input, 28534);
+        assert_eq!(msg.tokens.input, 21110);
         assert_eq!(msg.tokens.output, 205);
         assert_eq!(msg.tokens.cache_read, 7424);
         assert_eq!(msg.tokens.cache_write, 0);
         assert_eq!(msg.tokens.reasoning, 0);
-        assert_eq!(msg.tokens.total(), 36163); // 28534 + 205 + 7424
-                                               // Authoritative cost is embedded and marked provider-reported.
+        assert_eq!(msg.tokens.total(), 28739);
         assert!((msg.cost - 0.006464748).abs() < 1e-9);
         assert!(msg.has_authoritative_cost());
         assert!(msg.is_turn_start);
@@ -1407,11 +1386,8 @@ mod tests {
         assert_eq!(msg.model_id, "minimax-m3-free");
     }
 
-    /// The usage buckets are DISJOINT: `inputTokens` is cache-exclusive and the
-    /// cache buckets are billed on top, so `total()` sums them without any
-    /// subtraction (verified against the recorded `costUsd` arithmetic).
     #[test]
-    fn test_usage_buckets_are_disjoint() {
+    fn test_v3_cache_reads_are_included_in_prompt_tokens() {
         let dir = TempDir::new().unwrap();
         write_config(&dir, "model-x");
         let jsonl = format!(
@@ -1425,11 +1401,11 @@ mod tests {
                 "timestamp": "2026-08-31T00:00:05Z",
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "yo"}]},
                 "usage": {
-                    "inputTokens": 1000,
-                    "outputTokens": 50,
-                    "cacheReadTokens": 900,
-                    "cacheWriteTokens": 10,
-                    "costUsd": 0.01
+                    "inputTokens": 13263,
+                    "outputTokens": 173,
+                    "cacheReadTokens": 12928,
+                    "cacheWriteTokens": 0,
+                    "costUsd": 0.000192834
                 },
                 "model": "model-x"
             }),
@@ -1439,12 +1415,28 @@ mod tests {
         let messages = parse_commandcode_file(&path);
         assert_eq!(messages.len(), 1);
         let msg = &messages[0];
-        // Full inputTokens passed through verbatim; cache on top.
-        assert_eq!(msg.tokens.input, 1000);
-        assert_eq!(msg.tokens.cache_read, 900);
-        assert_eq!(msg.tokens.cache_write, 10);
-        // total() is the sum of all buckets, no double-count and no subtraction.
-        assert_eq!(msg.tokens.total(), 1960);
+        assert_eq!(msg.tokens.input, 335);
+        assert_eq!(msg.tokens.cache_read, 12_928);
+        assert_eq!(msg.tokens.total(), 13_436);
+        assert_eq!(msg.cost, 0.000192834);
+        assert!(msg.has_authoritative_cost());
+    }
+
+    #[test]
+    fn test_v3_cache_writes_are_included_in_prompt_tokens() {
+        let usage: CommandCodeUsage = serde_json::from_value(json!({
+            "inputTokens": 1000,
+            "outputTokens": 50,
+            "cacheReadTokens": 900,
+            "cacheWriteTokens": 10
+        }))
+        .unwrap();
+
+        let tokens = usage.to_breakdown().unwrap();
+        assert_eq!(tokens.input, 90);
+        assert_eq!(tokens.cache_read, 900);
+        assert_eq!(tokens.cache_write, 10);
+        assert_eq!(tokens.total(), 1050);
     }
 
     /// An all-zero `usage` block is a REPORTED zero, not an absent one:
@@ -1850,10 +1842,10 @@ mod tests {
         assert_eq!(messages.len(), 1);
         let msg = &messages[0];
         // Clamped to the ceiling; no overflow, no i64::MAX poisoning.
-        assert_eq!(msg.tokens.input, 1_000_000_000_000);
+        assert_eq!(msg.tokens.input, 0);
         assert_eq!(msg.tokens.output, 1_000_000_000_000);
         assert_eq!(msg.tokens.cache_read, 1_000_000_000_000);
-        assert_eq!(msg.tokens.total(), 4_000_000_000_000);
+        assert_eq!(msg.tokens.total(), 3_000_000_000_000);
         // Absurd cost rejected: not provider-reported, so pricing applies.
         assert_eq!(msg.cost, 0.0);
         assert!(!msg.has_authoritative_cost());
