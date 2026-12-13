@@ -317,7 +317,9 @@ pub fn extract_session_content(
     };
 
     for path in candidate_paths {
-        if let Some(content) = extractor(path, session_id) {
+        if let Some(mut content) = extractor(path, session_id) {
+            // `fidaryn-code` reuses the Claude extractor, which stamps "claude".
+            content.client = client.to_string();
             // A real extractor can still return `Some` with `first_user_message:
             // None` (or an empty/whitespace-only string — e.g. the file parsed
             // but held no usable user message); keep scanning the remaining
@@ -414,6 +416,25 @@ mod tests {
             Some("Add a CLI flag")
         );
         assert_eq!(content.client, "claude");
+    }
+
+    #[test]
+    fn extract_session_content_keeps_fidaryn_code_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sess.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"user","entrypoint":"fidaryn-code","message":{"role":"user","content":[{"type":"text","text":"Add a CLI flag"}]}}
+"#,
+        )
+        .unwrap();
+
+        let content = extract_session_content("fidaryn-code", "sess", &[path]);
+        assert_eq!(
+            content.first_user_message.as_deref(),
+            Some("Add a CLI flag")
+        );
+        assert_eq!(content.client, "fidaryn-code");
     }
 
     #[test]

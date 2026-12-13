@@ -9063,6 +9063,20 @@ mod tests {
         restore_env("TOKSCALE_EXTRA_DIRS", previous);
     }
 
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_fidaryn_code_scans_only_claude_roots() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        setup_mock_claude_dir(home);
+        setup_mock_codex_dir(home);
+
+        let result = scan_all_clients(home.to_str().unwrap(), &["fidaryn-code".to_string()]);
+
+        assert_eq!(result.get(ClientId::Claude).len(), 1);
+        assert!(result.get(ClientId::Codex).is_empty());
+    }
+
     fn setup_mock_codebuff_chat(base: &Path, channel: &str, chat_id: &str) -> PathBuf {
         let chat_dir = base
             .join(".config")

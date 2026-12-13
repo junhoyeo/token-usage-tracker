@@ -8350,11 +8350,13 @@ fn write_light_cache(
     }
 
     let enabled_set = resolve_light_cache_filter_set(clients);
-    let scan_clients: Vec<tokscale_core::ClientId> = enabled_set
+    // Keep filter IDs verbatim: alias filters such as `9router` and
+    // `fidaryn-code` share a scan root with a broader client, and loading
+    // that root's ClientId would cache the broader client's messages.
+    let sources: Vec<String> = enabled_set
         .iter()
-        .filter_map(|filter| filter.to_client_id())
+        .map(|filter| filter.as_filter_str().to_string())
         .collect();
-    let include_synthetic = enabled_set.contains(&ClientFilter::Synthetic);
 
     // Cache writes are best-effort: the report has already been flushed
     // to stdout by the time we reach here, so a scan failure from the
@@ -8364,7 +8366,7 @@ fn write_light_cache(
     let loader = DataLoader::with_filters(None, since.clone(), until.clone(), year.clone());
     let report_scope = CacheReportScope::new(since.clone(), until.clone(), year.clone());
     let cache_group_by = light_cache_group_by(group_by);
-    if let Ok(data) = loader.load(&scan_clients, &cache_group_by, include_synthetic) {
+    if let Ok(data) = loader.load_for_sources(sources, &cache_group_by) {
         save_cached_data(&data, &enabled_set, &cache_group_by, &report_scope);
     }
 }
