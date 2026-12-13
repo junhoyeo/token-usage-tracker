@@ -83,7 +83,7 @@ cbc = { workspace = true }
 base64 = { workspace = true }
 
 # Cursor desktop state.vscdb accessToken import
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["limits"] }
 
 # Two unrelated Android exclusions share this table because TOML allows a
 # target only one `dependencies` table.
