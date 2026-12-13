@@ -913,14 +913,14 @@ tokscale usage --light
 |----------|-------------|---------|-------|
 | **Claude** | OAuth（凭据文件或 macOS 钥匙串） | Session（5 小时）、Weekly、模型专属配额 | 运行 `claude` 登录 |
 | **Codex**（OpenAI） | OAuth（Codex 认证、已保存的 Tokscale 账号，或 OpenCode 的 `$XDG_DATA_HOME/opencode/auth.json`） | Session、Weekly 配额 | 使用 `[Add Codex]`、运行 `codex`、通过 `tokscale codex import --name work` 导入，或在 OpenCode 中连接 OpenAI ChatGPT Plus/Pro |
-| **Z.ai** | API key（环境变量） | Token 限额、Web Searches | 设置 `ZAI_API_KEY` 或 `GLM_API_KEY` |
+| **Z.ai** | API key（环境变量） | Token 限额、Web Searches | 设置 `ZAI_API_KEY` 或 `GLM_API_KEY`（设置 `ZAI_API_REGION=cn` 或 `GLM_API_REGION=cn` 以使用 `open.bigmodel.cn`） |
 | **Amp** | API key（`~/.local/share/amp/secrets.json`） | 免费额度余额、Credits | 运行 `amp` 登录 |
 | **GitHub Copilot** | GitHub token（钥匙串或 `~/.config/gh/hosts.yml`） | Premium interactions、Chat 配额 | 运行 `gh auth login` |
 | **Devin** | Devin CLI 凭据或 personal access token | Daily/Weekly 自助订阅配额 | 运行 `devin auth login`，或在 Settings → Devin API → PATs → Create token 创建 PAT 并设置 `DEVIN_API_KEY` 或 `DEVIN_WINDSURF_API_KEY` |
 | **Factory** | API key 或 Bearer token（`FACTORY_API_KEY` / `FACTORY_BEARER_TOKEN`）；未设置环境变量时也会检测旧版 Droid `~/.factory/auth.json` | Standard/Core 5 小时、Weekly、Monthly 速率限制窗口 | 在 Factory Settings → API keys 创建 key 并设置 `FACTORY_API_KEY` 或 `FACTORY_BEARER_TOKEN` |
 | **Grok Build** | OAuth（`~/.grok/auth.json`） | Credits、订阅套餐 | 运行 `grok login` |
 | **Kimi** | OAuth（`~/.kimi/credentials/kimi-code.json`） | Session、Weekly 配额 | 运行 `kimi` 登录 |
-| **MiniMax** | API key（环境变量） | 各模型的 Prompt 配额 | 设置 `MINIMAX_API_KEY` 或 `MINIMAX_API_TOKEN` |
+| **MiniMax** | API key（环境变量） | 各模型的 Prompt 配额 | 设置 `MINIMAX_API_KEY` 或 `MINIMAX_API_TOKEN`（设置 `MINIMAX_API_REGION=cn` 以使用 `api.minimaxi.com`） |
 | **MiniMax Token Plan** | API key（环境变量） | 区间 + 每周剩余百分比配额（按区域：CN minimaxi.com + Global minimax.io） | 设置 `MINIMAX_TOKEN_PLAN_CN_KEY` 和/或 `MINIMAX_TOKEN_PLAN_GLOBAL_KEY` |
 | **OpenCode Go** | OpenCode v2 会话（只读访问 `$XDG_DATA_HOME/opencode/opencode.db`，默认路径为 `~/.local/share/opencode/opencode.db`），其次为`$XDG_DATA_HOME/opencode/auth.json`（默认路径为 `~/.local/share/opencode/auth.json`） 或环境变量中的 API 密钥 | Rolling、Weekly、Monthly 配额 | 在 OpenCode 中运行 `/connect`，或设置 `OPENCODE_API_KEY` |
 | **Sakana**（Fugu） | 会话 cookie（环境变量或文件）—— 计费控制台 HTML 抓取，无公开 API | 5 小时、Weekly 配额窗口（套餐等级 + 月度价格作为元数据） | 设置 `SAKANA_SESSION_COOKIE`（参见 [docs/providers/sakana.md](docs/providers/sakana.md)） |

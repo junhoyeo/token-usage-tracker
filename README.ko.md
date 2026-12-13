@@ -911,14 +911,14 @@ TUI에서는 **Usage** 탭으로 이동해 구독 데이터를 확인하세요. 
 |----------|-------------|---------|-------|
 | **Claude** | OAuth (자격 증명 파일 또는 macOS Keychain) | 세션(5시간), 주간, 모델별 할당량 | `claude`를 실행해 로그인 |
 | **Codex** (OpenAI) | OAuth (Codex 인증, 저장된 Tokscale 계정 또는 OpenCode의 `$XDG_DATA_HOME/opencode/auth.json`) | 세션, 주간 할당량 | `[Add Codex]`, `codex`, `tokscale codex import --name work` 또는 OpenCode에서 OpenAI ChatGPT Plus/Pro 연결 사용 |
-| **Z.ai** | API 키 (환경 변수) | 토큰 한도, 웹 검색 | `ZAI_API_KEY` 또는 `GLM_API_KEY` 설정 |
+| **Z.ai** | API 키 (환경 변수) | 토큰 한도, 웹 검색 | `ZAI_API_KEY` 또는 `GLM_API_KEY` 설정 (`ZAI_API_REGION=cn` 또는 `GLM_API_REGION=cn`으로 `open.bigmodel.cn` 사용) |
 | **Amp** | API 키 (`~/.local/share/amp/secrets.json`) | 무료 티어 잔액, 크레딧 | `amp`를 실행해 로그인 |
 | **GitHub Copilot** | GitHub 토큰 (keychain 또는 `~/.config/gh/hosts.yml`) | 프리미엄 상호작용, 채팅 할당량 | `gh auth login` 실행 |
 | **Devin** | Devin CLI 자격 증명 또는 personal access token | Daily/Weekly 셀프서비스 쿼터 | `devin auth login`을 실행하거나 Settings → Devin API → PATs → Create token에서 PAT를 생성해 `DEVIN_API_KEY` 또는 `DEVIN_WINDSURF_API_KEY`를 설정 |
 | **Factory** | API 키 또는 Bearer 토큰(`FACTORY_API_KEY` / `FACTORY_BEARER_TOKEN`); 환경 변수가 없으면 레거시 Droid `~/.factory/auth.json`도 감지합니다 | Standard/Core 5시간, Weekly, Monthly rate-limit 윈도우 | Factory Settings → API keys에서 키를 생성해 `FACTORY_API_KEY` 또는 `FACTORY_BEARER_TOKEN`을 설정 |
 | **Grok Build** | OAuth (`~/.grok/auth.json`) | 크레딧, 구독 플랜 | `grok login` 실행 |
 | **Kimi** | OAuth (`~/.kimi/credentials/kimi-code.json`) | 세션, 주간 할당량 | `kimi`를 실행해 로그인 |
-| **MiniMax** | API 키 (환경 변수) | 모델별 프롬프트 할당량 | `MINIMAX_API_KEY` 또는 `MINIMAX_API_TOKEN` 설정 |
+| **MiniMax** | API 키 (환경 변수) | 모델별 프롬프트 할당량 | `MINIMAX_API_KEY` 또는 `MINIMAX_API_TOKEN` 설정 (`MINIMAX_API_REGION=cn`으로 `api.minimaxi.com` 사용) |
 | **MiniMax Token Plan** | API 키 (환경 변수) | 구간 + 주간 잔여 비율 할당량 (지역별: CN minimaxi.com + Global minimax.io) | `MINIMAX_TOKEN_PLAN_CN_KEY` 및/또는 `MINIMAX_TOKEN_PLAN_GLOBAL_KEY` 설정 |
 | **OpenCode Go** | OpenCode v2 세션(`$XDG_DATA_HOME/opencode/opencode.db`, 기본값 `~/.local/share/opencode/opencode.db`, 읽기 전용), 이후 `$XDG_DATA_HOME/opencode/auth.json`(기본값 `~/.local/share/opencode/auth.json`) 또는 환경 변수의 API 키 | Rolling, Weekly, Monthly 할당량 | OpenCode에서 `/connect` 실행, 또는 `OPENCODE_API_KEY` 설정 |
 | **Sakana** (Fugu) | 세션 쿠키 (환경 변수 또는 파일) — 빌링 콘솔 HTML 스크레이프, 공개 API 없음 | 5시간, 주간 할당량 창 (플랜 티어 + 월 가격은 메타데이터) | `SAKANA_SESSION_COOKIE` 설정 ([docs/providers/sakana.md](docs/providers/sakana.md) 참조) |

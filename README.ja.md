@@ -914,14 +914,14 @@ TUI では **Usage** タブに移動するとサブスクリプションデー�
 |----------|-------------|---------|-------|
 | **Claude** | OAuth（資格情報ファイルまたは macOS Keychain） | Session（5時間）、Weekly、モデル別クォータ | `claude` を実行してログイン |
 | **Codex**（OpenAI） | OAuth（Codex 認証、保存済み Tokscale アカウント、または OpenCode の `$XDG_DATA_HOME/opencode/auth.json`） | Session、Weekly クォータ | `[Add Codex]`、`codex`、`tokscale codex import --name work`、または OpenCode で OpenAI の ChatGPT Plus/Pro に接続 |
-| **Z.ai** | API キー（環境変数） | トークン上限、Web 検索 | `ZAI_API_KEY` または `GLM_API_KEY` を設定 |
+| **Z.ai** | API キー（環境変数） | トークン上限、Web 検索 | `ZAI_API_KEY` または `GLM_API_KEY` を設定（`ZAI_API_REGION=cn` または `GLM_API_REGION=cn` で `open.bigmodel.cn` を使用） |
 | **Amp** | API キー（`~/.local/share/amp/secrets.json`） | 無料枠残高、クレジット | `amp` を実行してログイン |
 | **GitHub Copilot** | GitHub トークン（keychain または `~/.config/gh/hosts.yml`） | プレミアムインタラクション、チャットクォータ | `gh auth login` を実行 |
 | **Devin** | Devin CLI 資格情報または personal access token | Daily/Weekly セルフサービスクォータ | `devin auth login` を実行するか、Settings → Devin API → PATs → Create token で PAT を作成して `DEVIN_API_KEY` または `DEVIN_WINDSURF_API_KEY` を設定 |
 | **Factory** | API キーまたは Bearer トークン（`FACTORY_API_KEY` / `FACTORY_BEARER_TOKEN`）; 環境変数がなければレガシーな Droid `~/.factory/auth.json` も検出します | Standard/Core の5時間、Weekly、Monthly レート制限ウィンドウ | Factory Settings → API keys でキーを作成し、`FACTORY_API_KEY` または `FACTORY_BEARER_TOKEN` を設定 |
 | **Grok Build** | OAuth（`~/.grok/auth.json`） | クレジット、サブスクリプションプラン | `grok login` を実行 |
 | **Kimi** | OAuth（`~/.kimi/credentials/kimi-code.json`） | Session、Weekly クォータ | `kimi` を実行してログイン |
-| **MiniMax** | API キー（環境変数） | モデルごとのプロンプトクォータ | `MINIMAX_API_KEY` または `MINIMAX_API_TOKEN` を設定 |
+| **MiniMax** | API キー（環境変数） | モデルごとのプロンプトクォータ | `MINIMAX_API_KEY` または `MINIMAX_API_TOKEN` を設定（`MINIMAX_API_REGION=cn` で `api.minimaxi.com` を使用） |
 | **MiniMax Token Plan** | API キー（環境変数） | 期間 + 週間の残量パーセントクォータ（リージョン別: CN minimaxi.com + Global minimax.io） | `MINIMAX_TOKEN_PLAN_CN_KEY` および/または `MINIMAX_TOKEN_PLAN_GLOBAL_KEY` を設定 |
 | **OpenCode Go** | OpenCode v2 セッション（`$XDG_DATA_HOME/opencode/opencode.db`、既定値 `~/.local/share/opencode/opencode.db` を読み取り専用で参照）、次に`$XDG_DATA_HOME/opencode/auth.json`（既定値 `~/.local/share/opencode/auth.json`） または環境変数の API キー | Rolling、Weekly、Monthly クォータ | OpenCode で `/connect` を実行、または `OPENCODE_API_KEY` を設定 |
 | **Sakana**（Fugu） | セッションクッキー（環境変数またはファイル） — 課金コンソールの HTML スクレイプ、公開 API なし | 5時間、Weekly クォータウィンドウ（プランティアと月額料金をメタデータとして） | `SAKANA_SESSION_COOKIE` を設定（[docs/providers/sakana.md](docs/providers/sakana.md) を参照） |
