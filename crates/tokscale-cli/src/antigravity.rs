@@ -144,34 +144,65 @@ fn local_conversation_databases() -> LocalConversationDatabases {
 }
 
 fn local_conversation_databases_in(home: &Path, use_env_roots: bool) -> LocalConversationDatabases {
-    let default_gemini_home = home.join(".gemini");
-    let mut gemini_homes = vec![default_gemini_home.clone()];
-    if use_env_roots {
-        let env_home = std::env::var("GEMINI_CLI_HOME").unwrap_or_default();
-        let env_home = env_home.trim();
-        if !env_home.is_empty() {
-            let env_home = PathBuf::from(env_home);
-            let canonical_or_original =
-                |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            if canonical_or_original(&env_home) != canonical_or_original(&default_gemini_home) {
-                gemini_homes.push(env_home);
-            }
-        }
-    }
+    // Report exactly the roots the scanner scans for the two Antigravity
+    // conversation-database clients: the registered client roots (which honor
+    // `GEMINI_CLI_HOME`/`T3CODE_HOME` the same way scans do) plus the scanner's
+    // built-in extra roots (default Insiders, env Gemini homes, T3 provider
+    // homes, and Orca session dirs). Deriving the list from the scanner keeps
+    // `status` from describing directories nothing reads.
+    let home_str = home.to_string_lossy().to_string();
+    let mut roots: Vec<PathBuf> = [
+        tokscale_core::ClientId::AntigravityCli,
+        tokscale_core::ClientId::AntigravityExtension,
+    ]
+    .into_iter()
+    .map(|client| {
+        PathBuf::from(
+            client
+                .data()
+                .resolve_path_with_env_strategy(&home_str, use_env_roots),
+        )
+    })
+    .collect();
+    let enabled = std::collections::HashSet::from([
+        tokscale_core::ClientId::AntigravityCli,
+        tokscale_core::ClientId::AntigravityExtension,
+    ]);
+    roots.extend(
+        tokscale_core::scanner::built_in_extra_scan_paths_for(&home_str, &enabled, use_env_roots)
+            .into_iter()
+            .map(|(_, path)| path),
+    );
 
+    let mut seen_roots = std::collections::HashSet::new();
+    let mut seen_files = std::collections::HashSet::new();
     let mut dirs = Vec::new();
-    for gemini_home in gemini_homes {
-        for app_dir in ["antigravity", "antigravity-insiders", "antigravity-cli"] {
-            let root = gemini_home.join(app_dir).join("conversations");
-            // Same file filter the scanner applies, so `-wal`/`-shm` sidecars
-            // and older builds' encrypted `.pb` conversations are not counted.
-            let count =
-                tokscale_core::scanner::scan_directory(&root.to_string_lossy(), "*.db").len();
-            if count > 0 {
-                dirs.push(LocalConversationDir { path: root, count });
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !seen_roots.insert(canonical_root) {
+            continue;
+        }
+        let mut count = 0usize;
+        // Same file filter the scanner applies, so `-wal`/`-shm` sidecars and
+        // older builds' encrypted `.pb` conversations are not counted. A file
+        // reachable through several roots is counted once; the first root in
+        // scanner order keeps it.
+        for path in tokscale_core::scanner::scan_directory(&root.to_string_lossy(), "*.db") {
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_files.insert(key) {
+                count += 1;
             }
         }
+        if count > 0 {
+            dirs.push(LocalConversationDir { path: root, count });
+        }
     }
+    // Presentation order is path-stable; the scanner order above only decides
+    // which root a shared file is attributed to.
+    dirs.sort_by(|left, right| left.path.cmp(&right.path));
     LocalConversationDatabases { dirs }
 }
 
@@ -3884,6 +3915,7 @@ mod tests {
 
         let local = local_conversation_databases_in(home.path(), false);
         assert_eq!(local.total(), 4);
+        // Dirs are reported in path-sorted order (`PathBuf` component order).
         assert_eq!(
             local.dirs,
             vec![
@@ -3892,12 +3924,12 @@ mod tests {
                     count: 1,
                 },
                 LocalConversationDir {
-                    path: insiders,
-                    count: 2,
-                },
-                LocalConversationDir {
                     path: cli,
                     count: 1
+                },
+                LocalConversationDir {
+                    path: insiders,
+                    count: 2,
                 },
             ]
         );
@@ -4001,6 +4033,116 @@ mod tests {
             json["localConversationDirs"][0]["count"],
             serde_json::json!(2)
         );
+    }
+
+    #[test]
+    #[serial]
+    fn local_conversation_databases_env_replaces_cli_root_like_the_scanner() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let env_home = temp.path().join("env-gemini");
+
+        let default_stale_cli = home.join(".gemini/antigravity-cli/conversations/stale.db");
+        let default_ext = home.join(".gemini/antigravity/conversations/ext.db");
+        let default_insiders = home.join(".gemini/antigravity-insiders/conversations/ins.db");
+        let env_ext = env_home.join("antigravity/conversations/env-ext.db");
+        let env_insiders = env_home.join("antigravity-insiders/conversations/env-ins.db");
+        let env_cli = env_home.join("antigravity-cli/conversations/env-cli.db");
+        for db in [
+            &default_stale_cli,
+            &default_ext,
+            &default_insiders,
+            &env_ext,
+            &env_insiders,
+            &env_cli,
+        ] {
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            fs::write(db, b"x").unwrap();
+        }
+        let _guard = EnvVarGuard::set(
+            "GEMINI_CLI_HOME",
+            env_home.to_str().expect("temp paths are utf-8"),
+        );
+
+        let local = local_conversation_databases_in(&home, true);
+        let paths: Vec<PathBuf> = local.dirs.iter().map(|dir| dir.path.clone()).collect();
+        // `GEMINI_CLI_HOME` replaces the default home for the CLI client exactly
+        // like `PathRoot::EnvVar` does in the scanner: the stale default
+        // `antigravity-cli` root must not be reported as scanned.
+        assert!(
+            !paths.contains(&default_stale_cli.parent().unwrap().to_path_buf()),
+            "stale default antigravity-cli root must not be reported: {paths:?}"
+        );
+        assert_eq!(paths.len(), 5, "unexpected roots: {paths:?}");
+        for expected in [
+            default_ext.parent().unwrap(),
+            default_insiders.parent().unwrap(),
+            env_ext.parent().unwrap(),
+            env_insiders.parent().unwrap(),
+            env_cli.parent().unwrap(),
+        ] {
+            assert!(
+                paths.contains(&expected.to_path_buf()),
+                "missing scanner root {expected:?} in {paths:?}"
+            );
+        }
+        assert_eq!(local.total(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_conversation_databases_counts_files_shared_across_roots_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let stable_db = home.join(".gemini/antigravity/conversations/shared.db");
+        fs::create_dir_all(stable_db.parent().unwrap()).unwrap();
+        fs::write(&stable_db, b"x").unwrap();
+        let insiders_dir = home.join(".gemini/antigravity-insiders/conversations");
+        fs::create_dir_all(&insiders_dir).unwrap();
+        std::os::unix::fs::symlink(&stable_db, insiders_dir.join("alias.db")).unwrap();
+
+        let local = local_conversation_databases_in(home, false);
+        assert_eq!(
+            local.total(),
+            1,
+            "shared file counted per root: {:?}",
+            local.dirs
+        );
+        assert_eq!(local.dirs.len(), 1);
+        assert_eq!(local.dirs[0].path, stable_db.parent().unwrap());
+    }
+
+    #[test]
+    #[serial]
+    fn local_conversation_databases_uses_scanner_t3_and_orca_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let t3_home = tempfile::tempdir().unwrap();
+        let t3_db = t3_home
+            .path()
+            .join("userdata/providers/antigravity/profile-a/antigravity-acp/conversations/t3.db");
+        fs::create_dir_all(t3_db.parent().unwrap()).unwrap();
+        fs::write(&t3_db, b"x").unwrap();
+        let orca_db = home
+            .join("Library/Application Support/orca/agy-sessions/agent-1/conversations/orca.db");
+        fs::create_dir_all(orca_db.parent().unwrap()).unwrap();
+        fs::write(&orca_db, b"x").unwrap();
+        let _t3_guard = EnvVarGuard::set(
+            "T3CODE_HOME",
+            t3_home.path().to_str().expect("temp paths are utf-8"),
+        );
+
+        let local = local_conversation_databases_in(home, true);
+        let paths: Vec<PathBuf> = local.dirs.iter().map(|dir| dir.path.clone()).collect();
+        assert!(
+            paths.contains(&t3_db.parent().unwrap().to_path_buf()),
+            "T3CODE_HOME provider root missing from status roots: {paths:?}"
+        );
+        assert!(
+            paths.contains(&orca_db.parent().unwrap().to_path_buf()),
+            "Orca agy-sessions root missing from status roots: {paths:?}"
+        );
+        assert_eq!(local.total(), 2);
     }
 
     #[test]
