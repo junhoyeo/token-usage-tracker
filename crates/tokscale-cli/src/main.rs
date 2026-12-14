@@ -7126,7 +7126,7 @@ fn submit_imported_graph(payload: &TsTokenContributionData) -> Result<()> {
     })?;
     eprintln!("{}", "\n  Submitting as imported history...".bright_black());
     let rt = tokio::runtime::Runtime::new()?;
-    post_submission(&rt, &auth_token, payload, SubmitMode::Interactive)
+    post_submission(&rt, &auth_token, payload, SubmitMode::Interactive, || true).map(|_| ())
 }
 
 /// Drop the rows of an imported graph that this machine's own scan also
@@ -7712,6 +7712,22 @@ fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand
     }
 }
 
+/// Keep the operation's original Factory authority only while it still
+/// matches the canonical local session. Once revoked, this invocation must
+/// never pick up a replacement or try to re-authorize subscription rows.
+fn recheck_factory_submission_scope(
+    captured: &mut Option<String>,
+    resolve_current: impl FnOnce() -> Option<String>,
+) -> bool {
+    if let Some(identity) = captured.as_deref() {
+        if resolve_current().as_deref() != Some(identity) {
+            *captured = None;
+            return false;
+        }
+    }
+    true
+}
+
 fn run_submit_command(
     clients: Option<Vec<String>>,
     since: Option<String>,
@@ -7912,17 +7928,15 @@ fn run_submit_command(
     let amp_full_history_safe = amp_sync
         .as_ref()
         .is_none_or(amp::AutoSyncAmpResult::allows_full_history);
-    let scan_scope =
-        submit_scan_scope(clients.as_deref(), full_history_scan, amp_full_history_safe);
     // The receivers freeze these clients without complete coverage, so a
     // date-bounded submit ships their whole snapshot rather than dropping it.
     // The same list the scan scope serializes as `fullHistoryClients` is
     // handed to the graph, so what the payload declares and what it ships
     // cannot diverge.
-    let full_history_clients: std::collections::BTreeSet<String> = scan_scope
-        .as_ref()
-        .map(|scope| scope.full_history_clients.iter().cloned().collect())
-        .unwrap_or_default();
+    let full_history_clients: std::collections::BTreeSet<String> =
+        submit_scan_scope(clients.as_deref(), full_history_scan, amp_full_history_safe)
+            .map(|scope| scope.full_history_clients.into_iter().collect())
+            .unwrap_or_default();
     if explicit_cursor_filter || explicit_warp_filter || explicit_hindsight_filter {
         let cursor_setup_warnings = setup_warnings_for_report(&report_home, &clients);
         emit_cursor_setup_warnings(&cursor_setup_warnings);
@@ -7969,7 +7983,7 @@ fn run_submit_command(
             }
         )
     };
-    let factory_session = if client_filter_includes_source(&clients, "factory-cloud") {
+    let mut factory_session = if client_filter_includes_source(&clients, "factory-cloud") {
         let mut inputs = factory_cloud::SyncInputs::load();
         if inputs.has_credentials() {
             println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
@@ -8005,121 +8019,153 @@ fn run_submit_command(
         format!("  Scanning local session data ({scan_scope_label})...").bright_black()
     );
 
-    let scan_started = std::time::Instant::now();
     let rt = Runtime::new()?;
-    let mut graph_result = rt
-        .block_on(async {
-            generate_submission_graph_v2_with_factory_session(
-                ReportOptions {
-                    home_dir: None,
-                    use_env_roots: true,
-                    clients,
-                    since,
-                    until,
-                    year,
-                    group_by: GroupBy::default(),
-                    worktree_rollup: tokscale_core::WorktreeRollup::default(),
-                    scanner_settings: tui::settings::load_scanner_settings(),
-                },
-                &full_history_clients,
-                factory_session.as_deref(),
-            )
-            .await
-        })
-        .map_err(|e| anyhow::anyhow!(e))?;
-    println!(
-        "{}",
-        format!("  Scanned in {:.1}s.", scan_started.elapsed().as_secs_f64()).bright_black()
-    );
-    if should_suggest_client_scope_tip(mode, explicit_client_filter, full_history_scan) {
+    let report_options = ReportOptions {
+        home_dir: None,
+        use_env_roots: true,
+        clients,
+        since,
+        until,
+        year,
+        group_by: GroupBy::default(),
+        worktree_rollup: tokscale_core::WorktreeRollup::default(),
+        scanner_settings: tui::settings::load_scanner_settings(),
+    };
+    let report_factory_scope_change = || {
+        eprintln!(
+            "{}",
+            "  Factory session changed or could not be verified; rescanning without Factory subscription usage."
+                .yellow()
+        );
+    };
+    loop {
+        let scan_started = std::time::Instant::now();
+        let graph_result = rt.block_on(generate_submission_graph_v2_with_factory_session(
+            report_options.clone(),
+            &full_history_clients,
+            factory_session.as_deref(),
+        ));
+        // A long sync or scan may have outlived this Droid account/org. Don't
+        // present or submit aggregates from it, even for a dry run.
+        if !recheck_factory_submission_scope(
+            &mut factory_session,
+            factory_cloud::verified_local_subscription_identity,
+        ) {
+            report_factory_scope_change();
+            continue;
+        }
+        let mut graph_result = graph_result.map_err(|e| anyhow::anyhow!(e))?;
         println!(
             "{}",
-            "  Tip: narrow the scan with `--client <id>` for a faster submit.".bright_black()
+            format!("  Scanned in {:.1}s.", scan_started.elapsed().as_secs_f64()).bright_black()
         );
+        if should_suggest_client_scope_tip(mode, explicit_client_filter, full_history_scan) {
+            println!(
+                "{}",
+                "  Tip: narrow the scan with `--client <id>` for a faster submit.".bright_black()
+            );
+        }
+
+        // Preserve local-calendar contributions here. The API validator owns the
+        // UTC+ timezone buffer; client-side UTC capping silently drops current-day
+        // usage for users east of UTC. See #318 and #360.
+        // Drop cost-only rows the server would reject (Cursor historical exports
+        // record per-request cost with empty token columns) and report what was
+        // left out, so a single legacy charge can't block the whole submission.
+        let excluded_rows = exclude_tokenless_cost_contributions(&mut graph_result);
+        report_excluded_tokenless_rows(&excluded_rows);
+        report_unpriced_submission_usage(&graph_result.unpriced_submission_usage);
+        // A declared parser generation is identity, not proof that every local
+        // source was read. Withhold full-history authority from any client whose
+        // discovered sources partly failed to open, so the receiver keeps its
+        // stored rows instead of treating a half-read history as the whole.
+        let incomplete_source_clients = incompletely_read_clients(&graph_result.source_reads);
+        report_incompletely_read_sources(&graph_result.source_reads);
+        let mut scan_scope = submit_scan_scope(
+            report_options.clients.as_deref(),
+            full_history_scan,
+            amp_full_history_safe,
+        );
+        if let Some(scope) = scan_scope.as_mut() {
+            withhold_coverage_for_clients(scope, &incomplete_source_clients);
+        }
+
+        println!("{}", "  Data to submit:".white());
+        println!(
+            "{}",
+            format!(
+                "    Date range: {} to {}",
+                graph_result.meta.date_range_start, graph_result.meta.date_range_end,
+            )
+            .bright_black()
+        );
+        if let Some(note) = full_history_note(
+            scan_scope.as_ref(),
+            full_history_scan,
+            &graph_result.summary.clients,
+        ) {
+            println!("{}", format!("    {note}").bright_black());
+        }
+        println!(
+            "{}",
+            format!("    Active days: {}", graph_result.summary.active_days).bright_black()
+        );
+        println!(
+            "{}",
+            format!(
+                "    Total tokens: {}",
+                format_tokens_with_commas(graph_result.summary.total_tokens)
+            )
+            .bright_black()
+        );
+        println!(
+            "{}",
+            format!(
+                "    Total cost: {}",
+                format_currency(graph_result.summary.total_cost)
+            )
+            .bright_black()
+        );
+        println!(
+            "{}",
+            format!("    Clients: {}", graph_result.summary.clients.join(", ")).bright_black()
+        );
+        println!(
+            "{}",
+            format!("    Models: {} models", graph_result.summary.models.len()).bright_black()
+        );
+        println!();
+
+        if graph_result.summary.total_tokens == 0 {
+            println!("{}", "  No usage data found to submit.\n".yellow());
+            return Ok(());
+        }
+
+        if dry_run {
+            println!("{}", "  Dry run - not submitting data.\n".yellow());
+            return Ok(());
+        }
+
+        let submit_device = device::resolve_submit_device()?;
+        let submit_payload =
+            to_ts_token_contribution_data(&graph_result, Some(&submit_device), scan_scope);
+        // Recheck after reqwest has serialized the request, just before it
+        // can send it. If the scope changed, rebuild and show corrected totals.
+        let sent = post_submission(&rt, &auth_token, &submit_payload, mode, || {
+            let allowed = recheck_factory_submission_scope(
+                &mut factory_session,
+                factory_cloud::verified_local_subscription_identity,
+            );
+            if allowed {
+                println!("{}", "  Submitting to server...".bright_black());
+            }
+            allowed
+        })?;
+        if sent {
+            break;
+        }
+        report_factory_scope_change();
     }
-
-    // Preserve local-calendar contributions here. The API validator owns the
-    // UTC+ timezone buffer; client-side UTC capping silently drops current-day
-    // usage for users east of UTC. See #318 and #360.
-    // Drop cost-only rows the server would reject (Cursor historical exports
-    // record per-request cost with empty token columns) and report what was
-    // left out, so a single legacy charge can't block the whole submission.
-    let excluded_rows = exclude_tokenless_cost_contributions(&mut graph_result);
-    report_excluded_tokenless_rows(&excluded_rows);
-    report_unpriced_submission_usage(&graph_result.unpriced_submission_usage);
-    // A declared parser generation is identity, not proof that every local
-    // source was read. Withhold full-history authority from any client whose
-    // discovered sources partly failed to open, so the receiver keeps its
-    // stored rows instead of treating a half-read history as the whole.
-    let incomplete_source_clients = incompletely_read_clients(&graph_result.source_reads);
-    report_incompletely_read_sources(&graph_result.source_reads);
-    let scan_scope = scan_scope.map(|mut scope| {
-        withhold_coverage_for_clients(&mut scope, &incomplete_source_clients);
-        scope
-    });
-
-    println!("{}", "  Data to submit:".white());
-    println!(
-        "{}",
-        format!(
-            "    Date range: {} to {}",
-            graph_result.meta.date_range_start, graph_result.meta.date_range_end,
-        )
-        .bright_black()
-    );
-    if let Some(note) = full_history_note(
-        scan_scope.as_ref(),
-        full_history_scan,
-        &graph_result.summary.clients,
-    ) {
-        println!("{}", format!("    {note}").bright_black());
-    }
-    println!(
-        "{}",
-        format!("    Active days: {}", graph_result.summary.active_days).bright_black()
-    );
-    println!(
-        "{}",
-        format!(
-            "    Total tokens: {}",
-            format_tokens_with_commas(graph_result.summary.total_tokens)
-        )
-        .bright_black()
-    );
-    println!(
-        "{}",
-        format!(
-            "    Total cost: {}",
-            format_currency(graph_result.summary.total_cost)
-        )
-        .bright_black()
-    );
-    println!(
-        "{}",
-        format!("    Clients: {}", graph_result.summary.clients.join(", ")).bright_black()
-    );
-    println!(
-        "{}",
-        format!("    Models: {} models", graph_result.summary.models.len()).bright_black()
-    );
-    println!();
-
-    if graph_result.summary.total_tokens == 0 {
-        println!("{}", "  No usage data found to submit.\n".yellow());
-        return Ok(());
-    }
-
-    if dry_run {
-        println!("{}", "  Dry run - not submitting data.\n".yellow());
-        return Ok(());
-    }
-
-    println!("{}", "  Submitting to server...".bright_black());
-
-    let submit_device = device::resolve_submit_device()?;
-    let submit_payload =
-        to_ts_token_contribution_data(&graph_result, Some(&submit_device), scan_scope);
-    post_submission(&rt, &auth_token, &submit_payload, mode)?;
 
     // Warm the TUI cache so the next `tokscale` launch is instant.
     // Detached subprocess so submit returns to the shell immediately on large
@@ -8138,20 +8184,20 @@ fn post_submission(
     auth_token: &auth::ApiTokenAuth,
     submit_payload: &TsTokenContributionData,
     mode: SubmitMode,
-) -> Result<()> {
+    ready_to_send: impl FnOnce() -> bool,
+) -> Result<bool> {
     use colored::Colorize;
 
     let api_url = auth::get_api_base_url();
-
-    let response = rt.block_on(async {
-        tokscale_core::http::client()
-            .post(format!("{}/api/submit", api_url))
-            .header("Content-Type", "application/json")
-            .header("Authorization", format!("Bearer {}", auth_token.token))
-            .json(submit_payload)
-            .send()
-            .await
-    });
+    let request = tokscale_core::http::client()
+        .post(format!("{}/api/submit", api_url))
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", auth_token.token))
+        .json(submit_payload);
+    if !ready_to_send() {
+        return Ok(false);
+    }
+    let response = rt.block_on(async { request.send().await });
 
     match response {
         Ok(resp) => {
@@ -8271,7 +8317,7 @@ fn post_submission(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn spawn_warm_tui_cache_detached() {
@@ -12343,6 +12389,70 @@ mod tests {
             Some(tokscale_core::ClientId::FactoryCloud)
         );
         assert!(!tokscale_core::ClientId::FactoryCloud.submit_default());
+    }
+
+    #[test]
+    fn factory_cloud_submit_recheck_never_adopts_a_replacement_scope() {
+        use tokscale_core::sessions::factory_cloud::{CLIENT_ID, SUBSCRIPTION_MODEL};
+
+        let initial = "user:owner:org:original";
+        let date = "2026-05-01";
+        let build_graph = |scope: Option<&str>| {
+            let mut rows = vec![client_contribution(
+                CLIENT_ID,
+                "claude-sonnet-4-5",
+                "anthropic",
+                15,
+                0.1,
+                1,
+            )];
+            if scope == Some(initial) {
+                rows.push(client_contribution(
+                    CLIENT_ID,
+                    SUBSCRIPTION_MODEL,
+                    CLIENT_ID,
+                    90,
+                    0.0,
+                    1,
+                ));
+            }
+            let tokens = rows.iter().map(|row| row.tokens.total()).sum();
+            graph_result_with_contributions(vec![day_with_clients(date, tokens, rows)])
+        };
+
+        let mut unchanged = Some(initial.to_owned());
+        assert!(recheck_factory_submission_scope(&mut unchanged, || Some(
+            initial.to_owned()
+        )));
+        assert_eq!(build_graph(unchanged.as_deref()).summary.total_tokens, 105);
+
+        for current in [
+            Some("user:owner:org:switched"),
+            Some("user:other:org:original"),
+            None,
+        ] {
+            let mut captured = Some(initial.to_owned());
+            let discarded = build_graph(captured.as_deref());
+            assert_eq!(discarded.summary.total_tokens, 105);
+            assert!(!recheck_factory_submission_scope(&mut captured, || current.map(str::to_owned)));
+            assert_eq!(captured, None);
+            let rebuilt = build_graph(captured.as_deref());
+            assert_eq!(rebuilt.summary.total_tokens, 15);
+            assert_eq!(rebuilt.contributions[0].clients.len(), 1);
+            assert_eq!(
+                rebuilt.contributions[0].clients[0].model_id,
+                "claude-sonnet-4-5"
+            );
+
+            // A signed-out/default/failed operation stays unscoped even if
+            // Droid later signs back in. It must not do another auth read.
+            assert!(recheck_factory_submission_scope(&mut captured, || panic!(
+                "must not look up"
+            )));
+        }
+        assert!(recheck_factory_submission_scope(&mut None, || panic!(
+            "must not look up"
+        )));
     }
 
     #[test]
