@@ -753,21 +753,29 @@ pub async fn resolve_user_token(factory_home: &Path) -> Result<Option<AuthV2>> {
     }
 }
 
-/// Resolve the already-selected canonical session without falling back to a
-/// recovery copy or a different account if Droid changes it during refresh.
+/// Reconfirm the selected canonical scope before using its token. Do not
+/// fall back to recovery data or a different account if Droid changes scope.
 pub(crate) async fn resolve_loaded_user_token(auth: &AuthV2) -> Result<AuthV2> {
+    let factory_home = auth
+        .blob_path
+        .parent()
+        .ok_or_else(|| anyhow!("blob path has no parent"))?;
+    let current_usable_session = || {
+        load_current_auth_v2(factory_home).filter(|current| {
+            current.has_same_scope(auth)
+                && current.token_matches_active_organization()
+                && !current.needs_refresh(now_secs())
+        })
+    };
     if !auth.needs_refresh(now_secs()) {
         if !auth.token_matches_active_organization() {
             return Err(anyhow!(
                 "Factory access token does not match the active organization"
             ));
         }
-        return Ok(auth.clone());
+        return current_usable_session()
+            .context("Factory session could not be verified before sync");
     }
-    let factory_home = auth
-        .blob_path
-        .parent()
-        .ok_or_else(|| anyhow!("blob path has no parent"))?;
     let refresh = async {
         let (access, refresh) = request_token_refresh(auth).await?;
         write_back(auth, &access, &refresh)
@@ -776,11 +784,7 @@ pub(crate) async fn resolve_loaded_user_token(auth: &AuthV2) -> Result<AuthV2> {
 
     // Reconfirm the canonical scope after the request, including when Droid
     // wins the race and a different refresh already wrote the current token.
-    if let Some(current) = load_current_auth_v2(factory_home).filter(|current| {
-        current.has_same_scope(auth)
-            && current.token_matches_active_organization()
-            && !current.needs_refresh(now_secs())
-    }) {
+    if let Some(current) = current_usable_session() {
         return Ok(current);
     }
     match refresh {
@@ -1194,6 +1198,48 @@ mod tests {
             );
             assert!(load_auth_v2_with_key_resolver(dir.path(), |_| Ok(key)).is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_loaded_user_token_rechecks_fresh_session_against_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let key = test_key();
+        std::fs::write(home.join("auth.v2.key"), B64.encode(key)).unwrap();
+        let canonical = home.join(AuthBackend::File.blob_name());
+        let write_scope = |user, org, token_org, expiry| {
+            let token = fake_jwt(expiry, user, token_org, "client");
+            let plaintext = serde_json::json!({
+                "access_token": &token,
+                "active_organization_id": org,
+            });
+            let blob = make_blob(&key, &serde_json::to_vec(&plaintext).unwrap(), [3; 16]);
+            std::fs::write(&canonical, blob).unwrap();
+            token
+        };
+        write_scope("user", "current-org", "current-org", i64::MAX - 1);
+        let captured = load_current_auth_v2(home).expect("verified synthetic startup session");
+        assert!(!captured.needs_refresh(now_secs()));
+
+        let current = write_scope("user", "current-org", "current-org", i64::MAX);
+        let reread = resolve_loaded_user_token(&captured)
+            .await
+            .expect("same verified scope");
+        assert_eq!(reread.access_token, current);
+
+        for (user, org, token_org, expiry) in [
+            ("other-user", "current-org", "current-org", i64::MAX),
+            ("user", "other-org", "other-org", i64::MAX),
+            ("user", "current-org", "other-org", i64::MAX),
+            ("user", "current-org", "current-org", 1),
+        ] {
+            write_scope(user, org, token_org, expiry);
+            assert!(resolve_loaded_user_token(&captured).await.is_err());
+        }
+        std::fs::write(&canonical, "invalid-canonical").unwrap();
+        assert!(resolve_loaded_user_token(&captured).await.is_err());
+        std::fs::remove_file(&canonical).unwrap();
+        assert!(resolve_loaded_user_token(&captured).await.is_err());
     }
 
     #[test]
