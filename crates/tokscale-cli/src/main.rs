@@ -7129,8 +7129,8 @@ fn submit_imported_graph(payload: &TsTokenContributionData) -> Result<()> {
     post_submission(&rt, &auth_token, payload, SubmitMode::Interactive)
 }
 
-/// Drop the (date, client) rows of an imported graph that this machine's own
-/// scan also reports, and return them. A device-less backfill is summed with
+/// Drop the rows of an imported graph that this machine's own scan also
+/// reports for the same date, client, and (for Factory Cloud) usage lane. A device-less backfill is summed with
 /// the scanned device, so an export of history that is still on disk (the
 /// usual `ccusage` case) would otherwise be counted twice. History submitted
 /// earlier whose files are gone can't be seen from here — including the days
@@ -7140,10 +7140,12 @@ fn drop_locally_scanned_usage(
     graph: &mut tokscale_core::GraphResultV2,
     imported_clients: &[String],
 ) -> Result<Vec<(String, String)>> {
-    use tokscale_core::{generate_source_graph_report_v2, GroupBy, ReportOptions};
+    use tokscale_core::{
+        generate_source_graph_report_v2_with_factory_session, GroupBy, ReportOptions,
+    };
 
-    // This scan only feeds overlap detection, which reads (date, client)
-    // identities and non-zero token flags — never costs — so the lenient local
+    // This scan only feeds overlap detection, which reads source identities
+    // and positive token flags — never costs — so the lenient local
     // report (optional pricing) is the right generator: a cold pricing cache
     // must not abort the whole import over a scan whose costs nobody reads.
     // The imported costs come from the export itself.
@@ -7152,21 +7154,29 @@ fn drop_locally_scanned_usage(
     // "does `tokscale submit` already report this row?", and submission reads
     // source messages alone. The local recovery overlay is never submitted, so
     // counting it as coverage would drop an imported row that nothing else ever
-    // uploads (#1364). This scan does not verify Factory subscription scope,
-    // so a subscription cache alone cannot establish overlap either.
+    // uploads (#1364). Read Factory's current scope without syncing it or
+    // refreshing credentials; a cached sidecar alone is not overlap evidence.
+    let factory_session = imported_clients
+        .iter()
+        .any(|client| client == tokscale_core::sessions::factory_cloud::CLIENT_ID)
+        .then(factory_cloud::verified_local_subscription_identity)
+        .flatten();
     let rt = tokio::runtime::Runtime::new()?;
     let local = rt
-        .block_on(generate_source_graph_report_v2(ReportOptions {
-            home_dir: None,
-            use_env_roots: true,
-            clients: Some(imported_clients.to_vec()),
-            since: Some(graph.meta.date_range_start.clone()),
-            until: Some(graph.meta.date_range_end.clone()),
-            year: None,
-            group_by: GroupBy::default(),
-            worktree_rollup: tokscale_core::WorktreeRollup::default(),
-            scanner_settings: tui::settings::load_scanner_settings(),
-        }))
+        .block_on(generate_source_graph_report_v2_with_factory_session(
+            ReportOptions {
+                home_dir: None,
+                use_env_roots: true,
+                clients: Some(imported_clients.to_vec()),
+                since: Some(graph.meta.date_range_start.clone()),
+                until: Some(graph.meta.date_range_end.clone()),
+                year: None,
+                group_by: GroupBy::default(),
+                worktree_rollup: tokscale_core::WorktreeRollup::default(),
+                scanner_settings: tui::settings::load_scanner_settings(),
+            },
+            factory_session.as_deref(),
+        ))
         .map_err(|e| anyhow::anyhow!(e))?;
     Ok(drop_overlapping_rows(graph, &local))
 }
@@ -7175,14 +7185,25 @@ fn drop_overlapping_rows(
     graph: &mut tokscale_core::GraphResultV2,
     local: &tokscale_core::GraphResultV2,
 ) -> Vec<(String, String)> {
-    let scanned: std::collections::HashSet<(&str, &str)> = local
+    fn is_factory_subscription(c: &tokscale_core::ClientContributionV2) -> bool {
+        use tokscale_core::sessions::factory_cloud::{CLIENT_ID, SUBSCRIPTION_MODEL};
+        c.client == CLIENT_ID && c.model_id == SUBSCRIPTION_MODEL
+    }
+
+    let scanned: std::collections::HashSet<_> = local
         .contributions
         .iter()
         .flat_map(|day| {
             day.clients
                 .iter()
                 .filter(|c| c.tokens.total() > 0)
-                .map(move |c| (day.date.as_str(), c.client.as_str()))
+                .map(move |c| {
+                    (
+                        day.date.as_str(),
+                        c.client.as_str(),
+                        is_factory_subscription(c),
+                    )
+                })
         })
         .collect();
 
@@ -7190,12 +7211,11 @@ fn drop_overlapping_rows(
     for day in graph.contributions.iter_mut() {
         let before = day.clients.len();
         day.clients.retain(|c| {
-            // Independently valid Factory Analytics on the same day does not
-            // prove that this machine submits the imported subscription row.
-            let factory_subscription = c.client == "factory-cloud"
-                && c.model_id == tokscale_core::sessions::factory_cloud::SUBSCRIPTION_MODEL;
-            let overlaps =
-                !factory_subscription && scanned.contains(&(day.date.as_str(), c.client.as_str()));
+            let overlaps = scanned.contains(&(
+                day.date.as_str(),
+                c.client.as_str(),
+                is_factory_subscription(c),
+            ));
             if overlaps
                 && !dropped
                     .iter()
@@ -11066,36 +11086,62 @@ mod tests {
     }
 
     #[test]
-    fn import_overlap_does_not_use_factory_analytics_to_drop_subscription() {
+    fn import_overlap_requires_matching_factory_lane_and_positive_local_tokens() {
         use tokscale_core::sessions::factory_cloud::{CLIENT_ID, SUBSCRIPTION_MODEL};
 
         let date = "2026-05-01";
-        let local = graph_result_with_contributions(vec![daily_contribution(
-            date,
-            12,
-            0.5,
-            CLIENT_ID,
-            "claude-sonnet-4-5",
-        )]);
-        let subscription =
-            client_contribution(CLIENT_ID, SUBSCRIPTION_MODEL, CLIENT_ID, 90, 0.0, 1);
-        let analytics = client_contribution(CLIENT_ID, "gpt-5.5", "openai", 40, 0.5, 1);
-        let mut imported = graph_result_with_contributions(vec![day_with_clients(
-            date,
-            130,
-            vec![subscription, analytics],
-        )]);
+        for (local_day, retained_model, retained_tokens) in [
+            (
+                daily_contribution(date, 12, 0.5, CLIENT_ID, "claude-sonnet-4-5"),
+                SUBSCRIPTION_MODEL,
+                90,
+            ),
+            (
+                daily_contribution(date, 90, 0.0, CLIENT_ID, SUBSCRIPTION_MODEL),
+                "gpt-5.5",
+                40,
+            ),
+        ] {
+            let subscription =
+                client_contribution(CLIENT_ID, SUBSCRIPTION_MODEL, CLIENT_ID, 90, 0.0, 1);
+            let analytics = client_contribution(CLIENT_ID, "gpt-5.5", "openai", 40, 0.5, 1);
+            let mut imported = graph_result_with_contributions(vec![day_with_clients(
+                date,
+                130,
+                vec![subscription, analytics],
+            )]);
+            let local = graph_result_with_contributions(vec![local_day]);
 
-        assert_eq!(
-            drop_overlapping_rows(&mut imported, &local),
-            vec![(date.to_string(), CLIENT_ID.to_string())],
-        );
+            assert_eq!(
+                drop_overlapping_rows(&mut imported, &local),
+                vec![(date.to_string(), CLIENT_ID.to_string())],
+            );
+            assert_eq!(imported.summary.total_tokens, retained_tokens);
+            assert_eq!(imported.contributions[0].clients.len(), 1);
+            assert_eq!(
+                imported.contributions[0].clients[0].model_id,
+                retained_model
+            );
+        }
+
+        let mut imported = graph_result_with_contributions(vec![daily_contribution(
+            date,
+            90,
+            0.0,
+            CLIENT_ID,
+            SUBSCRIPTION_MODEL,
+        )]);
+        let no_subscription = graph_result_with_contributions(vec![]);
+        assert!(drop_overlapping_rows(&mut imported, &no_subscription).is_empty());
+        let zero_subscription = graph_result_with_contributions(vec![daily_contribution(
+            date,
+            0,
+            0.0,
+            CLIENT_ID,
+            SUBSCRIPTION_MODEL,
+        )]);
+        assert!(drop_overlapping_rows(&mut imported, &zero_subscription).is_empty());
         assert_eq!(imported.summary.total_tokens, 90);
-        assert_eq!(imported.contributions[0].clients.len(), 1);
-        assert_eq!(
-            imported.contributions[0].clients[0].model_id,
-            SUBSCRIPTION_MODEL
-        );
     }
 
     /// F1: tokenless-cost exclusion can empty every client of a day. The

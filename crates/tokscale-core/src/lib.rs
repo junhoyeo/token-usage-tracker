@@ -7850,13 +7850,23 @@ async fn generate_local_graph_report_v2_in_scope(
 pub async fn generate_source_graph_report_v2(
     options: ReportOptions,
 ) -> Result<GraphResultV2, String> {
+    generate_source_graph_report_v2_with_factory_session(options, None).await
+}
+
+/// Source-only graph with the caller's verified Droid session. The recovery
+/// overlay is never applied, and a missing session grants no subscription scope.
+#[doc(hidden)]
+pub async fn generate_source_graph_report_v2_with_factory_session(
+    options: ReportOptions,
+    verified_factory_session: Option<&str>,
+) -> Result<GraphResultV2, String> {
     let pricing = load_pricing_for_local_parse().await;
     generate_graph_with_loaded_pricing(
         options,
         pricing.as_deref(),
         GraphPricingRequirement::LenientSourceOnly,
         None,
-        FactorySubscriptionScope::Verified(None),
+        FactorySubscriptionScope::Verified(verified_factory_session),
     )
     .await
 }
@@ -29201,6 +29211,8 @@ mod tests {
         };
         let submit = |session| scoped_graph(GraphPricingRequirement::Submission, session);
         let local_graph = |session| scoped_graph(GraphPricingRequirement::Lenient, session);
+        let source_graph =
+            |session| scoped_graph(GraphPricingRequirement::LenientSourceOnly, session);
         let submitted_analytics = (
             ClientId::FactoryCloud.as_str().to_owned(),
             analytics.0.clone(),
@@ -29210,14 +29222,12 @@ mod tests {
         // the cache, but cannot authorize those rows for public submission.
         assert_eq!(submit(None), vec![submitted_analytics.clone()]);
         assert_eq!(local_graph(None), vec![submitted_analytics.clone()]);
-        assert_eq!(
-            scoped_graph(GraphPricingRequirement::LenientSourceOnly, None),
-            vec![submitted_analytics.clone()],
-        );
+        assert_eq!(source_graph(None), vec![submitted_analytics.clone()]);
         // An org/account switch followed by a failed sync leaves both files
         // untouched. The in-memory identity, not that sidecar, wins.
         for other in ["user:test-user:org:org-2", "user:another-user:org:org-1"] {
             assert_eq!(submit(Some(other)), vec![submitted_analytics.clone()]);
+            assert_eq!(source_graph(Some(other)), vec![submitted_analytics.clone()]);
         }
         let submitted_subscription = (
             ClientId::FactoryCloud.as_str().to_owned(),
@@ -29234,6 +29244,7 @@ mod tests {
         // report overwrote the sidecar or the operation could not update it.
         assert_eq!(submit(Some(original_session)), both);
         assert_eq!(local_graph(Some(original_session)), both);
+        assert_eq!(source_graph(Some(original_session)), both);
         write_active_session(original_session);
         write_credentials("synthetic-replacement-key");
         let after_key_switch = report();
