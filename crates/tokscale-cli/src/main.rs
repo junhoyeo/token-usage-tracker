@@ -5122,14 +5122,19 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                 });
             }
             if client == ClientId::Grok {
+                let canonical_or_self =
+                    |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let mut seen_grok_paths = std::collections::HashSet::new();
+                seen_grok_paths.insert(canonical_or_self(Path::new(&sessions_path)));
                 if let Some(grok_home) = Path::new(&sessions_path).parent() {
                     let agent_host_sessions = grok_home.join("agent-host").join("sessions");
+                    seen_grok_paths.insert(canonical_or_self(&agent_host_sessions));
                     additional_paths.push(AdditionalPath {
                         path: agent_host_sessions.to_string_lossy().to_string(),
-                        exists: agent_host_sessions.exists(),
+                        exists: agent_host_sessions.is_dir(),
                     });
                 }
-                let extra_grok_roots = settings_extra_dirs
+                let extra_grok_roots: Vec<std::path::PathBuf> = settings_extra_dirs
                     .iter()
                     .filter(|(c, _)| *c == ClientId::Grok)
                     .map(|(_, path)| path.clone())
@@ -5138,33 +5143,28 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                             .iter()
                             .filter(|(c, _)| *c == ClientId::Grok)
                             .map(|(_, path)| std::path::PathBuf::from(path)),
-                    );
-                for root in extra_grok_roots {
-                    let is_legacy_sessions = root
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("sessions"))
-                        && !root
-                            .parent()
-                            .and_then(Path::file_name)
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case("agent-host"));
-                    let candidate = if is_legacy_sessions {
-                        root.parent()
-                            .map(|home| home.join("agent-host").join("sessions"))
-                    } else {
-                        Some(root.join("agent-host").join("sessions"))
-                    };
-                    if let Some(candidate) = candidate.filter(|p| p.exists()) {
-                        let path_str = candidate.to_string_lossy().to_string();
-                        if path_str != sessions_path
-                            && !additional_paths.iter().any(|p| p.path == path_str)
-                        {
-                            additional_paths.push(AdditionalPath {
-                                path: path_str,
-                                exists: true,
-                            });
-                        }
+                    )
+                    .collect();
+                for root in &extra_grok_roots {
+                    seen_grok_paths.insert(canonical_or_self(root));
+                }
+                for root in &extra_grok_roots {
+                    let grok_home = tokscale_core::scanner::grok_home_from_scan_root(root);
+                    let candidate = grok_home.join("agent-host").join("sessions");
+                    if !candidate.is_dir() {
+                        continue;
+                    }
+                    let canonical_candidate = canonical_or_self(&candidate);
+                    if !tokscale_core::scanner::grok_extra_root_scans_agent_host_sessions(
+                        root, &grok_home,
+                    ) {
+                        continue;
+                    }
+                    if seen_grok_paths.insert(canonical_candidate) {
+                        additional_paths.push(AdditionalPath {
+                            path: candidate.to_string_lossy().to_string(),
+                            exists: true,
+                        });
                     }
                 }
             }

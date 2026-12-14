@@ -12023,8 +12023,49 @@ mod tests {
             br#"{"workspacePaths":["/tmp/agent-host"]}"#,
         )
         .unwrap();
-        let changed_agent_host = SourceFingerprint::from_grok_path(&unified_path).unwrap();
-        assert_ne!(changed_tree, changed_agent_host);
+        let Some(FingerprintStatus::Changed(changed_agent_host)) =
+            SourceFingerprint::check_grok_path_samples_only(&unified_path, Some(&changed_tree))
+        else {
+            panic!("agent-host meta.json creation must invalidate unified.jsonl");
+        };
+
+        // Atomic writes to usage.json inside agent-host/sessions/<id>/ must NOT
+        // spuriously invalidate unified.jsonl (which only reads meta.json & grok-session-model).
+        let tmp_usage = agent_host_dir.join("usage.json.tmp");
+        std::fs::write(
+            &tmp_usage,
+            br#"{"sessionId":"session-3","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+        std::fs::rename(&tmp_usage, agent_host_dir.join("usage.json")).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(
+                &unified_path,
+                Some(&changed_agent_host),
+            ),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        // Writing grok-session-model must invalidate unified.jsonl, even when legacy
+        // `.grok/sessions` does not exist.
+        let no_legacy_dir = TempDir::new().unwrap();
+        let no_legacy_logs = no_legacy_dir.path().join(".grok/logs");
+        let no_legacy_ah = no_legacy_dir
+            .path()
+            .join(".grok/agent-host/sessions/only-ah");
+        std::fs::create_dir_all(&no_legacy_logs).unwrap();
+        std::fs::create_dir_all(&no_legacy_ah).unwrap();
+        let no_legacy_unified = no_legacy_logs.join("unified.jsonl");
+        std::fs::write(&no_legacy_unified, b"{}\n").unwrap();
+        let base_no_legacy = SourceFingerprint::from_grok_path(&no_legacy_unified).unwrap();
+        std::fs::write(no_legacy_ah.join("grok-session-model"), b"grok-4.7\n").unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(
+                &no_legacy_unified,
+                Some(&base_no_legacy),
+            ),
+            Some(FingerprintStatus::Changed(_))
+        ));
     }
 
     #[test]
@@ -12040,21 +12081,30 @@ mod tests {
         .unwrap();
 
         let base = SourceFingerprint::from_grok_path(&usage_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base)),
+            Some(FingerprintStatus::Unchanged)
+        ));
 
-        std::fs::write(
-            session_dir.join("meta.json"),
-            br#"{"workspacePaths":["/tmp/project-a"]}"#,
-        )
-        .unwrap();
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(&meta_path, br#"{"workspacePaths":["/tmp/project-a"]}"#).unwrap();
         let Some(FingerprintStatus::Changed(with_meta)) =
             SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base))
         else {
             panic!("meta.json creation must invalidate usage.json cache entry");
         };
 
-        std::fs::write(session_dir.join("grok-session-model"), b"grok-4.7\n").unwrap();
+        let model_path = session_dir.join("grok-session-model");
+        std::fs::write(&model_path, b"grok-4.7\n").unwrap();
+        let Some(FingerprintStatus::Changed(with_model)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_meta))
+        else {
+            panic!("grok-session-model creation must invalidate usage.json cache entry");
+        };
+
+        std::fs::remove_file(&model_path).unwrap();
         assert!(matches!(
-            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_meta)),
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_model)),
             Some(FingerprintStatus::Changed(_))
         ));
     }
