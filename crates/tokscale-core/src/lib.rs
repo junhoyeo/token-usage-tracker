@@ -1388,6 +1388,10 @@ trait MessageSink {
         false
     }
 
+    fn factory_subscription_scope(&self) -> sessions::factory_cloud::SubscriptionScope<'_> {
+        sessions::factory_cloud::SubscriptionScope::LocalSidecar
+    }
+
     fn accept_with_estimate_source(
         &mut self,
         message: UnifiedMessage,
@@ -4321,7 +4325,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // scope can change without modifying usage.json.
     let mut factory_cloud_seen = HashSet::new();
     for path in scan_result.get(ClientId::FactoryCloud) {
-        let mut messages = sessions::factory_cloud::parse_factory_cloud_file(path);
+        let mut messages = sessions::factory_cloud::parse_factory_cloud_file_with_scope(
+            path,
+            sink.factory_subscription_scope(),
+        );
         apply_pricing_to_messages(&mut messages, pricing);
         machine_labeler.label_messages(path, &mut messages);
         all_messages.extend(
@@ -7077,6 +7084,7 @@ async fn generate_graph_with_loaded_pricing(
     pricing: Option<&pricing::PricingService>,
     pricing_requirement: GraphPricingRequirement,
     date_filter_exempt_clients: Option<&BTreeSet<String>>,
+    verified_factory_session: Option<&str>,
 ) -> Result<GraphResultV2, String> {
     let start = Instant::now();
     let captured_pricing = pricing.map(pricing::PricingService::with_cost_provenance_capture);
@@ -7106,6 +7114,7 @@ async fn generate_graph_with_loaded_pricing(
         pricing,
         pricing_requirement,
     );
+    sink.verified_factory_session = verified_factory_session;
     let parse_outcome = if matches!(pricing_requirement, GraphPricingRequirement::Lenient)
         && recovery::applicable(&home_dir)
     {
@@ -7180,6 +7189,7 @@ struct GraphSink<'a> {
     date_filter_exempt_clients: Option<&'a BTreeSet<String>>,
     pricing: Option<&'a pricing::PricingService>,
     requirement: GraphPricingRequirement,
+    verified_factory_session: Option<&'a str>,
     buffer: Vec<(UnifiedMessage, Option<EstimateSource>)>,
     daily: aggregator::DailyFoldV2,
     interner: sessionize::SpanInterner,
@@ -7204,6 +7214,7 @@ impl<'a> GraphSink<'a> {
             date_filter_exempt_clients,
             pricing,
             requirement,
+            verified_factory_session: None,
             buffer: Vec::new(),
             daily: aggregator::DailyFoldV2::default(),
             interner: sessionize::SpanInterner::default(),
@@ -7348,6 +7359,16 @@ impl<'a> GraphSink<'a> {
 }
 
 impl MessageSink for GraphSink<'_> {
+    fn factory_subscription_scope(&self) -> sessions::factory_cloud::SubscriptionScope<'_> {
+        use sessions::factory_cloud::SubscriptionScope;
+        match self.requirement {
+            GraphPricingRequirement::Submission => {
+                SubscriptionScope::Verified(self.verified_factory_session)
+            }
+            _ => SubscriptionScope::LocalSidecar,
+        }
+    }
+
     fn uses_observed_zed_usage(&self) -> bool {
         matches!(self.requirement, GraphPricingRequirement::Lenient)
     }
@@ -7642,6 +7663,7 @@ pub async fn generate_graph_v2(options: ReportOptions) -> Result<GraphResultV2, 
         Some(&pricing),
         GraphPricingRequirement::Lenient,
         None,
+        None,
     )
     .await
 }
@@ -7657,12 +7679,25 @@ pub async fn generate_submission_graph_v2(
     options: ReportOptions,
     full_history_clients: &BTreeSet<String>,
 ) -> Result<GraphResultV2, String> {
+    generate_submission_graph_v2_with_factory_session(options, full_history_clients, None).await
+}
+
+/// Build the public graph with a Droid user/org identity verified for this
+/// invocation. The caller must resolve the identity from the current Droid
+/// session, not from a usage cache or its sidecar. `None` excludes only the
+/// Factory subscription lane; analytics retains its own credential checks.
+pub async fn generate_submission_graph_v2_with_factory_session(
+    options: ReportOptions,
+    full_history_clients: &BTreeSet<String>,
+    verified_factory_session: Option<&str>,
+) -> Result<GraphResultV2, String> {
     let pricing = pricing::PricingService::get_or_init().await?;
     generate_graph_with_loaded_pricing(
         options,
         Some(&pricing),
         GraphPricingRequirement::Submission,
         Some(full_history_clients),
+        verified_factory_session,
     )
     .await
 }
@@ -7676,6 +7711,7 @@ pub async fn generate_local_graph_report_v2(
         options,
         pricing.as_deref(),
         GraphPricingRequirement::Lenient,
+        None,
         None,
     )
     .await
@@ -7699,6 +7735,7 @@ pub async fn generate_source_graph_report_v2(
         options,
         pricing.as_deref(),
         GraphPricingRequirement::LenientSourceOnly,
+        None,
         None,
     )
     .await
@@ -27007,6 +27044,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -27025,6 +27063,7 @@ mod tests {
                     options(),
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
+                    None,
                     None,
                 )
                 .await
@@ -27813,6 +27852,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     Some(&clients),
+                    None,
                 )
             };
 
@@ -28904,7 +28944,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn factory_cloud_reports_recheck_both_scopes_without_resyncing() {
+    fn factory_cloud_reports_and_submit_recheck_both_scopes_without_resyncing() {
         use sessions::factory_cloud::{credentials_identity, FactoryCloudCredentials};
 
         let cache_home = tempfile::tempdir().unwrap();
@@ -28977,12 +29017,72 @@ mod tests {
         let subscription = ("factory-subscription".to_owned(), 90);
         assert_eq!(report(), vec![analytics.clone(), subscription.clone()]);
 
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "claude-opus-4-5".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(0.000001),
+                    output_cost_per_token: Some(0.000002),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let submit = |verified_factory_session: Option<&str>| {
+            let graph = runtime
+                .block_on(generate_graph_with_loaded_pricing(
+                    ReportOptions {
+                        home_dir: Some(home.to_owned()),
+                        use_env_roots: false,
+                        clients: Some(vec![ClientId::FactoryCloud.as_str().to_owned()]),
+                        ..Default::default()
+                    },
+                    Some(&pricing),
+                    GraphPricingRequirement::Submission,
+                    None,
+                    verified_factory_session,
+                ))
+                .unwrap();
+            let mut rows = graph
+                .contributions
+                .into_iter()
+                .flat_map(|day| day.clients)
+                .map(|row| (row.client, row.model_id, row.tokens.total()))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        let submitted_analytics = (
+            ClientId::FactoryCloud.as_str().to_owned(),
+            analytics.0.clone(),
+            15,
+        );
+        // Logout/unverifiable scope: a leftover active-identity still matches
+        // the cache, but cannot authorize those rows for public submission.
+        assert_eq!(submit(None), vec![submitted_analytics.clone()]);
+        // An org/account switch followed by a failed sync leaves both files
+        // untouched. The in-memory identity, not that sidecar, wins.
+        for other in ["user:test-user:org:org-2", "user:another-user:org:org-1"] {
+            assert_eq!(submit(Some(other)), vec![submitted_analytics.clone()]);
+        }
+        let submitted_subscription = (
+            ClientId::FactoryCloud.as_str().to_owned(),
+            subscription.0.clone(),
+            90,
+        );
+        let both = vec![submitted_analytics, submitted_subscription.clone()];
+        assert_eq!(submit(Some(original_session)), both);
+
         // No sync or usage.json rewrite occurs between these report loads.
         write_active_session("user:test-user:org:org-2");
         let after_org_switch = report();
+        // The same verified session can read its cache even if a concurrent
+        // report overwrote the sidecar or the operation could not update it.
+        assert_eq!(submit(Some(original_session)), both);
         write_active_session(original_session);
         write_credentials("synthetic-replacement-key");
         let after_key_switch = report();
+        assert_eq!(submit(Some(original_session)), vec![submitted_subscription]);
 
         assert_eq!(
             (after_org_switch, after_key_switch),
@@ -29013,6 +29113,7 @@ mod tests {
                     },
                     Some(&pricing),
                     requirement,
+                    None,
                     None,
                 ))
                 .unwrap()
@@ -29086,6 +29187,7 @@ mod tests {
                 },
                 None,
                 GraphPricingRequirement::Lenient,
+                None,
                 None,
             ))
             .unwrap();
@@ -32408,6 +32510,7 @@ mod tests {
                     Some(&pricing),
                     requirement,
                     None,
+                    None,
                 ))
                 .unwrap();
             let mut totals = Totals::new();
@@ -32717,6 +32820,7 @@ mod tests {
                     },
                     Some(&pricing),
                     GraphPricingRequirement::Submission,
+                    None,
                     None,
                 ))
                 .unwrap();

@@ -174,24 +174,50 @@ fn load_credentials() -> Option<(FactoryCloudCredentials, &'static str)> {
     tokscale_core::sessions::factory_cloud::load_credentials(&get_factory_cloud_cache_dir())
 }
 
-/// True when either sync source is available: the Enterprise analytics API
-/// key or a decryptable Droid user session.
-pub fn has_credentials() -> bool {
-    if load_credentials().is_some() {
-        return true;
+/// The credentials and selected Droid session observed for this invocation.
+/// A failed or skipped sync cannot make the durable sidecar authoritative.
+pub(crate) struct SyncInputs {
+    analytics: Option<FactoryCloudCredentials>,
+    user_auth: Option<crate::factory_auth::AuthV2>,
+}
+
+impl SyncInputs {
+    pub(crate) fn load() -> Self {
+        let user_auth = crate::factory_auth::factory_home_dir()
+            .and_then(|home| crate::factory_auth::load_current_auth_v2(&home));
+        Self {
+            analytics: load_credentials().map(|(credentials, _)| credentials),
+            user_auth,
+        }
     }
-    crate::factory_auth::factory_home_dir()
-        .and_then(|home| crate::factory_auth::load_auth_v2(&home))
-        .is_some()
-}
 
-pub fn has_usage_cache() -> bool {
-    usage_path().is_file()
-}
+    pub(crate) fn has_credentials(&self) -> bool {
+        self.analytics.is_some() || self.user_auth.is_some()
+    }
 
-pub fn has_reportable_usage_cache() -> bool {
-    has_usage_cache()
-        && tokscale_core::sessions::factory_cloud::usage_cache_is_eligible(&usage_path())
+    pub(crate) fn verified_subscription_identity(&self) -> Option<String> {
+        self.user_auth
+            .as_ref()
+            .filter(|auth| auth.token_matches_active_organization())
+            .and_then(session_identity)
+    }
+
+    pub(crate) fn has_reportable_usage_cache(&self) -> bool {
+        let path = usage_path();
+        path.is_file()
+            && tokscale_core::sessions::factory_cloud::usage_cache_is_eligible_for_session(
+                &path,
+                self.verified_subscription_identity().as_deref(),
+            )
+    }
+
+    fn cache_identity(&self, subscription: Option<&str>) -> String {
+        self.analytics
+            .as_ref()
+            .map(credentials_identity)
+            .or_else(|| subscription.map(str::to_owned))
+            .unwrap_or_else(|| "unscoped".to_string())
+    }
 }
 
 fn load_usage_cache() -> Option<FactoryCloudUsageCache> {
@@ -546,78 +572,77 @@ async fn fetch_analytics_rows(
     fetch_rows(client, &credentials.api_key, start, end).await
 }
 
-/// Identity of a Droid session: `user:<id>`, plus `:org:<org>` when an
-/// organization is active. Usage endpoints are organization-scoped, so the
-/// org belongs in the identity: switching the active org must not mix the
-/// previous org's consumption rows into reports.
-fn session_identity(auth: &crate::factory_auth::AuthV2) -> String {
-    let user = auth.user_id.as_deref().unwrap_or("unknown");
-    match auth
-        .organization_id
-        .as_deref()
-        .filter(|org| !org.is_empty())
-    {
-        Some(org) => format!("user:{user}:org:{org}"),
-        None => format!("user:{user}"),
+/// Usage endpoints are organization-scoped. A missing or ambiguous subject
+/// must not collapse multiple users into an overlapping cache identity.
+fn session_identity(auth: &crate::factory_auth::AuthV2) -> Option<String> {
+    fn valid_id(id: &str) -> bool {
+        !id.is_empty() && !id.contains(':') && !id.contains(char::is_whitespace)
+    }
+
+    let user = auth.user_id.as_deref()?;
+    if user == "unknown" || !valid_id(user) {
+        return None;
+    }
+    match auth.organization_id.as_deref() {
+        Some(org) if valid_id(org) => Some(format!("user:{user}:org:{org}")),
+        Some(_) => None,
+        None => Some(format!("user:{user}")),
     }
 }
 
-/// Identity scoping the cache's analytics rows. Analytics-key users keep the
-/// long-standing key fingerprint so existing caches stay valid; session-only
-/// users (the common non-Enterprise case) are scoped by their Factory user id.
-fn cache_identity(
-    analytics: Option<&FactoryCloudCredentials>,
-    user_auth: Option<&crate::factory_auth::AuthV2>,
-) -> String {
-    match (analytics, user_auth) {
-        (Some(credentials), _) => credentials_identity(credentials),
-        (None, Some(auth)) => session_identity(auth),
-        (None, None) => "unscoped".to_string(),
-    }
-}
-
-/// Persist the active SESSION identity next to the cache so tokscale-core —
-/// which cannot decrypt auth.v2 itself — can refuse to aggregate subscription
-/// rows that belong to a different Factory user or organization. The file is
-/// rewritten on every report: an empty file means no Factory session is
-/// active at all. The analytics fingerprint is never written here; analytics
-/// rows are scoped by the credentials comparison and need no sidecar.
-fn write_active_identity_sidecar() {
+/// Local reports use this best-effort hint. Submission uses `SyncInputs`
+/// directly so an immutable or concurrently rewritten sidecar cannot admit
+/// rows from a different session.
+fn write_active_identity_sidecar(identity: Option<&str>) {
     let cache_dir = get_factory_cloud_cache_dir();
     if !cache_dir.exists() {
         return;
     }
-    let identity = crate::factory_auth::factory_home_dir()
-        .and_then(|home| crate::factory_auth::load_auth_v2(&home))
-        .map(|auth| session_identity(&auth))
-        .unwrap_or_default();
-    // Fail closed: when the write cannot complete — most critically during
-    // logout or an account switch — a stale sidecar must not survive, or the
-    // core would keep accepting the previous session's rows. An absent
-    // sidecar rejects session-scoped rows instead.
+    let sidecar = cache_dir.join("active-identity");
     if crate::commands::usage::helpers::atomic_write_secret(
-        &cache_dir.join("active-identity"),
-        identity.as_bytes(),
+        &sidecar,
+        identity.unwrap_or_default().as_bytes(),
     )
     .is_err()
     {
-        let _ = fs::remove_file(cache_dir.join("active-identity"));
+        let _ = fs::remove_file(sidecar);
     }
 }
 
-pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
-    let analytics = load_credentials();
-    let mut session_error: Option<String> = None;
-    let user_auth = match crate::factory_auth::factory_home_dir() {
-        Some(home) => match crate::factory_auth::resolve_user_token(&home).await {
-            Ok(auth) => auth,
-            Err(error) => {
-                session_error = Some(format!("{error:#}"));
-                None
+pub(crate) async fn sync_factory_cloud_cache(
+    full: bool,
+    inputs: &mut SyncInputs,
+) -> SyncFactoryCloudResult {
+    let result = sync_factory_cloud_from_inputs(full, inputs).await;
+    // Also covers a standalone sync that created the cache or a failed sync
+    // after Droid sign-out or an account change.
+    write_active_identity_sidecar(inputs.verified_subscription_identity().as_deref());
+    result
+}
+
+async fn sync_factory_cloud_from_inputs(
+    full: bool,
+    inputs: &mut SyncInputs,
+) -> SyncFactoryCloudResult {
+    let mut session_error = None;
+    if let Some(auth) = inputs.user_auth.take() {
+        let identity = session_identity(&auth);
+        match crate::factory_auth::resolve_loaded_user_token(&auth).await {
+            Ok(resolved)
+                if identity.is_some()
+                    && identity == session_identity(&resolved)
+                    && resolved.token_matches_active_organization() =>
+            {
+                inputs.user_auth = Some(resolved);
             }
-        },
-        None => None,
-    };
+            Ok(_) => {
+                session_error = Some("could not verify the selected Droid session".to_string())
+            }
+            Err(error) => session_error = Some(format!("{error:#}")),
+        }
+    }
+    let analytics = inputs.analytics.as_ref();
+    let user_auth = inputs.user_auth.as_ref();
 
     if analytics.is_none() && user_auth.is_none() {
         let error = match session_error {
@@ -639,10 +664,8 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
 
     let end = chrono::Utc::now().date_naive();
     let start = sync_window_start(full, end);
-    let identity = cache_identity(
-        analytics.as_ref().map(|(credentials, _)| credentials),
-        user_auth.as_ref(),
-    );
+    let subscription_identity = inputs.verified_subscription_identity();
+    let identity = inputs.cache_identity(subscription_identity.as_deref());
 
     let client = match http_client() {
         Ok(client) => client,
@@ -670,7 +693,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
         errors.push(format!("session: {error}"));
     }
     let mut analytics_rows: Option<Vec<Value>> = None;
-    if let Some((credentials, _)) = &analytics {
+    if let Some(credentials) = analytics {
         match fetch_analytics_rows(&client, credentials, start, end).await {
             Ok(rows) => analytics_rows = Some(rows),
             Err(error) => errors.push(format!("analytics: {error:#}")),
@@ -683,7 +706,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     // history it cannot re-fetch.
     let subscription_start = end - Duration::days(REFRESH_WINDOW_DAYS);
     let mut subscription_rows = None;
-    if let Some(auth) = &user_auth {
+    if let (Some(auth), Some(subscription_identity)) = (user_auth, subscription_identity) {
         match fetch_subscription_rows(&client, &auth.access_token, subscription_start, end).await {
             Ok((rows, failed_days)) => {
                 if !failed_days.is_empty() {
@@ -701,7 +724,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
                         failed_days.len()
                     ));
                 }
-                subscription_rows = Some((session_identity(auth), rows));
+                subscription_rows = Some((subscription_identity, rows));
             }
             Err(error) => errors.push(format!("subscription: {error:#}")),
         }
@@ -729,8 +752,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             start,
         );
         let user_ids = analytics
-            .as_ref()
-            .map(|(credentials, _)| credentials.user_ids.clone())
+            .map(|credentials| credentials.user_ids.clone())
             .unwrap_or_default();
         let cache = FactoryCloudUsageCache {
             version: 1,
@@ -758,12 +780,6 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     }
 
     clear_sync_failure();
-    // A standalone `factory-cloud sync` can be what creates the cache dir, in
-    // which case no report-time sidecar write has ever landed in it; the rows
-    // just stamped with the session identity must not sit unreadable until
-    // the next report. Reports rewrite the sidecar first either way, so this
-    // only ever repeats the same content.
-    write_active_identity_sidecar();
     let final_cache = load_usage_cache();
     let rows = final_cache
         .as_ref()
@@ -803,27 +819,22 @@ pub fn sync_failure_warning(error: &str, had_cache: bool) -> String {
 }
 
 pub fn auto_sync_for_local_report() -> Option<String> {
-    // The sidecar must be refreshed before every gate: logging out of Droid
-    // makes `has_credentials` false, and the core parser still has to learn
-    // that the previously active session is gone.
-    write_active_identity_sidecar();
-    if tokscale_core::network::is_offline() || !has_credentials() {
+    // Resolve local scope before offline, credential, freshness and cooldown
+    // gates. Those gates cannot make a signed-out session's old rows current.
+    let mut inputs = SyncInputs::load();
+    let subscription = inputs.verified_subscription_identity();
+    write_active_identity_sidecar(subscription.as_deref());
+    if tokscale_core::network::is_offline() || !inputs.has_credentials() {
         return None;
     }
-    // Identity and freshness are computed from local state only: decrypting
-    // auth.v2 needs no network, and the WorkOS refresh the sync itself may
-    // perform must not happen in the gate.
-    let analytics = load_credentials();
-    let local_auth = crate::factory_auth::factory_home_dir()
-        .and_then(|home| crate::factory_auth::load_auth_v2(&home));
-    let identity = cache_identity(
-        analytics.as_ref().map(|(credentials, _)| credentials),
-        local_auth.as_ref(),
-    );
-    let cached_identity =
-        tokscale_core::sessions::factory_cloud::usage_cache_identity(&usage_path());
-    if cached_identity.as_deref() == Some(identity.as_str())
+    let identity = inputs.cache_identity(subscription.as_deref());
+    if (inputs.user_auth.is_none() || subscription.is_some())
         && usage_cache_age().is_some_and(|age| age < AUTO_SYNC_FRESHNESS)
+        && tokscale_core::sessions::factory_cloud::usage_cache_matches_scope(
+            &usage_path(),
+            &identity,
+            subscription.as_deref(),
+        )
     {
         return None;
     }
@@ -833,9 +844,8 @@ pub fn auto_sync_for_local_report() -> Option<String> {
         // `tokscale factory-cloud sync` still retries and clears the marker.
         return None;
     }
-    let had_cache = has_reportable_usage_cache();
     let result = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime.block_on(sync_factory_cloud_cache(false)),
+        Ok(runtime) => runtime.block_on(sync_factory_cloud_cache(false, &mut inputs)),
         Err(error) => SyncFactoryCloudResult {
             synced: false,
             rows: 0,
@@ -851,7 +861,10 @@ pub fn auto_sync_for_local_report() -> Option<String> {
         return None;
     }
     let error = result.error.as_deref().unwrap_or("unknown error");
-    Some(sync_failure_warning(error, had_cache))
+    Some(sync_failure_warning(
+        error,
+        inputs.has_reportable_usage_cache(),
+    ))
 }
 
 pub fn run_factory_cloud_login() -> Result<()> {
@@ -1022,7 +1035,7 @@ pub fn run_factory_cloud_status(json: bool) -> Result<()> {
 
 pub fn run_factory_cloud_sync(json: bool, full: bool) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
-    let result = runtime.block_on(sync_factory_cloud_cache(full));
+    let result = runtime.block_on(sync_factory_cloud_cache(full, &mut SyncInputs::load()));
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else if result.synced {

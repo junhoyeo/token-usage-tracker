@@ -6084,7 +6084,13 @@ fn submit_scan_scope(
     let full_history_clients: Vec<String> = if full_history {
         clients
             .iter()
-            .filter(|client| client.as_str() != "amp" || amp_full_history_safe)
+            .filter(|client| match client.as_str() {
+                "amp" => amp_full_history_safe,
+                // Subscription is scoped to the active Droid session and
+                // refreshed only over a rolling window, even with --full.
+                "factory-cloud" => false,
+                _ => true,
+            })
             .cloned()
             .collect()
     } else {
@@ -6615,6 +6621,7 @@ fn run_sessions_report(
 ) -> Result<()> {
     use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
 
+    auto_sync_factory_cloud_for_local_report(home_dir, &clients);
     let (since, until) = build_date_filter(date, home_dir);
     let sources = clients.unwrap_or_else(|| {
         ClientFilter::default_set()
@@ -7692,7 +7699,9 @@ fn run_submit_command(
     use colored::Colorize;
     use std::io::IsTerminal;
     use tokio::runtime::Runtime;
-    use tokscale_core::{generate_submission_graph_v2, GroupBy, ReportOptions};
+    use tokscale_core::{
+        generate_submission_graph_v2_with_factory_session, GroupBy, ReportOptions,
+    };
 
     let auth_token = match auth::resolve_api_token() {
         Some(token) => token,
@@ -7795,31 +7804,6 @@ fn run_submit_command(
             println!(
                 "{}",
                 devin_cloud::sync_failure_warning(&err, had_devin_cloud_cache).yellow()
-            );
-        }
-    }
-    let include_factory_cloud = clients
-        .as_ref()
-        .is_none_or(|s| s.iter().any(|src| src == "factory-cloud"));
-    if include_factory_cloud && factory_cloud::has_credentials() {
-        println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
-        let had_factory_cloud_cache = factory_cloud::has_reportable_usage_cache();
-        let rt_sync = Runtime::new()?;
-        let sync_result =
-            rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(full_history_scan));
-        if sync_result.synced {
-            println!(
-                "{}",
-                format!(
-                    "  Factory Cloud: {} consumption rows synced ({} with exact tokens)",
-                    sync_result.rows, sync_result.token_rows
-                )
-                .bright_black()
-            );
-        } else if let Some(err) = sync_result.error {
-            println!(
-                "{}",
-                factory_cloud::sync_failure_warning(&err, had_factory_cloud_cache).yellow()
             );
         }
     }
@@ -7960,6 +7944,37 @@ fn run_submit_command(
             }
         )
     };
+    let factory_session = if client_filter_includes_source(&clients, "factory-cloud") {
+        let mut inputs = factory_cloud::SyncInputs::load();
+        if inputs.has_credentials() {
+            println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
+            let rt_sync = Runtime::new()?;
+            let sync_result = rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(
+                full_history_scan,
+                &mut inputs,
+            ));
+            if sync_result.synced {
+                println!(
+                    "{}",
+                    format!(
+                        "  Factory Cloud: {} consumption rows synced ({} with exact tokens)",
+                        sync_result.rows, sync_result.token_rows
+                    )
+                    .bright_black()
+                );
+            } else if let Some(err) = sync_result.error {
+                println!(
+                    "{}",
+                    factory_cloud::sync_failure_warning(&err, inputs.has_reportable_usage_cache())
+                        .yellow()
+                );
+            }
+        }
+        inputs.verified_subscription_identity()
+    } else {
+        None
+    };
+
     println!(
         "{}",
         format!("  Scanning local session data ({scan_scope_label})...").bright_black()
@@ -7969,7 +7984,7 @@ fn run_submit_command(
     let rt = Runtime::new()?;
     let mut graph_result = rt
         .block_on(async {
-            generate_submission_graph_v2(
+            generate_submission_graph_v2_with_factory_session(
                 ReportOptions {
                     home_dir: None,
                     use_env_roots: true,
@@ -7982,6 +7997,7 @@ fn run_submit_command(
                     scanner_settings: tui::settings::load_scanner_settings(),
                 },
                 &full_history_clients,
+                factory_session.as_deref(),
             )
             .await
         })
@@ -12243,6 +12259,18 @@ mod tests {
             Some(tokscale_core::ClientId::FactoryCloud)
         );
         assert!(!tokscale_core::ClientId::FactoryCloud.submit_default());
+    }
+
+    #[test]
+    fn factory_cloud_submit_does_not_claim_complete_coverage() {
+        let clients = vec!["factory-cloud".to_string(), "droid".to_string()];
+        for full_history in [true, false] {
+            let scope = submit_scan_scope(Some(&clients), full_history, true).unwrap();
+            assert!(scope.parser_versions.contains_key("factory-cloud"));
+            assert!(!scope.full_history);
+            assert_eq!(scope.full_history_clients, ["droid"]);
+            assert!(scope.complete_day_clients.is_empty());
+        }
     }
 
     #[test]
