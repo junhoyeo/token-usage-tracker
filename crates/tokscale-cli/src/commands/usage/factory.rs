@@ -75,10 +75,8 @@ fn credentials() -> Option<FactoryCredentials> {
     env_credential().or_else(legacy_auth_credential)
 }
 
-/// How long usage-card discovery waits for the auth.v2 probe. Loading the
-/// login-keychain backend shells out to the macOS `security` CLI, which has
-/// no timeout of its own; a stalled keychain lookup must not hold up
-/// discovery (and with it every report), so the probe answers false instead.
+/// How long usage-card discovery waits for the whole auth.v2 probe. The
+/// Keychain child has its own deadline; this also bounds the wait for file reads.
 const AUTH_V2_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Synchronous probe for the usage-card filter: env vars, a decryptable
@@ -89,11 +87,6 @@ pub fn has_credentials() -> bool {
         return true;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    // The probe thread is deliberately detached: a timed-out `security`
-    // invocation cannot be killed, but discovery must not wait on it. Once
-    // the subprocess does answer, the send simply fails against the dropped
-    // receiver. The unbounded spawn itself lives in factory_auth.rs; this
-    // bounds the discovery path regardless.
     std::thread::spawn(move || {
         let found = crate::factory_auth::factory_home_dir()
             .and_then(|home| crate::factory_auth::load_auth_v2(&home))

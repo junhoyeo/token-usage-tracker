@@ -1,4 +1,4 @@
-use crate::{auth, cursor};
+use crate::{auth, cursor, factory_cloud};
 use ab_glyph::{point, Font, FontArc, GlyphId, PxScale, ScaleFont};
 use anyhow::{Context, Result};
 use chrono::{Datelike, Duration, Local, NaiveDate};
@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
 use tokscale_core::{
-    generate_graph_v2, parse_local_clients, ClientId, GroupBy, LocalParseOptions, ReportOptions,
+    generate_graph_v2_with_factory_session, parse_local_clients, ClientId, GroupBy,
+    LocalParseOptions, ReportOptions,
 };
 
 const SCALE: i32 = 2;
@@ -242,17 +243,26 @@ async fn load_wrapped_data(options: &WrappedOptions) -> Result<WrappedData> {
         None
     };
 
-    let graph = generate_graph_v2(ReportOptions {
-        home_dir: None,
-        use_env_roots: true,
-        clients: Some(graph_clients),
-        since: Some(since),
-        until: Some(until),
-        year: Some(year.clone()),
-        group_by: GroupBy::default(),
-        worktree_rollup: tokscale_core::WorktreeRollup::default(),
-        scanner_settings: crate::tui::settings::load_scanner_settings(),
-    })
+    // Wrapped rejects --home before dispatch. Read only the canonical local
+    // Factory session, without refreshing credentials or updating the cache.
+    let factory_session = selected_factory_session(
+        &graph_clients,
+        factory_cloud::verified_local_subscription_identity,
+    );
+    let graph = generate_graph_v2_with_factory_session(
+        ReportOptions {
+            home_dir: None,
+            use_env_roots: true,
+            clients: Some(graph_clients),
+            since: Some(since),
+            until: Some(until),
+            year: Some(year.clone()),
+            group_by: GroupBy::default(),
+            worktree_rollup: tokscale_core::WorktreeRollup::default(),
+            scanner_settings: crate::tui::settings::load_scanner_settings(),
+        },
+        factory_session.as_deref(),
+    )
     .await
     .map_err(anyhow::Error::msg)?;
 
@@ -363,6 +373,20 @@ async fn load_wrapped_data(options: &WrappedOptions) -> Result<WrappedData> {
         contributions,
         total_messages,
     })
+}
+
+fn selected_factory_session(
+    clients: &[String],
+    resolve: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if clients
+        .iter()
+        .any(|client| client == ClientId::FactoryCloud.as_str())
+    {
+        resolve()
+    } else {
+        None
+    }
 }
 
 fn build_top_agents(parsed: &tokscale_core::ParsedMessages) -> Vec<WrappedAgentEntry> {
@@ -2437,6 +2461,23 @@ mod tests {
         assert_eq!(client_display_name("unknown"), None);
         assert_eq!(client_display_name(""), None);
         assert_eq!(client_display_name("Claude"), None); // case-sensitive
+    }
+
+    #[test]
+    fn wrapped_resolves_factory_scope_only_for_selected_source() {
+        let scope = "user:synthetic:org:current";
+        for clients in [default_clients(), vec!["factory-cloud".to_string()]] {
+            assert_eq!(
+                selected_factory_session(&clients, || Some(scope.to_string())).as_deref(),
+                Some(scope),
+            );
+            assert_eq!(selected_factory_session(&clients, || None), None);
+        }
+        let unrelated = vec!["opencode".to_string(), "synthetic".to_string()];
+        assert_eq!(
+            selected_factory_session(&unrelated, || panic!("must not resolve")),
+            None
+        );
     }
 
     #[test]

@@ -79,7 +79,7 @@ pub fn run_report(opts: ReportOptions) -> Result<()> {
         }
     }
     if should_auto_sync_factory_cloud_for_report(&opts.home_dir, &opts.client) {
-        if let Some(warning) = crate::factory_cloud::auto_sync_for_local_report() {
+        if let Some(warning) = crate::factory_cloud::auto_sync_for_local_report().warning {
             eprintln!("{warning}");
         }
     }
