@@ -405,7 +405,7 @@ pub fn sync_antigravity_cache_with_connections(
     connections: &[AntigravityConnection],
     explicit: bool,
 ) -> SyncAntigravityResult {
-    if !explicit && connections.is_empty() {
+    if connections.is_empty() {
         return SyncAntigravityResult {
             synced: false,
             partial: false,
@@ -671,6 +671,12 @@ pub fn run_antigravity_sync() -> Result<()> {
     let result = sync_antigravity_cache(true);
     if let Some(err) = result.error {
         anyhow::bail!("{err}");
+    }
+    if result.connections == 0 {
+        println!(
+            "No Antigravity language-server connections detected. Desktop usage was not synced."
+        );
+        println!("Run `tokscale antigravity status` to check cached usage and local databases.");
     }
     Ok(())
 }
@@ -6970,6 +6976,30 @@ mod tests {
         let result = sync_antigravity_cache_with_connections(&[], false);
         assert!(!result.synced);
         assert_eq!(result.sessions, 0);
+        assert_eq!(result.connections, 0);
+        assert!(result.error.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn explicit_sync_without_connections_preserves_the_manifest() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+        fs::create_dir_all(get_antigravity_cache_dir().unwrap()).unwrap();
+        save_antigravity_manifest(&AntigravityManifest {
+            version: ANTIGRAVITY_MANIFEST_VERSION,
+            synced_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            connections: Vec::new(),
+            sessions: Vec::new(),
+        })
+        .unwrap();
+        let path = get_antigravity_manifest_path().unwrap();
+        let previous = fs::read(&path).unwrap();
+
+        let result = sync_antigravity_cache_with_connections(&[], true);
+
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert!(!result.synced);
         assert_eq!(result.connections, 0);
         assert!(result.error.is_none());
     }
