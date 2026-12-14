@@ -6623,7 +6623,7 @@ fn run_sessions_report(
 ) -> Result<()> {
     use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
 
-    let _ = auto_sync_factory_cloud_for_local_report(home_dir, &clients);
+    let factory_session = auto_sync_factory_cloud_for_local_report(home_dir, &clients);
     let (since, until) = build_date_filter(date, home_dir);
     let sources = clients.unwrap_or_else(|| {
         ClientFilter::default_set()
@@ -6635,7 +6635,7 @@ fn run_sessions_report(
     let started = std::time::Instant::now();
     let data = DataLoader::with_filters(None, since, until, date.year.clone())
         .with_projects_enabled(true)
-        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY)?;
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY, factory_session.as_deref())?;
 
     let projects: std::collections::HashMap<_, _> = data
         .projects

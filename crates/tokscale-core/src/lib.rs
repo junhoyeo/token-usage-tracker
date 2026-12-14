@@ -1930,7 +1930,11 @@ fn parse_all_messages_deferred(
         use_env_roots,
         scanner_settings,
         SourceCachePolicy::PersistentDeferred,
-        &mut messages,
+        &mut ScopedMessageSink {
+            sink: &mut messages,
+            // A background TUI result can outlive its Factory session.
+            factory_subscription_scope: FactorySubscriptionScope::Verified(None),
+        },
     );
     let timezone = bucket_tz::BucketTimezone::from_scanner_settings(scanner_settings);
     recovery::apply(
@@ -10063,6 +10067,14 @@ pub async fn parse_local_unified_messages_for_pricing_diagnostics(
     options: LocalParseOptions,
     pricing: Option<&pricing::PricingService>,
 ) -> Result<Vec<UnifiedMessage>, String> {
+    parse_local_messages_with_session(options, pricing, None)
+}
+
+fn parse_local_messages_with_session(
+    options: LocalParseOptions,
+    pricing: Option<&pricing::PricingService>,
+    verified_factory_session: Option<&str>,
+) -> Result<Vec<UnifiedMessage>, String> {
     let (home_dir, clients) = resolve_local_parse_request(&options)?;
     let (messages, _) = parse_all_messages_with_coverage(
         &home_dir,
@@ -10071,7 +10083,7 @@ pub async fn parse_local_unified_messages_for_pricing_diagnostics(
         options.use_env_roots,
         &options.scanner_settings,
         SourceCachePolicy::Persistent,
-        FactorySubscriptionScope::Verified(None),
+        FactorySubscriptionScope::Verified(verified_factory_session),
     );
     Ok(filter_unified_messages(messages, &options))
 }
@@ -10108,6 +10120,17 @@ pub async fn parse_local_unified_messages(
         pricing.as_deref(),
         SourceCachePolicy::Persistent,
     )
+}
+
+/// Parse a session report under the caller's verified Factory identity. Pass
+/// `None` for TUI views: only independent analytics rows may enter those totals.
+#[doc(hidden)]
+pub async fn parse_local_unified_messages_with_factory_session(
+    options: LocalParseOptions,
+    verified_factory_session: Option<&str>,
+) -> Result<Vec<UnifiedMessage>, String> {
+    let pricing = load_pricing_for_local_parse().await;
+    parse_local_messages_with_session(options, pricing.as_deref(), verified_factory_session)
 }
 
 /// Parse and filter local messages while deferring only the durable source-cache write.
@@ -29173,6 +29196,34 @@ mod tests {
         let analytics = ("claude-opus-4-5".to_owned(), 15);
         let subscription = ("factory-subscription".to_owned(), 90);
         assert_eq!(report(), vec![analytics.clone(), subscription.clone()]);
+
+        // Both TUI loaders omit subscription days, even before a sign-out
+        // updates the sidecar. The synchronous sessions command keeps them only
+        // with the identity its own preflight verified.
+        let opts = LocalParseOptions {
+            home_dir: Some(home.to_owned()),
+            use_env_roots: false,
+            clients: Some(vec![ClientId::FactoryCloud.as_str().to_owned()]),
+            ..Default::default()
+        };
+        for (session, expected) in [(None, 15), (Some(original_session), 105)] {
+            let rows =
+                crate::parse_local_messages_with_session(opts.clone(), None, session).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.tokens.total()).sum::<i64>(),
+                expected
+            );
+        }
+        let (rows, pending) = crate::parse_local_unified_messages_deferred_resolved(
+            opts,
+            home,
+            &[ClientId::FactoryCloud.as_str().to_owned()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model_id.as_str(), analytics.0.as_str());
+        pending.persist();
 
         let pricing = pricing::PricingService::new(
             HashMap::from([(

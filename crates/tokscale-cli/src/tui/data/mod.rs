@@ -7,9 +7,9 @@ use tokio::runtime::{Handle, Runtime};
 
 use tokscale_core::sessions::UnifiedMessage;
 use tokscale_core::{
-    model_name_for_grouping, normalize_model_for_grouping, parse_local_unified_messages,
-    parse_local_unified_messages_deferred, sessions, ClientId, GroupBy, LocalParseOptions,
-    ModelPerformance, PendingSourceCacheSave, WorktreeRollup,
+    model_name_for_grouping, normalize_model_for_grouping, parse_local_unified_messages_deferred,
+    parse_local_unified_messages_with_factory_session, sessions, ClientId, GroupBy,
+    LocalParseOptions, ModelPerformance, PendingSourceCacheSave, WorktreeRollup,
 };
 
 /// Returns the scanner settings that `DataLoader` should use when building
@@ -496,9 +496,6 @@ impl StatsWindow {
 
 #[derive(Debug, Clone, Default)]
 pub struct UsageData {
-    /// Owner fingerprint of subscription rows admitted to this live aggregate.
-    /// A durable snapshot cannot revalidate their provenance from its totals.
-    pub(crate) factory_subscription_owner: Option<String>,
     pub models: Vec<ModelUsage>,
     pub agents: Vec<AgentUsage>,
     pub daily: Vec<DailyUsage>,
@@ -683,29 +680,6 @@ fn hourly_model_display_name(group_by: &GroupBy, provider_id: &str, model: &str)
     }
 }
 
-/// Resolve live credentials only when the source parser actually returned
-/// subscription rows. A failed lookup drops those rows, not independent analytics.
-pub(super) fn retain_current_factory_subscription(
-    messages: &mut Vec<UnifiedMessage>,
-    resolve: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    use sessions::factory_cloud::{subscription_owner, subscription_owner_hash};
-    if !messages.iter().any(|row| subscription_owner(row).is_some()) {
-        return None;
-    }
-    let active = resolve().as_deref().map(subscription_owner_hash);
-    let mut admitted = false;
-    messages.retain(|row| match subscription_owner(row) {
-        Some(owner) => {
-            let matches = Some(owner) == active.as_deref();
-            admitted |= matches;
-            matches
-        }
-        None => true,
-    });
-    active.filter(|_| admitted)
-}
-
 impl DataLoader {
     pub fn new(sessions_path: Option<PathBuf>) -> Self {
         Self {
@@ -764,7 +738,7 @@ impl DataLoader {
         if include_synthetic {
             sources.push("synthetic".to_string());
         }
-        self.load_for_sources(sources, group_by)
+        self.load_for_sources(sources, group_by, None)
     }
 
     /// Keep filter IDs verbatim: `9router` shares a parser with `gjc` but
@@ -773,6 +747,7 @@ impl DataLoader {
         &self,
         sources: Vec<String>,
         group_by: &GroupBy,
+        verified_factory_session: Option<&str>,
     ) -> Result<UsageData> {
         let home = crate::paths::home_dir()
             .ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?
@@ -793,13 +768,19 @@ impl DataLoader {
             std::thread::scope(|s| {
                 s.spawn(|| {
                     let rt = Runtime::new().map_err(|e| e.to_string())?;
-                    rt.block_on(parse_local_unified_messages(opts))
+                    rt.block_on(parse_local_unified_messages_with_factory_session(
+                        opts,
+                        verified_factory_session,
+                    ))
                 })
                 .join()
                 .unwrap_or_else(|_| Err("data loader thread panicked".to_string()))
             })
         } else {
-            Runtime::new()?.block_on(parse_local_unified_messages(opts))
+            Runtime::new()?.block_on(parse_local_unified_messages_with_factory_session(
+                opts,
+                verified_factory_session,
+            ))
         }
         .map_err(anyhow::Error::msg)?;
 
@@ -923,14 +904,7 @@ impl DataLoader {
         messages: Vec<UnifiedMessage>,
         group_by: &GroupBy,
     ) -> Result<UsageData> {
-        let mut messages = messages;
-        let owner = retain_current_factory_subscription(&mut messages, || {
-            crate::factory_cloud::SyncInputs::load().verified_subscription_identity()
-        });
-        let mut data =
-            self.aggregate_messages_in_window(messages, group_by, StatsWindow::default())?;
-        data.factory_subscription_owner = owner;
-        Ok(data)
+        self.aggregate_messages_in_window(messages, group_by, StatsWindow::default())
     }
 
     fn aggregate_messages_in_window(
@@ -1662,7 +1636,6 @@ impl DataLoader {
         let (current_streak, longest_streak) = stats_window.streaks(&daily);
 
         Ok(UsageData {
-            factory_subscription_owner: None,
             models,
             agents,
             daily,
