@@ -1832,7 +1832,7 @@ Warp/Oz データはルートコマンドでは自動取得されません。レ
 
 場所: `$GROK_HOME/sessions/*/*/updates.jsonl` と `$GROK_HOME/agent-host/sessions/*/usage.json`（フォールバック: `~/.grok/`）
 
-Grok Build データはローカルのセッション更新から直接解析されます。現在のログは安定した input/output 分割なしで累積 `totalTokens` カウンターを公開するため、Tokscale はターンごとの正の増分を input トークンとして記録します。`grok-composer-2.5-fast` は専用の公開価格が利用可能になるまで Composer 2.5 Fast 価格 override に一時的にマップされます。
+Grok Build データは、従来のセッション更新と agent-host の使用量スナップショットの両方から解析されます。従来の更新ログは安定した input/output 分割なしで累積 `totalTokens` カウンターを公開するため、Tokscale はターンごとの正の増分を input トークンとして記録します。一方、agent-host のスナップショットはターンごとのトークン内訳と報告コストを保持します。`grok-composer-2.5-fast` は専用の公開価格が利用可能になるまで Composer 2.5 Fast 価格 override に一時的にマップされます。
 
 ### Jcode
 

@@ -1976,7 +1976,7 @@ Warp/Oz data is not fetched automatically by the root command. Run `tokscale war
 
 Location: `$GROK_HOME/sessions/*/*/updates.jsonl` and `$GROK_HOME/agent-host/sessions/*/usage.json` (fallback: `~/.grok/`)
 
-Grok Build data is parsed directly from local session updates. Current logs expose cumulative `totalTokens` counters without a stable input/output split, so Tokscale records positive per-turn deltas as input tokens. `grok-composer-2.5-fast` is temporarily mapped to the Composer 2.5 Fast pricing override until a dedicated public price is available.
+Grok Build data is parsed from both legacy session updates and agent-host usage snapshots. Legacy updates expose cumulative `totalTokens` counters without a stable input/output split, so Tokscale records positive per-turn deltas as input tokens; agent-host snapshots preserve per-turn token buckets and reported costs. `grok-composer-2.5-fast` is temporarily mapped to the Composer 2.5 Fast pricing override until a dedicated public price is available.
 
 ### Jcode
 

@@ -1869,7 +1869,7 @@ Warp/Oz 데이터는 루트 명령으로 자동으로 가져오지 않습니다.
 
 위치: `$GROK_HOME/sessions/*/*/updates.jsonl` 및 `$GROK_HOME/agent-host/sessions/*/usage.json` (폴백: `~/.grok/`)
 
-Grok Build 데이터는 로컬 세션 업데이트에서 직접 파싱됩니다. 현재 로그는 안정적인 input/output 분리 없이 누적 `totalTokens` 카운터를 노출하므로, Tokscale은 턴별 양수 증가분을 input 토큰으로 기록합니다. `grok-composer-2.5-fast`는 전용 공개 가격이 생길 때까지 Composer 2.5 Fast 가격 override에 임시 매핑됩니다.
+Grok Build 데이터는 기존 세션 업데이트와 agent-host 사용량 스냅샷 모두에서 파싱됩니다. 기존 업데이트 로그는 안정적인 input/output 분리 없이 누적 `totalTokens` 카운터를 노출하므로 Tokscale은 턴별 양수 증가분을 input 토큰으로 기록하며, agent-host 스냅샷은 턴별 토큰 분류와 보고된 비용을 그대로 보존합니다. `grok-composer-2.5-fast`는 전용 공개 가격이 생길 때까지 Composer 2.5 Fast 가격 override에 임시 매핑됩니다.
 
 ### Jcode
 

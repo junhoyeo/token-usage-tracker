@@ -1869,7 +1869,7 @@ Warp/Oz 数据不会被根命令自动获取。先运行 `tokscale warp login`�
 
 位置：`$GROK_HOME/sessions/*/*/updates.jsonl` 和 `$GROK_HOME/agent-host/sessions/*/usage.json`（回退：`~/.grok/`）
 
-Grok Build 数据直接从本地会话更新解析。当前日志只公开累积 `totalTokens` 计数器，没有稳定的 input/output 拆分，因此 Tokscale 将每个 turn 的正向增量记录为 input token。`grok-composer-2.5-fast` 会临时映射到 Composer 2.5 Fast 价格 override，直到专用公开价格可用。
+Grok Build 数据同时从旧版会话更新和 agent-host 用量快照解析。旧版更新日志只公开累积 `totalTokens` 计数器，没有稳定的 input/output 拆分，因此 Tokscale 将每个 turn 的正向增量记录为 input token；agent-host 快照则保留按 turn 拆分的各类 token 及报告成本。`grok-composer-2.5-fast` 会临时映射到 Composer 2.5 Fast 价格 override，直到专用公开价格可用。
 
 ### Jcode
 
