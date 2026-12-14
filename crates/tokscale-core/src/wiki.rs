@@ -195,14 +195,7 @@ impl WikiDb {
 
     /// Reset all summaries (set title/category/description/complexity to NULL).
     pub fn reset_all_summaries(&self) -> Result<usize, WikiError> {
-        let count = self
-            .conn
-            .execute(
-                "UPDATE wiki_entries SET title = NULL, task_category = NULL, description = NULL, complexity = NULL, task_group = NULL, summarized_at = NULL, fm_version = NULL",
-                [],
-            )
-            .map_err(|e| WikiError::Sqlite(e.to_string()))?;
-        Ok(count)
+        self.reset_summaries_in_range(None, None)
     }
 
     pub fn reset_summaries_in_range(
@@ -210,30 +203,12 @@ impl WikiDb {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<usize, WikiError> {
-        let (sql, params_vec) = match (since, until) {
-            (Some(s), Some(u)) => (
-                "UPDATE wiki_entries SET title = NULL, task_category = NULL, description = NULL, complexity = NULL, task_group = NULL, summarized_at = NULL, fm_version = NULL WHERE created_at >= ?1 AND created_at < ?2".to_string(),
-                vec![s, u],
-            ),
-            (Some(s), None) => (
-                "UPDATE wiki_entries SET title = NULL, task_category = NULL, description = NULL, complexity = NULL, task_group = NULL, summarized_at = NULL, fm_version = NULL WHERE created_at >= ?1".to_string(),
-                vec![s],
-            ),
-            (None, Some(u)) => (
-                "UPDATE wiki_entries SET title = NULL, task_category = NULL, description = NULL, complexity = NULL, task_group = NULL, summarized_at = NULL, fm_version = NULL WHERE created_at < ?1".to_string(),
-                vec![u],
-            ),
-            (None, None) => (
-                "UPDATE wiki_entries SET title = NULL, task_category = NULL, description = NULL, complexity = NULL, task_group = NULL, summarized_at = NULL, fm_version = NULL".to_string(),
-                vec![],
-            ),
-        };
-
-        let count = self
-            .conn
-            .execute(&sql, rusqlite::params_from_iter(params_vec.iter()))
-            .map_err(|e| WikiError::Sqlite(e.to_string()))?;
-        Ok(count)
+        self.conn.execute(
+            "UPDATE wiki_entries SET title = NULL, task_category = NULL, description = NULL, complexity = NULL, task_group = NULL, summarized_at = NULL, fm_version = NULL
+             WHERE session_id IN (SELECT session_id FROM reportable_wiki_entries
+                 WHERE (?1 IS NULL OR created_at >= ?1) AND (?2 IS NULL OR created_at < ?2))",
+            params![since, until],
+        ).map_err(|e| WikiError::Sqlite(e.to_string()))
     }
 
     pub fn get_unsummarized_session_ids_in_range(
@@ -313,6 +288,7 @@ impl WikiDb {
                     duration_minutes = excluded.duration_minutes,
                     summarized_at = COALESCE(excluded.summarized_at, wiki_entries.summarized_at),
                     fm_version = COALESCE(excluded.fm_version, wiki_entries.fm_version)
+                WHERE EXISTS (SELECT 1 FROM reportable_wiki_entries WHERE session_id = excluded.session_id)
                 "#,
                 params![
                     entry.session_id,
@@ -364,7 +340,7 @@ impl WikiDb {
                     complexity = ?4,
                     summarized_at = ?5,
                     fm_version = ?6
-                WHERE session_id = ?7
+                WHERE session_id = (SELECT session_id FROM reportable_wiki_entries WHERE session_id = ?7)
                 "#,
                 params![
                     title,
@@ -384,7 +360,7 @@ impl WikiDb {
     pub fn update_task_group(&self, session_id: &str, task_group: &str) -> Result<(), WikiError> {
         self.conn
             .execute(
-                "UPDATE wiki_entries SET task_group = ?1 WHERE session_id = ?2",
+                "UPDATE wiki_entries SET task_group = ?1 WHERE session_id = (SELECT session_id FROM reportable_wiki_entries WHERE session_id = ?2)",
                 params![task_group, session_id],
             )
             .map_err(|e| WikiError::Sqlite(e.to_string()))?;
@@ -571,6 +547,28 @@ mod tests {
             [analytics]
         );
         assert!(db.get_entry(subscription).unwrap().is_none());
+        // A predecessor may have saved annotations before the row was hidden.
+        db.conn.execute("UPDATE wiki_entries SET title = 'original', task_group = 'saved' WHERE session_id = ?1", [subscription]).unwrap();
+        for id in [subscription, analytics] {
+            db.update_summary(id, "changed", "docs", "updated", "low", None)
+                .unwrap();
+            db.update_task_group(id, "changed group").unwrap();
+        }
+        assert_eq!(
+            db.get_entry(analytics).unwrap().unwrap().title.as_deref(),
+            Some("changed")
+        );
+        assert_eq!(db.reset_summaries_in_range(Some(0), Some(2)).unwrap(), 1);
+        assert_eq!(db.reset_all_summaries().unwrap(), 1);
+        let original: (String, String) = db
+            .conn
+            .query_row(
+                "SELECT title, task_group FROM wiki_entries WHERE session_id = ?1",
+                [subscription],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(original, ("original".into(), "saved".into()));
         let mut entry = rows.into_iter().next().unwrap();
         entry.session_id = "factory-cloud-subscription-2026-11-02".to_string();
         db.upsert_entry(&entry).unwrap();
