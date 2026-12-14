@@ -171,6 +171,29 @@ export function mergeClientBreakdowns(
   return merged;
 }
 
+function factoryCloudLane(modelId: string) {
+  return modelId === "factory-subscription" ? "subscription" : "analytics";
+}
+
+function factoryCloudLanes(breakdown: ClientBreakdownData) {
+  const lanes = new Set<ReturnType<typeof factoryCloudLane>>();
+  const models = Object.entries(breakdown.models ?? {});
+  for (const [modelId, model] of models) {
+    if (model.tokens > 0) {
+      lanes.add(factoryCloudLane(modelId));
+    }
+  }
+  // Older cells can name their only model outside the nested map. An unnamed
+  // aggregate does not establish which lane was stored.
+  if (models.length === 0 && breakdown.tokens > 0) {
+    const modelId = breakdown.modelId?.trim();
+    if (modelId && modelId.toLowerCase() !== "unknown") {
+      lanes.add(factoryCloudLane(modelId));
+    }
+  }
+  return lanes;
+}
+
 export function mergeClientBreakdownsWithRegressionGuard(
   existing: Record<string, ClientBreakdownData> | null | undefined,
   incoming: Record<string, ClientBreakdownData>,
@@ -236,6 +259,23 @@ export function mergeClientBreakdownsWithRegressionGuard(
         foldPreservedClients.delete(clientName);
       }
       continue;
+    }
+
+    if (clientName === "factory-cloud" && existingClient) {
+      // Factory's analytics and subscription caches are authorized separately.
+      // A full-history scan still cannot attest to both lanes, and growth in
+      // one can hide the other's absence in the combined token total. Keep
+      // the stored cell intact rather than combining two unproven snapshots.
+      const incomingLanes = factoryCloudLanes(incomingClient);
+      const missingLane = [...factoryCloudLanes(existingClient)].find(
+        (lane) => !incomingLanes.has(lane)
+      );
+      if (missingLane) {
+        warnings.push(
+          `Preserved ${clientName} because this same-device resubmit omitted previously reported ${missingLane} usage; kept ${formatTokens(existingClient.tokens)} tokens.`
+        );
+        continue;
+      }
     }
 
     const nextClient = withDerivedProvenance(incomingClient);
