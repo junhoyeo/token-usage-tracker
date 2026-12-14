@@ -4,6 +4,7 @@ mod amp;
 pub mod antigravity;
 mod claude;
 pub mod codex;
+pub(crate) mod codex_cloud;
 mod copilot;
 mod cursor;
 mod devin;

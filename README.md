@@ -1891,7 +1891,17 @@ Event-based format with `token_count` events:
 
 Copies of one rollout are counted once, so a session that exists in both directories, or as both a plain and a compressed file, does not double its usage.
 
-**Cloud tasks:** Tokscale does not automatically fetch task history from Codex cloud (`chatgpt.com/codex`). Tasks without locally available rollouts are absent from local totals, reports, exports, submissions, and leaderboards. Run `tokscale codex activity` or `tokscale codex activity --json` for a timestamped account-activity snapshot using the installed Codex app-server's active authentication. This lookup is opt-in; `tokscale clients` only displays local coverage information.
+**Cloud tasks.** Local reports, exports and default submissions use local rollouts. To include eligible Cloud usage in a submission, preview the combined totals on one designated device.
+
+```bash
+tokscale submit --client codex --include-codex-cloud --dry-run
+```
+
+Remove `--dry-run` to submit. The flag uses the current Codex ChatGPT login to list active and archived Cloud threads and request per-thread usage from OpenAI. Your workspace must provide model-level token counts. If OpenAI denies access or returns no usable counts, the command stops before submission. Consumer quota percentages and credits cannot establish token counts.
+
+Tokscale counts only threads created and last updated on the same past day in the configured report timezone. It rechecks the dates after reading usage and excludes threads matched to local rollouts. Each eligible billing group contributes one aggregate row under `codex`. The row uses the thread's creation time for day bucketing. Costs are estimates. Tokscale receives daily aggregates without thread IDs, titles or chat content. Deduplication covers this device's scan only. Use the flag on a single device to avoid counting Cloud usage across devices.
+
+Run `tokscale codex activity` or `tokscale codex activity --json` for a timestamped account-activity snapshot using the installed Codex app-server's active authentication. This lookup is opt-in; `tokscale clients` only displays local coverage information.
 
 Use `tokscale codex activity --thread <UUID>` to inspect one known thread in the active workspace. For a local rollout, look for `payload.id` in the `session_meta` record. A cloud task URL or `task_…` ID cannot be used in place of a thread UUID. Add `--json` for `codexThreadActivity.groups`, which preserves the model, reasoning effort, speed, and token counts returned by Codex. Missing counts remain `null`. If your Codex version or plan provides no thread counts, the status is `unavailable`. The lookup does not establish where a thread ran or when its tokens were used, so it never changes totals or submissions.
 

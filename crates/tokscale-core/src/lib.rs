@@ -1425,6 +1425,8 @@ fn opencode_json_superseded_by_sqlite(
 trait MessageSink {
     fn accept(&mut self, message: UnifiedMessage);
 
+    fn exclude_cloud_thread(&mut self, _thread: &str) {}
+
     fn uses_observed_zed_usage(&self) -> bool {
         false
     }
@@ -1450,6 +1452,10 @@ struct ScopedMessageSink<'a, S> {
 impl<S: MessageSink> MessageSink for ScopedMessageSink<'_, S> {
     fn factory_subscription_scope(&self) -> FactorySubscriptionScope<'_> {
         self.factory_subscription_scope
+    }
+
+    fn exclude_cloud_thread(&mut self, thread: &str) {
+        self.sink.exclude_cloud_thread(thread);
     }
 
     fn uses_observed_zed_usage(&self) -> bool {
@@ -2234,10 +2240,19 @@ fn parse_all_messages_streaming<S: MessageSink>(
     /// even though failed parses are deliberately never cached.
     type CodexSourceOutcome = (
         CachedParseOutcome,
-        sessions::codex::CodexTurnCoverage,
+        (Option<String>, sessions::codex::CodexTurnCoverage),
         (bool, bool),
         Option<sessions::codex::CodexArchiveFailure>,
     );
+
+    fn codex_coverage(
+        state: &sessions::codex::CodexParseState,
+    ) -> (Option<String>, sessions::codex::CodexTurnCoverage) {
+        (
+            state.session_id_from_meta.clone(),
+            state.turn_coverage.clone(),
+        )
+    }
 
     fn parse_full_log_source(
         path: &Path,
@@ -2250,7 +2265,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             0,
             sessions::codex::CodexParseState::default(),
         );
-        let turn_coverage = parsed.state.turn_coverage.clone();
+        let turn_coverage = codex_coverage(&parsed.state);
         let missing_usage = (
             parsed.is_missing_usage(),
             parsed.state.has_own_synthetic_activity,
@@ -3526,7 +3541,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             let coverage = entry
                 .codex_incremental
                 .as_ref()
-                .map(|i| i.state.turn_coverage.clone())
+                .map(|i| codex_coverage(&i.state))
                 .unwrap_or_default();
             (
                 CachedParseOutcome {
@@ -3606,7 +3621,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     let turn_coverage = cached
                         .codex_incremental
                         .as_ref()
-                        .map(|incremental| incremental.state.turn_coverage.clone())
+                        .map(|incremental| codex_coverage(&incremental.state))
                         .unwrap_or_default();
                     return (
                         CachedParseOutcome {
@@ -3656,7 +3671,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                 parsed.state.has_own_synthetic_activity,
                             );
                             raw_messages.extend(parsed.messages);
-                            let turn_coverage = parsed.state.turn_coverage.clone();
+                            let turn_coverage = codex_coverage(&parsed.state);
                             let cache_entry = build_codex_cache_entry(
                                 path,
                                 raw_messages.clone(),
@@ -4060,7 +4075,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let include_codex_diagnostic = include_all || clients.iter().any(|client| client == "codex");
     let mut codex_usage_gaps = CodexUsageGaps::default();
     let mut codex_archive_failures = Vec::new();
-    for (path, (outcome, turn_coverage, missing_usage, archive_failure)) in codex_outcomes {
+    for (path, (outcome, (meta_id, turn_coverage), missing_usage, archive_failure)) in
+        codex_outcomes
+    {
         if missing_usage.0 && (include_codex_diagnostic || (include_synthetic && missing_usage.1)) {
             codex_usage_gaps.record(&path);
         }
@@ -4087,10 +4104,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     push_codex_usage(&mut codex_seen, &mut all_messages, message) && selected;
             }
         }
+        // Renamed rollouts keep their original thread ID only in session_meta.
+        if let Some(thread) = meta_id {
+            sink.exclude_cloud_thread(&thread);
+        }
         if let Some(thread) = owned_thread {
             recorded_codex_turns.record(&thread, &turn_coverage);
         } else if counted_under_codex {
             if let Some(thread) = sessions::codex::thread_id_from_rollout_path(&path) {
+                sink.exclude_cloud_thread(&thread);
                 recorded_codex_turns.record(&thread, &turn_coverage);
             }
         }
@@ -4624,7 +4646,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
             })
             .collect();
         let mut rollout_messages = std::mem::take(&mut openclaw_owned_rollouts);
-        for (path, (outcome, turn_coverage, _missing_usage, archive_failure)) in rollout_outcomes {
+        for (path, (outcome, (_, turn_coverage), _missing_usage, archive_failure)) in
+            rollout_outcomes
+        {
             if let Some(failure) = archive_failure {
                 codex_archive_failures.push(failure);
             }
@@ -7185,12 +7209,38 @@ enum GraphPricingRequirement {
     Submission,
 }
 
+pub struct CodexCloudUsage {
+    pub thread_id: String,
+    pub timestamp: i64,
+    pub model: String,
+    pub tokens: TokenBreakdown,
+}
+
 async fn generate_graph_with_loaded_pricing(
     options: ReportOptions,
     pricing: Option<&pricing::PricingService>,
     pricing_requirement: GraphPricingRequirement,
     date_filter_exempt_clients: Option<&BTreeSet<String>>,
     factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<GraphResultV2, String> {
+    generate_graph_with_cloud_usage(
+        options,
+        pricing,
+        pricing_requirement,
+        date_filter_exempt_clients,
+        factory_subscription_scope,
+        &[],
+    )
+    .await
+}
+
+async fn generate_graph_with_cloud_usage(
+    options: ReportOptions,
+    pricing: Option<&pricing::PricingService>,
+    pricing_requirement: GraphPricingRequirement,
+    date_filter_exempt_clients: Option<&BTreeSet<String>>,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+    cloud: &[CodexCloudUsage],
 ) -> Result<GraphResultV2, String> {
     let start = Instant::now();
     let captured_pricing = pricing.map(pricing::PricingService::with_cost_provenance_capture);
@@ -7220,6 +7270,8 @@ async fn generate_graph_with_loaded_pricing(
         pricing,
         pricing_requirement,
     );
+    sink.cloud_threads
+        .extend(cloud.iter().map(|row| row.thread_id.as_str()));
     let parse_outcome = if matches!(pricing_requirement, GraphPricingRequirement::Lenient)
         && recovery::applicable(&home_dir)
     {
@@ -7260,6 +7312,25 @@ async fn generate_graph_with_loaded_pricing(
         )
     };
 
+    if clients.iter().any(|c| c == "codex") {
+        for row in cloud {
+            if !sink.cloud_threads.contains(row.thread_id.as_str()) {
+                continue;
+            }
+            let mut message = UnifiedMessage::new(
+                "codex",
+                &row.model,
+                "openai",
+                format!("codex-cloud:{}", row.thread_id),
+                row.timestamp,
+                row.tokens.clone(),
+                0.0,
+            );
+            message.rebucket_date(&bucket_timezone);
+            apply_pricing_if_available(&mut message, pricing);
+            sink.accept(message);
+        }
+    }
     let mut result = sink.finish(start, &bucket_timezone)?;
     result.recount_proofs = parse_outcome.recount_proofs;
     result.source_reads = parse_outcome.source_reads;
@@ -7286,6 +7357,7 @@ const GRAPH_SINK_BATCH: usize = 4_096;
 /// arrives and the message is dropped: what survives is the day map, an
 /// 80-byte [`sessionize::SessionSpan`] per message, and a few counters.
 struct GraphSink<'a> {
+    cloud_threads: HashSet<&'a str>,
     /// `Some` when the sink is fed straight from the parse and must apply the
     /// report's date filters itself; `None` when the caller already filtered.
     filter: Option<&'a ReportOptions>,
@@ -7320,6 +7392,7 @@ impl<'a> GraphSink<'a> {
             date_filter_exempt_clients,
             pricing,
             requirement,
+            cloud_threads: HashSet::new(),
             buffer: Vec::new(),
             daily: aggregator::DailyFoldV2::default(),
             interner: sessionize::SpanInterner::default(),
@@ -7464,6 +7537,14 @@ impl<'a> GraphSink<'a> {
 }
 
 impl MessageSink for GraphSink<'_> {
+    fn exclude_cloud_thread(&mut self, thread: &str) {
+        // Thread totals cannot be split by turn, even when the rollout covers only some turns.
+        if !self.cloud_threads.is_empty() {
+            self.cloud_threads
+                .remove(thread.to_ascii_lowercase().as_str());
+        }
+    }
+
     fn uses_observed_zed_usage(&self) -> bool {
         matches!(self.requirement, GraphPricingRequirement::Lenient)
     }
@@ -7810,13 +7891,29 @@ pub async fn generate_submission_graph_v2_with_factory_session(
     full_history_clients: &BTreeSet<String>,
     verified_factory_session: Option<&str>,
 ) -> Result<GraphResultV2, String> {
+    generate_submission_graph_with_cloud_usage(
+        options,
+        full_history_clients,
+        verified_factory_session,
+        &[],
+    )
+    .await
+}
+
+pub async fn generate_submission_graph_with_cloud_usage(
+    options: ReportOptions,
+    full_history_clients: &BTreeSet<String>,
+    verified_factory_session: Option<&str>,
+    cloud: &[CodexCloudUsage],
+) -> Result<GraphResultV2, String> {
     let pricing = pricing::PricingService::get_or_init().await?;
-    generate_graph_with_loaded_pricing(
+    generate_graph_with_cloud_usage(
         options,
         Some(&pricing),
         GraphPricingRequirement::Submission,
         Some(full_history_clients),
         FactorySubscriptionScope::Verified(verified_factory_session),
+        cloud,
     )
     .await
 }
@@ -33505,6 +33602,64 @@ mod tests {
                 output = output,
                 total = total,
             )
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn codex_cloud_submission_prefers_renamed_local_rollouts_cold_and_warm() {
+            let home = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let _guard = redirect_cache_home(cache.path());
+            let sessions = home.path().join(".codex/archived_sessions");
+            std::fs::create_dir_all(&sessions).unwrap();
+            let local = "11111111-1111-7111-8111-111111111111";
+            let remote = "22222222-2222-7222-8222-222222222222";
+            std::fs::write(
+                sessions.join("renamed.jsonl"),
+                codex_rollout(local, "2026-05-01T14:00:00Z", 50, 5),
+            )
+            .unwrap();
+            let options = ReportOptions {
+                home_dir: Some(home.path().to_string_lossy().into_owned()),
+                clients: Some(vec!["codex".into()]),
+                scanner_settings: scanner::ScannerSettings {
+                    bucket_timezone: Some("Asia/Seoul".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let rows = [local, remote].map(|id| crate::CodexCloudUsage {
+                thread_id: id.into(),
+                model: "gpt-6.3-astra".into(),
+                timestamp: chrono::DateTime::parse_from_rfc3339("2026-05-01T15:01:00Z")
+                    .unwrap()
+                    .timestamp_millis(),
+                tokens: TokenBreakdown {
+                    input: 80,
+                    cache_read: 20,
+                    output: 40,
+                    ..Default::default()
+                },
+            });
+            let pricing = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+            for (since, expected) in [(None, 195), (Some("2026-05-02".to_string()), 140)] {
+                let graph = crate::generate_graph_with_cloud_usage(
+                    ReportOptions {
+                        since,
+                        ..options.clone()
+                    },
+                    Some(&pricing),
+                    crate::GraphPricingRequirement::Submission,
+                    None,
+                    crate::FactorySubscriptionScope::Verified(None),
+                    &rows,
+                )
+                .await
+                .unwrap();
+                assert_eq!(graph.summary.total_tokens, expected);
+                assert_eq!(graph.meta.date_range_end, "2026-05-02");
+                assert!(!serde_json::to_string(&graph).unwrap().contains(remote));
+            }
         }
 
         /// Claude and Codex usage on both sides of the Asia/Seoul midnight at

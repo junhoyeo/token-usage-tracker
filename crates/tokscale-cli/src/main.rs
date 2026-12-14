@@ -332,6 +332,11 @@ enum Commands {
         dry_run: bool,
         #[arg(
             long,
+            help = "Include verified past single-day Codex Cloud threads alongside local Codex usage"
+        )]
+        include_codex_cloud: bool,
+        #[arg(
+            long,
             alias = "cursor-timeout",
             value_name = "SECONDS",
             value_parser = clap::value_parser!(u64).range(1..=cursor::CURSOR_MAX_SYNC_TIMEOUT_SECS),
@@ -1110,12 +1115,16 @@ fn main() -> Result<()> {
             clients,
             date,
             dry_run,
+            include_codex_cloud,
             timeout,
         }) => {
             reject_unsupported_home_override(&cli.home, "submit")?;
             let (since, until) = build_date_filter(&date, &cli.home);
             let year = normalize_year_filter(&date);
             let clients = build_submit_client_filter(clients);
+            if include_codex_cloud && !client_filter_includes_source(&clients, "codex") {
+                anyhow::bail!("--include-codex-cloud requires the codex client");
+            }
             let cursor_timeout = timeout.map(std::time::Duration::from_secs);
             run_submit_command(
                 clients,
@@ -1125,6 +1134,7 @@ fn main() -> Result<()> {
                 dry_run,
                 SubmitMode::Interactive,
                 cursor_timeout,
+                include_codex_cloud,
             )
         }
         Some(Commands::Autosubmit { subcommand }) => {
@@ -7697,6 +7707,7 @@ fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand
                 false,
                 SubmitMode::Autosubmit,
                 None,
+                false,
             ) {
                 Ok(()) => {
                     commands::autosubmit::record_run_success(now_ms)?;
@@ -7728,6 +7739,7 @@ fn recheck_factory_submission_scope(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_submit_command(
     clients: Option<Vec<String>>,
     since: Option<String>,
@@ -7736,13 +7748,12 @@ fn run_submit_command(
     dry_run: bool,
     mode: SubmitMode,
     cursor_timeout: Option<std::time::Duration>,
+    include_codex_cloud: bool,
 ) -> Result<()> {
     use colored::Colorize;
     use std::io::IsTerminal;
     use tokio::runtime::Runtime;
-    use tokscale_core::{
-        generate_submission_graph_v2_with_factory_session, GroupBy, ReportOptions,
-    };
+    use tokscale_core::{generate_submission_graph_with_cloud_usage, GroupBy, ReportOptions};
 
     let auth_token = match auth::resolve_api_token() {
         Some(token) => token,
@@ -8031,6 +8042,11 @@ fn run_submit_command(
         worktree_rollup: tokscale_core::WorktreeRollup::default(),
         scanner_settings: tui::settings::load_scanner_settings(),
     };
+    let cloud = if include_codex_cloud {
+        rt.block_on(commands::usage::codex_cloud::fetch(&report_options))?
+    } else {
+        Vec::new()
+    };
     let report_factory_scope_change = || {
         eprintln!(
             "{}",
@@ -8040,10 +8056,11 @@ fn run_submit_command(
     };
     loop {
         let scan_started = std::time::Instant::now();
-        let graph_result = rt.block_on(generate_submission_graph_v2_with_factory_session(
+        let graph_result = rt.block_on(generate_submission_graph_with_cloud_usage(
             report_options.clone(),
             &full_history_clients,
             factory_session.as_deref(),
+            &cloud,
         ));
         // A long sync or scan may have outlived this Droid account/org. Don't
         // present or submit aggregates from it, even for a dry run.
@@ -8079,7 +8096,11 @@ fn run_submit_command(
         // source was read. Withhold full-history authority from any client whose
         // discovered sources partly failed to open, so the receiver keeps its
         // stored rows instead of treating a half-read history as the whole.
-        let incomplete_source_clients = incompletely_read_clients(&graph_result.source_reads);
+        let mut incomplete_source_clients = incompletely_read_clients(&graph_result.source_reads);
+        if include_codex_cloud {
+            // Cloud billing can omit threads and cannot establish full-history coverage.
+            incomplete_source_clients.insert("codex".to_string());
+        }
         report_incompletely_read_sources(&graph_result.source_reads);
         let mut scan_scope = submit_scan_scope(
             report_options.clients.as_deref(),
@@ -12278,6 +12299,24 @@ mod tests {
             .err()
             .expect("Devin Cloud login should reject --key");
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn codex_cloud_requires_explicit_opt_in_even_with_codex_selected() {
+        for enabled in [false, true] {
+            let mut args = vec!["tokscale", "submit", "--client", "codex", "--dry-run"];
+            if enabled {
+                args.push("--include-codex-cloud");
+            }
+            let Some(Commands::Submit {
+                include_codex_cloud,
+                ..
+            }) = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected submit")
+            };
+            assert_eq!(include_codex_cloud, enabled);
+        }
     }
 
     #[test]

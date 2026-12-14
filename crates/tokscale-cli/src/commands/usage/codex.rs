@@ -1579,6 +1579,21 @@ fn fetch_with_auth(
     )
 }
 
+pub(super) fn cloud_credentials() -> Result<(String, String)> {
+    let (auth, _) = read_current_credentials()?;
+    let tokens = auth.tokens.context("Sign in to Codex with ChatGPT")?;
+    Ok((
+        tokens
+            .access_token
+            .filter(|s| !s.is_empty())
+            .context("Missing Codex login")?,
+        tokens
+            .account_id
+            .filter(|s| !s.is_empty())
+            .context("Missing Codex workspace")?,
+    ))
+}
+
 pub fn fetch() -> Result<UsageOutput> {
     let (auth, source) = read_current_credentials()?;
     fetch_with_auth(auth, source, "Codex".into(), None)

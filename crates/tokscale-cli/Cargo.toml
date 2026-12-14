@@ -43,6 +43,9 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true }
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["channel", "tls-ring", "tls-webpki-roots"] }
+tonic-prost = "0.14"
 fs2 = { workspace = true }
 # Bounded-concurrency fan-out for the one-POST-per-day Factory subscription fetch.
 futures = { workspace = true }
@@ -71,7 +74,7 @@ hostname = "0.4"
 # `login --qr` renders through `qrcode::render::unicode`, which is in the core.
 # The default feature set adds the `image`, `svg` and `pic` renderers instead.
 qrcode = { version = "0.14", default-features = false }
-uuid = { version = "1.0", features = ["v4"] }
+uuid = { version = "1.0", features = ["v4", "serde"] }
 rpassword = "7.0"
 sha2 = "0.10"
 csv = "1.3"

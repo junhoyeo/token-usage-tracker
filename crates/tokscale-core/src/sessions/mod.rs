@@ -621,6 +621,7 @@ impl UnifiedMessage {
             // Devin Cloud rows are likewise UTC-day/session/model aggregates.
             multi_call_aggregate: self.gemini_stats_aggregate
                 || (self.client == "grok" && self.message_count > 1)
+                || (self.client == "codex" && self.session_id.starts_with("codex-cloud:"))
                 || self.client == "capy"
                 || self.client == "devin-cloud"
                 || self.client == "factory-cloud",
