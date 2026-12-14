@@ -171,6 +171,16 @@ export function mergeClientBreakdowns(
   return merged;
 }
 
+function factoryCloudLanes(breakdown: ClientBreakdownData) {
+  const lanes = new Set<"subscription" | "analytics">();
+  for (const [modelId, model] of Object.entries(breakdown.models ?? {})) {
+    if (model.tokens > 0) {
+      lanes.add(modelId === "factory-subscription" ? "subscription" : "analytics");
+    }
+  }
+  return lanes;
+}
+
 export function mergeClientBreakdownsWithRegressionGuard(
   existing: Record<string, ClientBreakdownData> | null | undefined,
   incoming: Record<string, ClientBreakdownData>,
@@ -236,6 +246,23 @@ export function mergeClientBreakdownsWithRegressionGuard(
         foldPreservedClients.delete(clientName);
       }
       continue;
+    }
+
+    if (clientName === "factory-cloud" && existingClient) {
+      // Factory's analytics and subscription caches are authorized separately.
+      // A full-history scan still cannot attest to both lanes, and growth in
+      // one can hide the other's absence in the combined token total. Keep
+      // the stored cell intact rather than combining two unproven snapshots.
+      const incomingLanes = factoryCloudLanes(incomingClient);
+      const missingLane = [...factoryCloudLanes(existingClient)].find(
+        (lane) => !incomingLanes.has(lane)
+      );
+      if (missingLane) {
+        warnings.push(
+          `Preserved ${clientName} because this same-device resubmit omitted previously reported ${missingLane} usage; kept ${formatTokens(existingClient.tokens)} tokens.`
+        );
+        continue;
+      }
     }
 
     const nextClient = withDerivedProvenance(incomingClient);
