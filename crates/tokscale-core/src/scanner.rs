@@ -3,7 +3,7 @@
 //! Uses walkdir with rayon for parallel directory traversal.
 
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -171,6 +171,9 @@ pub struct ScanResult {
     /// BB (`get-bb/bb`) SQLite databases (`bb.db`) discovered under `~/.bb`,
     /// `~/.bb-dev/*/`, or configured extra scan roots.
     pub bb_dbs: Vec<PathBuf>,
+    /// Qoder Desktop session migration ledgers (`sessionMigration.sqlite`)
+    /// discovered under Electron userData directories (`com.qoder.*` / `com.qodercn.*`).
+    pub qoder_migration_dbs: Vec<PathBuf>,
 }
 
 impl Default for ScanResult {
@@ -199,6 +202,7 @@ impl Default for ScanResult {
             devin_session_unreadable: 0,
             copilot_vscode_sessions: Vec::new(),
             bb_dbs: Vec::new(),
+            qoder_migration_dbs: Vec::new(),
         }
     }
 }
@@ -487,7 +491,7 @@ fn is_openclaw_compaction_checkpoint(file_name: &str) -> bool {
     !session_id.is_empty() && is_uuid(checkpoint_id)
 }
 
-/// Discover `<account>/sessions/<session>/messages.jsonl` under `~/.aside/u`.
+/// Discover `<account>/bayside.sqlite` and `<account>/sessions/<session>/messages.jsonl` under `~/.aside/u`.
 ///
 /// Deliberately NOT `scan_directory`, and not expressible as a pattern there,
 /// for two reasons that are both load-bearing:
@@ -516,6 +520,10 @@ fn scan_aside_accounts(root: &Path) -> Vec<PathBuf> {
         if !account.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
+        let bayside_db = account.path().join("bayside.sqlite");
+        if std::fs::symlink_metadata(&bayside_db).is_ok_and(|meta| meta.is_file()) {
+            paths.push(bayside_db);
+        }
         let sessions = account.path().join("sessions");
         if !std::fs::symlink_metadata(&sessions).is_ok_and(|meta| meta.is_dir()) {
             continue;
@@ -537,10 +545,80 @@ fn scan_aside_accounts(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
+struct DiscoveredFile {
+    path: PathBuf,
+    /// Regular non-symlink child dirent (`depth > 0`) from `WalkDir`.
+    regular_dirent: bool,
+}
+
+/// Resolves regular `WalkDir` leaves via cached parent canonicalization; symlinks
+/// and `depth == 0` roots fall back to `std::fs::canonicalize`.
+#[derive(Default)]
+struct CanonicalPathCache {
+    dirs: HashMap<PathBuf, Option<PathBuf>>,
+    direct_paths: HashSet<PathBuf>,
+}
+
+impl CanonicalPathCache {
+    fn mark_direct(&mut self, path: &Path) {
+        self.direct_paths.insert(path.to_path_buf());
+    }
+
+    fn canonicalize_discovered(&mut self, entry: &DiscoveredFile) -> PathBuf {
+        if !entry.regular_dirent {
+            self.mark_direct(&entry.path);
+            return std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+        }
+        self.canonicalize_regular(&entry.path)
+    }
+
+    fn canonicalize_known(&mut self, path: &Path) -> PathBuf {
+        if self.direct_paths.contains(path) {
+            return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        }
+        self.canonicalize_regular(path)
+    }
+
+    fn canonicalize_regular(&mut self, path: &Path) -> PathBuf {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            if let Some(cached) = self.dirs.get(parent) {
+                if let Some(canonical_parent) = cached {
+                    return canonical_parent.join(file_name);
+                }
+            } else {
+                let resolved = std::fs::canonicalize(parent).ok();
+                let result = resolved.as_ref().map(|dir| dir.join(file_name));
+                self.dirs.insert(parent.to_path_buf(), resolved);
+                if let Some(key) = result {
+                    return key;
+                }
+            }
+        }
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 /// Scan a single directory for session files
 pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
+    scan_directory_entries(root, pattern)
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect()
+}
+
+fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
     if !std::path::Path::new(root).exists() {
         return Vec::new();
+    }
+
+    if pattern == "mcode-runtime" {
+        return crate::sessions::mcode::runtime::manifests(Path::new(root))
+            .into_iter()
+            .map(|path| DiscoveredFile {
+                path,
+                regular_dirent: true,
+            })
+            .collect();
     }
 
     // #1153: `~/.config/Code/logs` can hold tens of thousands of entries
@@ -557,7 +635,7 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
     // and merely unpruned.
     let prune_extension_siblings = pattern == "codebuddy-extension-log";
 
-    let mut paths: Vec<PathBuf> = WalkDir::new(root)
+    let mut entries: Vec<DiscoveredFile> = WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| {
             if !prune_extension_siblings || !e.file_type().is_dir() {
@@ -606,6 +684,12 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
                                 date.len() == 10
                                     && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
                             })
+                }
+                "*.jsonl|*.jsonl.zst" => {
+                    file_name.ends_with(".jsonl")
+                        // Prefer the live copy, even for rows without a dedup key.
+                        || (file_name.ends_with(".jsonl.zst")
+                            && !path.with_extension("").is_file())
                 }
                 "proma-session" => {
                     file_name.ends_with(".jsonl")
@@ -809,10 +893,17 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
                             .unwrap_or(false)
                 }
                 "wire.jsonl" => file_name == "wire.jsonl",
-                // fx (vercel-labs/fx): one `usage-v2.json` per session
-                // directory under `~/.fx/sessions/<id>/`. WalkDir recursion
-                // picks up every session's snapshot.
-                "usage-v2.json" => file_name == "usage-v2.json",
+                "fx-usage" => {
+                    file_name == "usage-v2.json"
+                        || (file_name == "log.jsonl"
+                            && path.parent().and_then(Path::parent).is_some_and(|dir| {
+                                dir == Path::new(root).join("v2")
+                                    || (Path::new(root)
+                                        .file_name()
+                                        .is_some_and(|name| name == "v2")
+                                        && dir == Path::new(root))
+                            }))
+                }
                 "updates.jsonl" => file_name == "updates.jsonl",
                 "unified.jsonl" => file_name == "unified.jsonl",
                 "events.jsonl" => file_name == "events.jsonl",
@@ -843,13 +934,19 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
                 _ => false,
             }
         })
-        .map(|e| e.path().to_path_buf())
+        .map(|e| {
+            let file_type = e.file_type();
+            DiscoveredFile {
+                regular_dirent: e.depth() > 0 && file_type.is_file() && !file_type.is_symlink(),
+                path: e.into_path(),
+            }
+        })
         .collect();
-    // Sort for deterministic ordering. sort_unstable() is sufficient (no stability
+    // Sort for deterministic ordering. sort_unstable_by() is sufficient (no stability
     // requirement for PathBuf) and avoids allocation. Note: ordering is byte-lexical,
     // not case-normalized (known Windows/macOS caveat for mixed-case paths).
-    paths.sort_unstable();
-    paths
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    entries
 }
 
 /// Parse a `TOKSCALE_EXTRA_DIRS`-formatted string into (ClientId, path) pairs.
@@ -925,12 +1022,148 @@ fn join_native_path(root: &std::path::Path, relative: &str) -> std::path::PathBu
     path
 }
 
+/// Additional conversation-database roots of Antigravity IDE/desktop extension installs.
+///
+/// Stable and Insiders builds use sibling application directories beneath the
+/// Gemini home. The client definition already scans the stable root under
+/// `<home>/.gemini`; add the Insiders sibling there, plus both app roots under
+/// a distinct `GEMINI_CLI_HOME`. Explicit `--home` scans disable that override,
+/// and canonical Gemini homes are deduplicated before roots are expanded.
+fn additional_antigravity_extension_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let default_gemini_home = join_native_path(Path::new(home_dir), ".gemini");
+    let mut roots = vec![default_gemini_home
+        .join("antigravity-insiders")
+        .join("conversations")];
+
+    if use_env_roots {
+        let env_gemini_home = PathBuf::from(
+            PathRoot::EnvVar {
+                var: "GEMINI_CLI_HOME",
+                fallback_relative: ".gemini",
+            }
+            .resolve_with_env_strategy(home_dir, use_env_roots),
+        );
+        let default_key = std::fs::canonicalize(&default_gemini_home)
+            .unwrap_or_else(|_| default_gemini_home.clone());
+        let env_key =
+            std::fs::canonicalize(&env_gemini_home).unwrap_or_else(|_| env_gemini_home.clone());
+        if env_key != default_key {
+            roots.extend(
+                ["antigravity", "antigravity-insiders"]
+                    .into_iter()
+                    .map(|app_dir| env_gemini_home.join(app_dir).join("conversations")),
+            );
+        }
+    }
+
+    roots
+}
+
+/// Discover Antigravity CLI conversations held in T3 Code's isolated
+/// per-provider homes.
+///
+/// The standard client location derives from `GEMINI_CLI_HOME`, but T3 starts
+/// differently named providers with their own roots. Restrict discovery to the
+/// single provider-home level and its known conversations directory, rather
+/// than recursing through the much larger brain/transcript trees underneath.
+fn discover_t3_antigravity_cli_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let t3_home = if use_env_roots {
+        std::env::var("T3CODE_HOME")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(|value| expand_tilde_path_with_home(&value, home_dir))
+            .unwrap_or_else(|| PathBuf::from(home_dir).join(".t3"))
+    } else {
+        PathBuf::from(home_dir).join(".t3")
+    };
+    let providers_dir = join_native_path(&t3_home, "userdata/providers/antigravity");
+    let Ok(providers) = std::fs::read_dir(providers_dir) else {
+        return Vec::new();
+    };
+    let mut roots = providers
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| join_native_path(&entry.path(), "antigravity-acp/conversations"))
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    roots
+}
+
+/// Electron's userData location varies by platform. Check the conventional
+/// home-relative layouts as well so an offline copy works with --home.
+/// An explicit home must never pick up the host's roaming/config directory.
+fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut bases = ["AppData/Roaming", "Library/Application Support", ".config"]
+        .map(|dir| join_native_path(Path::new(home_dir), dir))
+        .to_vec();
+    if use_env_roots && cfg!(any(windows, target_os = "linux")) {
+        let variable = if cfg!(windows) {
+            "APPDATA"
+        } else {
+            "XDG_CONFIG_HOME"
+        };
+        if let Some(root) = std::env::var_os(variable)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            bases.push(root);
+        }
+    }
+
+    let mut roots = Vec::new();
+    for base in dedup_dbs_by_canonical_path(bases) {
+        let agents = join_native_path(&base, "orca/agy-sessions");
+        let Ok(entries) = std::fs::read_dir(agents) else {
+            continue;
+        };
+        for agent in entries.flatten() {
+            if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let conversations = agent.path().join("conversations");
+            if conversations
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+            {
+                roots.push(conversations);
+            }
+        }
+    }
+    roots.sort_unstable();
+    roots
+}
+
 pub fn built_in_extra_scan_paths_for(
     home_dir: &str,
     enabled: &HashSet<ClientId>,
     use_env_roots: bool,
 ) -> Vec<(ClientId, PathBuf)> {
     let mut paths = Vec::new();
+
+    if enabled.contains(&ClientId::AntigravityCli) {
+        paths.extend(
+            discover_t3_antigravity_cli_conversation_roots(home_dir, use_env_roots)
+                .into_iter()
+                .chain(orca_conversation_roots(home_dir, use_env_roots))
+                .map(|path| (ClientId::AntigravityCli, path)),
+        );
+    }
+
+    if enabled.contains(&ClientId::AntigravityExtension) {
+        paths.extend(
+            additional_antigravity_extension_conversation_roots(home_dir, use_env_roots)
+                .into_iter()
+                .map(|path| (ClientId::AntigravityExtension, path)),
+        );
+    }
 
     if enabled.contains(&ClientId::Claude) {
         // `transcripts` is a sibling of the registered `projects` root, not a
@@ -1948,6 +2181,69 @@ pub fn devin_cli_additional_roots(home_dir: &str, use_env_roots: bool) -> Vec<Pa
     roots
 }
 
+fn is_qoder_desktop_user_data_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("com.qoder.") || lower.starts_with("com.qodercn.")
+}
+
+/// Discover Qoder Desktop's `sessionMigration.sqlite` ledgers across macOS,
+/// Windows, and Linux Electron `userData` roots (`com.qoder.*` / `com.qodercn.*`).
+///
+/// Mirrors how other Desktop clients resolve OS app-data roots so `--home`
+/// tests stay isolated from host environment variables (`use_env_roots = false`).
+fn discover_qoder_migration_dbs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let home = Path::new(home_dir);
+    let mut app_data_roots: Vec<PathBuf> = vec![
+        join_native_path(home, "Library/Application Support"),
+        join_native_path(home, "AppData/Roaming"),
+        join_native_path(home, ".config"),
+    ];
+
+    if cfg!(target_os = "windows") && use_env_roots {
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+            app_data_roots.push(PathBuf::from(app_data));
+        }
+    }
+    if cfg!(all(unix, not(target_os = "macos"))) && use_env_roots {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            app_data_roots.push(xdg);
+        }
+    }
+
+    let mut dbs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for root in app_data_roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_qoder_desktop_user_data_dir_name(&name) {
+                continue;
+            }
+            let db_path = entry.path().join("sessionMigration.sqlite");
+            if !db_path.is_file() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&db_path).unwrap_or(db_path);
+            if seen.insert(canonical.clone()) {
+                // Keep the canonicalized path so SQLite and `-wal` fingerprint
+                // checks resolve the same real file when the ledger is a symlink.
+                dbs.push(canonical);
+            }
+        }
+    }
+
+    dbs.sort();
+    dbs
+}
+
 // Goose CLI uses the native roaming directory; Desktop synthesizes APPDATA
 // from HOME when it is absent. Keep selection independent of the system lookup
 // so both layouts can be tested without fixtures in the real Windows profile.
@@ -2531,7 +2827,16 @@ fn scan_all_clients_with_env_strategy_inner(
 
     for (client_id, path) in extra_scan_paths_for(scanner_settings, &enabled_with_lookups) {
         warn_if_escapes_home(Path::new(home_dir), client_id, &path);
-        if client_id == ClientId::Proma {
+        if client_id == ClientId::Mcode && path.ends_with("v2/sessions") {
+            // Only an explicit runtime root opts in. Other paths still hold captures.
+            push_unique_scan_task_with_pattern(
+                &mut tasks,
+                &mut seen_scan_roots,
+                client_id,
+                path,
+                "mcode-runtime",
+            );
+        } else if client_id == ClientId::Proma {
             for root in crate::sessions::proma::session_roots(&path) {
                 push_unique_scan_task(&mut tasks, &mut seen_scan_roots, client_id, root);
             }
@@ -3048,6 +3353,10 @@ fn scan_all_clients_with_env_strategy_inner(
         result.bb_dbs = discover_bb_dbs(home_dir, use_env_roots, bb_roots);
     }
 
+    if enabled.contains(&ClientId::Qoder) {
+        result.qoder_migration_dbs = discover_qoder_migration_dbs(home_dir, use_env_roots);
+    }
+
     if enabled.contains(&ClientId::Hermes) {
         // Scan each candidate Hermes home (primary root plus native Windows
         // fallbacks). The first candidate whose `state.db` exists becomes the
@@ -3454,8 +3763,14 @@ fn scan_all_clients_with_env_strategy_inner(
                 // `scan_aside_accounts` for why its declared pattern is inert.
                 let files = if client_id == ClientId::Aside {
                     scan_aside_accounts(Path::new(&path))
+                        .into_iter()
+                        .map(|path| DiscoveredFile {
+                            path,
+                            regular_dirent: false,
+                        })
+                        .collect()
                 } else {
-                    scan_directory(&path, pattern)
+                    scan_directory_entries(&path, pattern)
                 };
                 (client_id, path, files)
             })
@@ -3463,17 +3778,18 @@ fn scan_all_clients_with_env_strategy_inner(
     };
     let scan_workers = std::thread::available_parallelism()
         .map_or(2, |cores| cores.get().min(SCAN_WORKER_CEILING));
-    let scan_results: Vec<(ClientId, String, Vec<PathBuf>)> = match rayon::ThreadPoolBuilder::new()
-        .num_threads(scan_workers)
-        .thread_name(|i| format!("tokscale-scan-{i}"))
-        .build()
-    {
-        Ok(pool) => pool.install(|| scan(tasks)),
-        // A pool that will not build is not worth failing the scan over. The
-        // global pool still produces correct results, just with the contention
-        // this cap exists to avoid.
-        Err(_) => scan(tasks),
-    };
+    let scan_results: Vec<(ClientId, String, Vec<DiscoveredFile>)> =
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(scan_workers)
+            .thread_name(|i| format!("tokscale-scan-{i}"))
+            .build()
+        {
+            Ok(pool) => pool.install(|| scan(tasks)),
+            // A pool that will not build is not worth failing the scan over. The
+            // global pool still produces correct results, just with the contention
+            // this cap exists to avoid.
+            Err(_) => scan(tasks),
+        };
 
     // Aggregate results, deduplicating canonical file paths across overlapping
     // roots while preserving one copy per client. Cherry Studio's V1 and V2
@@ -3481,20 +3797,25 @@ fn scan_all_clients_with_env_strategy_inner(
     // its path selection until V2 can win over a V1 counterpart.
     let mut seen: HashSet<(ClientId, PathBuf)> = HashSet::new();
     let mut cherry_files: Vec<(bool, String, PathBuf)> = Vec::new();
+    let mut canonical_cache = CanonicalPathCache::default();
     for (client_id, root, files) in scan_results {
-        for file in files {
+        for discovered in files {
             if client_id == ClientId::CherryStudio {
                 let is_v2 = is_cherrystudio_v2_root(Path::new(&root));
-                let rel = file
+                let rel = discovered
+                    .path
                     .strip_prefix(&root)
-                    .unwrap_or(&file)
+                    .unwrap_or(&discovered.path)
                     .to_string_lossy()
                     .to_string();
-                cherry_files.push((is_v2, rel, file));
+                if !discovered.regular_dirent {
+                    canonical_cache.mark_direct(&discovered.path);
+                }
+                cherry_files.push((is_v2, rel, discovered.path));
             } else {
-                let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                let key = canonical_cache.canonicalize_discovered(&discovered);
                 if seen.insert((client_id, key)) {
-                    result.get_mut(client_id).push(file);
+                    result.get_mut(client_id).push(discovered.path);
                 }
             }
         }
@@ -3510,7 +3831,7 @@ fn scan_all_clients_with_env_strategy_inner(
     result.micode_dbs = dedup_dbs_by_canonical_path(micode_dbs);
 
     for file in dedupe_cherrystudio_transcripts(cherry_files) {
-        let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        let key = canonical_cache.canonicalize_known(&file);
         if seen.insert((ClientId::CherryStudio, key)) {
             result.get_mut(ClientId::CherryStudio).push(file);
         }
@@ -3531,12 +3852,11 @@ fn scan_all_clients_with_env_strategy_inner(
                 crate::sessions::openclaw::classify_openclaw_jsonl(path)
                     == crate::sessions::openclaw::OpenClawJsonlKind::CodexRollout
             })
-            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+            .map(|path| canonical_cache.canonicalize_known(path))
             .collect();
         if !openclaw_rollouts.is_empty() {
             result.get_mut(ClientId::Codex).retain(|path| {
-                let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                !openclaw_rollouts.contains(&key)
+                !openclaw_rollouts.contains(&canonical_cache.canonicalize_known(path))
             });
         }
     }
@@ -6290,6 +6610,284 @@ mod tests {
             &settings,
         );
         assert_eq!(hermes_only.hermes_db_paths(), vec![profile_db]);
+    }
+
+    fn setup_t3_antigravity_profile(t3_home: &Path, profile: &str) -> PathBuf {
+        let conversations = join_native_path(
+            t3_home,
+            &format!("userdata/providers/antigravity/{profile}/antigravity-acp/conversations"),
+        );
+        fs::create_dir_all(&conversations).unwrap();
+        conversations
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_scans_stable_and_insiders_conversations() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        env.remove("GEMINI_CLI_HOME");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let stable = home.join(".gemini/antigravity/conversations");
+        let insiders = home.join(".gemini/antigravity-insiders/conversations");
+        fs::create_dir_all(&stable).unwrap();
+        fs::create_dir_all(&insiders).unwrap();
+
+        let stable_db = stable.join("stable.db");
+        let insiders_db = insiders.join("insiders.db");
+        File::create(&stable_db).unwrap();
+        File::create(&insiders_db).unwrap();
+        for name in ["stable.db-wal", "stable.db-shm", "legacy.pb"] {
+            File::create(stable.join(name)).unwrap();
+        }
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["antigravity-extension".to_string()],
+            true,
+        );
+        let mut found = result.get(ClientId::AntigravityExtension).clone();
+        found.sort_unstable();
+        let mut expected = vec![stable_db, insiders_db];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_gemini_cli_home_adds_roots_and_home_isolation() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let env_gemini_home = dir.path().join("env-gemini");
+        env.set("GEMINI_CLI_HOME", &env_gemini_home);
+
+        let mut default_dbs = Vec::new();
+        let mut env_dbs = Vec::new();
+        for app_dir in ["antigravity", "antigravity-insiders"] {
+            let default_root = home.join(".gemini").join(app_dir).join("conversations");
+            let env_root = env_gemini_home.join(app_dir).join("conversations");
+            fs::create_dir_all(&default_root).unwrap();
+            fs::create_dir_all(&env_root).unwrap();
+            let default_db = default_root.join("default.db");
+            let env_db = env_root.join("env.db");
+            File::create(&default_db).unwrap();
+            File::create(&env_db).unwrap();
+            default_dbs.push(default_db);
+            env_dbs.push(env_db);
+        }
+
+        let scan = |use_env_roots| {
+            let result = scan_all_clients_with_env_strategy(
+                home.to_str().unwrap(),
+                &["antigravity-extension".to_string()],
+                use_env_roots,
+            );
+            let mut found = result.get(ClientId::AntigravityExtension).clone();
+            found.sort_unstable();
+            found
+        };
+
+        let mut all_dbs = default_dbs.clone();
+        all_dbs.extend(env_dbs);
+        all_dbs.sort_unstable();
+        assert_eq!(scan(true), all_dbs);
+
+        default_dbs.sort_unstable();
+        assert_eq!(
+            scan(false),
+            default_dbs,
+            "an explicit --home must ignore GEMINI_CLI_HOME"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_deduplicates_gemini_cli_home_default_overlap() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        env.set("GEMINI_CLI_HOME", home.join(".gemini"));
+
+        let stable_db = home.join(".gemini/antigravity/conversations/stable.db");
+        let insiders_db = home.join(".gemini/antigravity-insiders/conversations/insiders.db");
+        fs::create_dir_all(stable_db.parent().unwrap()).unwrap();
+        fs::create_dir_all(insiders_db.parent().unwrap()).unwrap();
+        File::create(&stable_db).unwrap();
+        File::create(&insiders_db).unwrap();
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["antigravity-extension".to_string()],
+            true,
+        );
+        let mut found = result.get(ClientId::AntigravityExtension).clone();
+        found.sort_unstable();
+        let mut expected = vec![stable_db, insiders_db];
+        expected.sort_unstable();
+        assert_eq!(found, expected, "overlapping Gemini homes must scan once");
+    }
+
+    #[test]
+    #[serial]
+    fn test_t3_antigravity_home_env_override_blank_tilde_and_home_isolation() {
+        let home = TempDir::new().unwrap();
+        let custom = TempDir::new().unwrap();
+        let custom_profile = setup_t3_antigravity_profile(custom.path(), "profile-a");
+        let home_profile = setup_t3_antigravity_profile(&home.path().join(".t3"), "profile-b");
+        let mut env = EnvGuard::capture(&["T3CODE_HOME"]);
+        env.set("T3CODE_HOME", custom.path());
+        let enabled = HashSet::from([ClientId::AntigravityCli]);
+
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+            vec![(ClientId::AntigravityCli, custom_profile)],
+            "T3CODE_HOME must relocate the provider root when env roots are enabled"
+        );
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, false),
+            vec![(ClientId::AntigravityCli, home_profile.clone())],
+            "an explicit --home must resolve T3 roots against it and ignore T3CODE_HOME"
+        );
+
+        for value in ["", "   "] {
+            env.set("T3CODE_HOME", value);
+            assert_eq!(
+                built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+                vec![(ClientId::AntigravityCli, home_profile.clone())],
+                "blank T3CODE_HOME ({value:?}) must fall back to <home>/.t3"
+            );
+        }
+
+        let tilde_profile =
+            setup_t3_antigravity_profile(&home.path().join("custom-t3"), "profile-c");
+        env.set("T3CODE_HOME", "~/custom-t3");
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+            vec![(ClientId::AntigravityCli, tilde_profile)],
+            "T3CODE_HOME must expand ~ against the scan home"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn orca_discovery_respects_home_scope_and_skips_non_conversation_data() {
+        let mut env = EnvGuard::capture(&["APPDATA", "XDG_CONFIG_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let external = tmp.path().join("config");
+        env.set(
+            if cfg!(windows) {
+                "APPDATA"
+            } else {
+                "XDG_CONFIG_HOME"
+            },
+            &external,
+        );
+        let home_str = home.to_str().unwrap();
+        let enabled = HashSet::from([ClientId::AntigravityCli]);
+        assert!(orca_conversation_roots(home_str, true).is_empty());
+        let mut expected = Vec::new();
+        for base in [
+            home.join("AppData/Roaming"),
+            home.join(".config"),
+            home.join("Library/Application Support"),
+            external.clone(),
+        ] {
+            let agent = base.join("orca/agy-sessions/abc123");
+            let conversations = agent.join("conversations");
+            fs::create_dir_all(&conversations).unwrap();
+            fs::write(conversations.join("session.db"), []).unwrap();
+            fs::write(agent.join("conversation_summaries.db"), []).unwrap();
+            fs::create_dir_all(agent.join("brain/other/conversations")).unwrap();
+            fs::write(agent.join("brain/other/conversations/ignored.db"), []).unwrap();
+            if base != external {
+                expected.push(conversations);
+            }
+        }
+        expected.sort();
+        assert_eq!(orca_conversation_roots(home_str, false), expected);
+        assert_eq!(
+            built_in_extra_scan_paths_for(home_str, &enabled, true).len(),
+            expected.len() + usize::from(cfg!(any(windows, target_os = "linux")))
+        );
+        assert!(built_in_extra_scan_paths_for(home_str, &HashSet::new(), true).is_empty());
+        let settings = serde_json::from_value(serde_json::json!({
+            "extraScanPaths": {"antigravity-cli":[expected[0]]}
+        }))
+        .unwrap();
+        let scan = scan_all_clients_with_scanner_settings(
+            home_str,
+            &["antigravity-cli".into()],
+            false,
+            &settings,
+        );
+        assert_eq!(scan.get(ClientId::AntigravityCli).len(), 3);
+        assert!(scan
+            .get(ClientId::AntigravityCli)
+            .iter()
+            .all(|p| p.ends_with("session.db")));
+    }
+
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_with_scanner_settings_discovers_t3_antigravity_conversation_roots() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME", "T3CODE_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        env.remove("T3CODE_HOME");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        env.set("GEMINI_CLI_HOME", home.join(".gemini"));
+
+        let providers_dir = home.join(".t3/userdata/providers/antigravity");
+        let mut conversations = Vec::new();
+        for provider in ["provider-a", "provider-b"] {
+            let root = providers_dir
+                .join(provider)
+                .join("antigravity-acp/conversations");
+            fs::create_dir_all(&root).unwrap();
+            File::create(root.join(format!("{provider}.db"))).unwrap();
+            conversations.push(root);
+        }
+
+        // Do not mistake deeper transcript or lookalike directories for other
+        // provider conversation roots.
+        let transcript = providers_dir.join(
+            "provider-a/antigravity-acp/brain/run/.system_generated/logs/transcript_full.jsonl",
+        );
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        File::create(&transcript).unwrap();
+        let lookalike = providers_dir.join("provider-a/other-surface/conversations/ignored.db");
+        fs::create_dir_all(lookalike.parent().unwrap()).unwrap();
+        File::create(&lookalike).unwrap();
+        File::create(providers_dir.join("provider-c")).unwrap();
+
+        let settings: ScannerSettings = serde_json::from_value(serde_json::json!({
+            "extraScanPaths": {
+                // The same root can appear in the new discovery and an older
+                // hand-maintained configuration; its files still count once.
+                "antigravity-cli": [conversations[0]]
+            }
+        }))
+        .unwrap();
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["antigravity-cli".to_string()],
+            true,
+            &settings,
+        );
+        assert_eq!(result.get(ClientId::AntigravityCli).len(), 2);
+
+        let codex_only = HashSet::from([ClientId::Codex]);
+        assert!(
+            built_in_extra_scan_paths_for(home.to_str().unwrap(), &codex_only, true)
+                .iter()
+                .all(|(client, _)| *client != ClientId::AntigravityCli)
+        );
     }
 
     #[test]
@@ -10580,5 +11178,99 @@ mod tests {
             Some(epoch + std::time::Duration::from_secs(1)),
             Some(epoch),
         ));
+    }
+
+    #[test]
+    fn canonical_path_cache_matches_fs_canonicalize_across_regular_unicode_and_depth0_entries() {
+        let temp = TempDir::new().unwrap();
+        let nested = temp.path().join("sessions/2026/12");
+        fs::create_dir_all(&nested).unwrap();
+        let regular = nested.join("rollout-café-01.jsonl");
+        let second = nested.join("rollout-02.jsonl");
+        fs::write(&regular, "{}\n").unwrap();
+        fs::write(&second, "{}\n").unwrap();
+
+        let entries = scan_directory_entries(temp.path().to_str().unwrap(), "*.jsonl");
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.regular_dirent));
+
+        let mut cache = CanonicalPathCache::default();
+        for entry in &entries {
+            let expected = fs::canonicalize(&entry.path).unwrap();
+            assert_eq!(cache.canonicalize_discovered(entry), expected);
+            assert_eq!(cache.canonicalize_known(&entry.path), expected);
+        }
+        assert_eq!(cache.dirs.len(), 1);
+
+        // Single-file root (`depth == 0`) falls back to direct canonicalize.
+        let single = scan_directory_entries(regular.to_str().unwrap(), "*.jsonl");
+        assert_eq!(single.len(), 1);
+        assert!(!single[0].regular_dirent);
+        assert_eq!(
+            cache.canonicalize_discovered(&single[0]),
+            fs::canonicalize(&regular).unwrap()
+        );
+
+        let missing = DiscoveredFile {
+            path: temp.path().join("missing-dir/ghost.jsonl"),
+            regular_dirent: true,
+        };
+        assert_eq!(cache.canonicalize_discovered(&missing), missing.path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_cache_preserves_symlink_dedup_and_openclaw_ownership() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let codex_day = home.join(".codex/sessions/2026/12");
+        let oc_dir = home.join(".openclaw/agents/main/agent/codex-home/sessions/2026/12");
+        fs::create_dir_all(&codex_day).unwrap();
+        fs::create_dir_all(&oc_dir).unwrap();
+
+        let real = codex_day.join("rollout-real.jsonl");
+        let oc_file = oc_dir.join("rollout-oc.jsonl");
+        fs::write(&real, "{}\n").unwrap();
+        fs::write(&oc_file, "{}\n").unwrap();
+
+        symlink(&real, codex_day.join("rollout-link.jsonl")).unwrap();
+        // Direct file symlink inside Codex's tree exercises `direct_paths` in `canonicalize_known`.
+        symlink(&oc_file, codex_day.join("rollout-oc-link.jsonl")).unwrap();
+        // Subtree symlink survives scan-root dedup and exercises `CanonicalPathCache`.
+        let dir_link = home.join("linked-codex-subtree");
+        let oc_link = home.join("linked-oc-codex");
+        symlink(home.join(".codex/sessions/2026"), &dir_link).unwrap();
+        symlink(&oc_dir, &oc_link).unwrap();
+
+        let mut settings = ScannerSettings::default();
+        settings
+            .extra_scan_paths
+            .entry("codex".to_string())
+            .or_default()
+            .extend([dir_link, oc_link]);
+
+        let clients = ["codex".to_string(), "openclaw".to_string()];
+        let first = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &clients,
+            false,
+            &settings,
+        );
+        let second = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &clients,
+            false,
+            &settings,
+        );
+
+        assert_eq!(first.get(ClientId::OpenClaw).len(), 1);
+        assert_eq!(first.get(ClientId::Codex).len(), 1);
+        assert_eq!(first.get(ClientId::Codex), second.get(ClientId::Codex));
+        assert_eq!(
+            fs::canonicalize(&first.get(ClientId::Codex)[0]).unwrap(),
+            fs::canonicalize(&real).unwrap()
+        );
     }
 }

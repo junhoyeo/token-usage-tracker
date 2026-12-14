@@ -18,6 +18,9 @@ export async function GET() {
           ...session,
           username: refreshed.username,
           displayName: refreshed.displayName,
+          ...(typeof refreshed.displayNameCustom === "boolean"
+            ? { displayNameCustom: refreshed.displayNameCustom }
+            : {}),
           avatarUrl: refreshed.avatarUrl,
         }
       : session,

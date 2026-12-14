@@ -25,6 +25,15 @@ import {
   type ReportDateRange,
 } from "@/lib/reportingPeriods";
 import { parseProfileCustomRange } from "@/lib/profileCustomRange";
+import {
+  addUsageParts,
+  emptyUsageParts,
+  filterSourceBreakdown,
+  isHiddenClient,
+  isHiddenModel,
+  parseHiddenUsage,
+  type UsageParts,
+} from "@/lib/hiddenUsage";
 
 const LEGACY_CLIENT_ALIASES: Record<string, string> = { kilocode: "kilo" };
 function normalizeClientId(id: string): string {
@@ -228,7 +237,7 @@ async function getPublicProfileData(
       )
     : eq(submissions.userId, user.id);
 
-  const [statsResult, latestSubmissionResult, rankResult, dailyData] =
+  const [statsResult, latestSubmissionResult, rankResult, rawDailyData] =
     await Promise.all([
       db
         .select({
@@ -321,6 +330,43 @@ async function getPublicProfileData(
 
   const [stats] = statsResult;
   const [latestSubmission] = latestSubmissionResult;
+
+  // Hidden clients and models are not listed by name anywhere below. Totals,
+  // ranks and day scalars keep them; their share is reported as one unnamed
+  // amount (`hiddenUsage`), and the token-type totals derived from client
+  // entries add it back so they still match the stored totals.
+  const hiddenList = parseHiddenUsage(user.hiddenUsage);
+  const hiddenByDate = new Map<string, UsageParts>();
+  // Every client and model the day aggregation below can surface, hidden or
+  // not, read the same way it reads them: a `models` map, even an empty one,
+  // wins over a legacy `modelId`. Names only known from submission metadata
+  // stay listed through the fallback further down.
+  const breakdownNames = { clients: new Set<string>(), models: new Set<string>() };
+  if (hiddenList) {
+    for (const day of rawDailyData) {
+      for (const [client, entry] of Object.entries(day.sourceBreakdown ?? {})) {
+        breakdownNames.clients.add(normalizeClientId(client));
+        const models = entry?.models
+          ? Object.keys(entry.models)
+          : entry?.modelId ? [entry.modelId] : [];
+        // Under a hidden client, a legacy `modelId` beside an empty map is
+        // hidden too: keep its name out of the metadata fallback.
+        if (models.length === 0 && entry?.modelId && isHiddenClient(hiddenList, client)) {
+          models.push(entry.modelId);
+        }
+        for (const model of models) breakdownNames.models.add(model);
+      }
+    }
+  }
+  const dailyData = hiddenList
+    ? rawDailyData.map((day) => {
+        const visible = filterSourceBreakdown(day.sourceBreakdown, hiddenList);
+        if (!visible.changed) return day;
+        const hidden = hiddenByDate.get(day.date) ?? emptyUsageParts();
+        hiddenByDate.set(day.date, addUsageParts(hidden, visible.hidden));
+        return { ...day, sourceBreakdown: visible.breakdown };
+      })
+    : rawDailyData;
   // Calendar months stay anchored to UTC today; ahead-of-UTC day buckets remain in their month.
   const rangeAnchor = getProfileRangeAnchor(stats?.latestDate, now);
   const periodRange = getProfileDateRange(
@@ -689,6 +735,12 @@ async function getPublicProfileData(
         totals.cacheWriteTokens += clientData.cacheWrite || 0;
         totals.reasoningTokens += clientData.reasoning || 0;
       }
+      const hidden = hiddenByDate.get(day.date);
+      if (hidden) {
+        totals.cacheReadTokens += hidden.cacheRead;
+        totals.cacheWriteTokens += hidden.cacheWrite;
+        totals.reasoningTokens += hidden.reasoning;
+      }
 
       return totals;
     },
@@ -714,6 +766,12 @@ async function getPublicProfileData(
       dayCacheRead += clientData.cacheRead || 0;
       dayCacheWrite += clientData.cacheWrite || 0;
       dayReasoning += clientData.reasoning || 0;
+    }
+    const dayHidden = hiddenByDate.get(day.date);
+    if (dayHidden) {
+      dayCacheRead += dayHidden.cacheRead;
+      dayCacheWrite += dayHidden.cacheWrite;
+      dayReasoning += dayHidden.reasoning;
     }
 
     return {
@@ -782,6 +840,42 @@ async function getPublicProfileData(
     (model) => model !== "<synthetic>",
   );
   const isPeriodFiltered = period !== "all";
+  // Over the same days as `modelUsage`, so the hidden line sits beside it.
+  const hiddenUsage = hiddenList
+    ? scopedContributions.reduce(
+        (sum, day) => {
+          const hidden = hiddenByDate.get(day.date);
+          if (hidden) {
+            sum.tokens += hidden.tokens;
+            sum.cost += hidden.cost;
+          }
+          return sum;
+        },
+        { tokens: 0, cost: 0 },
+      )
+    : null;
+  // `sourcesUsed` / `modelsUsed` only say a client or model occurred, so they
+  // cannot tell a visible client from one whose every model is hidden. An
+  // owner with a hide list gets the names from the filtered day rows, plus
+  // the visible names that no breakdown mentions (legacy rows without one).
+  const lifetimeClients = hiddenList
+    ? Array.from(new Set([
+        ...contributions.flatMap((day) => Object.keys(day.clients)),
+        ...(latestSubmission?.sourcesUsed || []).filter(
+          (client) =>
+            !isHiddenClient(hiddenList, client) &&
+            !breakdownNames.clients.has(normalizeClientId(client)),
+        ),
+      ]))
+    : latestSubmission?.sourcesUsed || [];
+  const lifetimeModels = hiddenList
+    ? Array.from(new Set([
+        ...contributions.flatMap((day) => Object.keys(day.models)),
+        ...(latestSubmission?.modelsUsed || []).filter(
+          (model) => !isHiddenModel(hiddenList, model) && !breakdownNames.models.has(model),
+        ),
+      ])).filter((model) => model !== "<synthetic>")
+    : latestSubmission?.modelsUsed || [];
 
   return {
     user: {
@@ -839,17 +933,16 @@ async function getPublicProfileData(
       cliVersion: latestSubmission?.cliVersion,
       schemaVersion: latestSubmission?.schemaVersion,
     }),
-    clients: isPeriodFiltered
-      ? periodClients
-      : latestSubmission?.sourcesUsed || [],
-    models: isPeriodFiltered
-      ? periodModels
-      : latestSubmission?.modelsUsed || [],
+    clients: isPeriodFiltered ? periodClients : lifetimeClients,
+    models: isPeriodFiltered ? periodModels : lifetimeModels,
     mcpServers: latestSubmission?.mcpServers || [],
     // Sticky per-user flag: true once any accepted submission carried a
     // backfill provenance tag (badge-only; ranking is unaffected).
     hasBackfill: latestSubmission?.hasBackfill ?? false,
     modelUsage,
+    ...(hiddenUsage && (hiddenUsage.tokens > 0 || hiddenUsage.cost > 0)
+      ? { hiddenUsage }
+      : {}),
     contributions: graphContributions,
   };
 }

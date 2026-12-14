@@ -5,6 +5,10 @@
 //! `session.json` (workspace root + authoritative timestamps) and the shared
 //! `~/.fx/sessions/index.json` (human-readable session title).
 //!
+//! fx 0.0.20 also writes `sessions/v2/<sessionId>/log.jsonl`. Its durable
+//! state records cumulative tokens without a per-model split or cost, so
+//! native log totals are reported under `fx-unknown`.
+//!
 //! fx aggregates per-request token usage into one snapshot per session, so this
 //! parser emits one `UnifiedMessage` per (session × model) entry — the same
 //! session-level shape as other aggregate integrations (Kilo, Goose, Mux).
@@ -36,10 +40,14 @@ use super::utils::{file_modified_timestamp_ms, read_file_or_none};
 use super::{normalize_workspace_key, workspace_label_from_key, CostSource, UnifiedMessage};
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 const CLIENT_ID: &str = "fx";
+// fx 0.0.20 limits each native frame, including its newline, to 4 MiB.
+const MAX_NATIVE_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 // `fx-unknown` follows the `<client>-unknown` convention (trae.rs) for
 // session usage whose per-model breakdown is unavailable: the session totals
 // are still attributed instead of disappearing into an empty Model cell.
@@ -196,17 +204,17 @@ fn collect_index_titles(sessions_dir: &Path, titles: &mut HashMap<String, String
 /// invalidated, the index is parsed once per scan rather than once per session,
 /// and a cache-served message still gets the current title.
 ///
-/// The title is assigned, not filled in: a message restored from the cache
-/// carries whatever title the index held when it was written, so an edited or
-/// removed title has to be able to overwrite it back to `None`.
+/// Replace legacy titles (including clearing a title removed from the index).
+/// For native logs, the recorded title wins. Only fall back to a title from
+/// the legacy index in the same store when the native log has none.
 ///
-/// `sources` pairs each scanned `usage-v2.json` path with the messages that
+/// `sources` pairs each scanned usage snapshot or native log path with the messages that
 /// path produced, freshly parsed or restored from the cache. That pairing is
 /// the provenance the lookup needs: an fx session id is only unique inside one
 /// `sessions/` tree, and a second configured scan root (`extra_scan_paths`)
 /// holding the same id used to hand its title to the first root's session,
 /// because the map was keyed by id alone. Titles are collected per sessions
-/// directory — the usage path's grandparent — and each message is resolved
+/// directory, and each message is resolved
 /// under the directory it actually came from.
 ///
 /// Only fx messages are touched, so a group that also carries another client's
@@ -217,7 +225,7 @@ pub fn apply_session_titles(sources: &mut [(PathBuf, Vec<UnifiedMessage>)]) {
         if messages.is_empty() {
             continue;
         }
-        let Some(sessions_dir) = path.parent().and_then(Path::parent) else {
+        let Some(sessions_dir) = sessions_root(path) else {
             continue;
         };
         if titles.contains_key(sessions_dir) {
@@ -229,12 +237,10 @@ pub fn apply_session_titles(sources: &mut [(PathBuf, Vec<UnifiedMessage>)]) {
     }
 
     for (path, messages) in sources.iter_mut() {
-        let per_root = path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(|sessions_dir| titles.get(sessions_dir));
+        let native = is_native_log(path);
+        let per_root = sessions_root(path).and_then(|sessions_dir| titles.get(sessions_dir));
         for message in messages.iter_mut() {
-            if message.client != CLIENT_ID {
+            if message.client != CLIENT_ID || (native && message.session_title.is_some()) {
                 continue;
             }
             message.session_title = per_root
@@ -257,26 +263,157 @@ fn split_model(raw: &str) -> (Option<String>, String) {
     }
 }
 
-/// Parse one `usage-v2.json` file (a single fx session).
+fn is_native_log(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "log.jsonl")
+}
+
+fn sessions_root(path: &Path) -> Option<&Path> {
+    let root = path.parent()?.parent()?;
+    if is_native_log(path) {
+        root.parent()
+    } else {
+        Some(root)
+    }
+}
+
+/// Prefer a parsed native log over a legacy snapshot of the same session
+/// in the same store. A log that yielded no usage leaves the legacy row intact.
+pub(crate) fn prefer_native_sessions(sources: &mut Vec<(PathBuf, Vec<UnifiedMessage>)>) {
+    let native: HashSet<_> = sources
+        .iter()
+        .filter(|(path, _)| is_native_log(path))
+        .filter_map(|(path, messages)| {
+            Some((
+                sessions_root(path)?.to_path_buf(),
+                messages.first()?.session_id.to_string(),
+            ))
+        })
+        .collect();
+    sources.retain(|(path, messages)| {
+        is_native_log(path)
+            || !messages.first().is_some_and(|message| {
+                sessions_root(path).is_some_and(|root| {
+                    native.contains(&(root.to_path_buf(), message.session_id.to_string()))
+                })
+            })
+    });
+}
+
+#[derive(Deserialize)]
+struct FxNativeFrame {
+    v: u32,
+    seq: u64,
+    ts: i64,
+    kind: String,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    value: Option<serde_json::Value>,
+    #[serde(default)]
+    state: Option<FxNativeState>,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FxNativeState {
+    usage: Option<FxSnapshot>,
+    title: Option<String>,
+}
+
+fn read_native_log(path: &Path) -> Option<(FxSnapshot, Option<String>, i64, Option<String>)> {
+    let mut usage = None;
+    let mut workspace = None;
+    let mut title = None;
+    let mut last_seq = 0;
+    let mut timestamp = 0;
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let Ok(size) = (&mut reader)
+            .take(MAX_NATIVE_FRAME_BYTES)
+            .read_until(b'\n', &mut line)
+        else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            if (size as u64) < MAX_NATIVE_FRAME_BYTES || reader.skip_until(b'\n').is_err() {
+                break;
+            }
+            continue;
+        }
+        let Ok(frame) = serde_json::from_slice::<FxNativeFrame>(&line) else {
+            continue;
+        };
+        if frame.v != 1 || frame.seq <= last_seq {
+            continue;
+        }
+        last_seq = frame.seq;
+        let next = match frame.kind.as_str() {
+            "session_created" => {
+                workspace = frame.workspace;
+                None
+            }
+            "snapshot" => frame.state.and_then(|state| {
+                title = state.title;
+                state.usage
+            }),
+            "set" if frame.key.as_deref() == Some("title") => {
+                title = frame
+                    .value
+                    .and_then(|value| value.as_str().map(str::to_owned));
+                None
+            }
+            "set" if frame.key.as_deref() == Some("usage") => frame
+                .value
+                .and_then(|value| serde_json::from_value::<FxSnapshot>(value).ok()),
+            _ => None,
+        };
+        if let Some(next) = next {
+            usage = Some(next);
+            timestamp = frame.ts;
+        }
+    }
+    Some((usage?, workspace, timestamp, title))
+}
+
+/// Parse a legacy usage snapshot or native log (a single fx session).
 /// Returns one `UnifiedMessage` per model with non-zero recorded usage, or one
 /// synthetic `fx-unknown` message from the top-level session aggregates when
 /// no per-model entry produced a message.
 pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
-    let Some(bytes) = read_file_or_none(path) else {
-        return Vec::new();
-    };
-    let file: FxUsageFile = match serde_json::from_slice(&bytes) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
-    let Some(snapshot) = file.snapshot else {
-        return Vec::new();
-    };
-
     let session_dir = path.parent();
-
-    let session_id = file
-        .session_id
+    let (snapshot, recorded_id, workspace_root, timestamp, title) = if is_native_log(path) {
+        let Some((snapshot, workspace, timestamp, title)) = read_native_log(path) else {
+            return Vec::new();
+        };
+        let title = title.filter(|value| !value.trim().is_empty());
+        (snapshot, None, workspace, timestamp, title)
+    } else {
+        let Some(file) = read_json::<FxUsageFile>(path) else {
+            return Vec::new();
+        };
+        let Some(snapshot) = file.snapshot else {
+            return Vec::new();
+        };
+        let meta: Option<FxSessionMeta> = read_json(&fx_session_meta_path(path));
+        let timestamp = meta
+            .as_ref()
+            .and_then(|m| m.updated_at_ms.or(m.created_at_ms))
+            .unwrap_or_else(|| file_modified_timestamp_ms(path));
+        (
+            snapshot,
+            file.session_id,
+            meta.and_then(|m| m.workspace_root),
+            timestamp,
+            None,
+        )
+    };
+    let session_id = recorded_id
         .filter(|s| !s.is_empty())
         .or_else(|| {
             session_dir
@@ -285,16 +422,6 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 .map(str::to_string)
         })
         .unwrap_or_default();
-
-    // Sibling `session.json` carries the workspace root and authoritative
-    // timestamps; fall back to the usage file's mtime when absent.
-    let meta: Option<FxSessionMeta> = read_json(&fx_session_meta_path(path));
-    let workspace_root = meta.as_ref().and_then(|m| m.workspace_root.clone());
-    let timestamp_ms = meta
-        .as_ref()
-        .and_then(|m| m.updated_at_ms.or(m.created_at_ms));
-    let fallback_timestamp = file_modified_timestamp_ms(path);
-    let timestamp = timestamp_ms.unwrap_or(fallback_timestamp);
 
     let workspace_key = workspace_root.as_deref().and_then(normalize_workspace_key);
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
@@ -359,7 +486,9 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
             estimate_status: crate::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
         });
     }
@@ -384,7 +513,12 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
             messages.push(UnifiedMessage {
                 client: CLIENT_ID.into(),
                 model_id: UNKNOWN_MODEL.into(),
-                provider_id: "zai".into(),
+                provider_id: if is_native_log(path) {
+                    "unknown"
+                } else {
+                    "zai"
+                }
+                .into(),
                 session_id: session_id.as_str().into(),
                 workspace_key: workspace_key
                     .as_deref()
@@ -402,7 +536,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 message_count: request_count as i32,
                 agent: None,
                 dedup_key: Some(format!("fx:{session_id}:{UNKNOWN_MODEL}")),
-                session_title: None,
+                session_title: title.as_deref().map(crate::sessions::SharedStr::from),
                 parent_session_id: None,
                 is_turn_start: false,
                 model_attribution_conflicted: false,
@@ -411,7 +545,9 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 estimate_status: crate::sessions::EstimateStatus::Unpriced,
                 copilot_context: None,
                 claude_entry_uuid: Default::default(),
+                codex_response_id: None,
                 gemini_stats_aggregate: false,
+                cache_hit_rate_incomplete: false,
                 machine_label: None,
             });
         }
@@ -1017,6 +1153,98 @@ mod tests {
             Some("Fix the cache")
         );
         assert_eq!(sources[0].1[0].session_id, sources[1].1[0].session_id);
+    }
+
+    fn native_usage_frame(seq: u32, input: u32) -> String {
+        format!(
+            r#"{{"v":1,"seq":{seq},"ts":1,"kind":"set","key":"usage","value":{{"input_tokens":{input}}}}}"#
+        )
+    }
+
+    fn padded_native_frame(seq: u32, input: u32, total_bytes: usize) -> String {
+        let frame = native_usage_frame(seq, input);
+        format!("{frame}{}\n", " ".repeat(total_bytes - frame.len() - 1))
+    }
+
+    #[test]
+    fn native_log_accepts_the_frame_limit_and_skips_oversized_records() {
+        let (_dir, session) = fixture();
+        let limit = MAX_NATIVE_FRAME_BYTES as usize;
+        let log = write_file(
+            &session,
+            "log.jsonl",
+            &format!(
+                "{}{}{}",
+                padded_native_frame(99, 99, limit + 1),
+                padded_native_frame(1, 7, limit),
+                native_usage_frame(2, 44)
+            ),
+        );
+        let messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 7);
+    }
+
+    #[test]
+    fn native_log_keeps_the_last_good_usage_after_an_oversized_partial_tail() {
+        let (_dir, session) = fixture();
+        let log = write_file(
+            &session,
+            "log.jsonl",
+            &format!(
+                "{}\n{}",
+                native_usage_frame(1, 7),
+                "x".repeat(MAX_NATIVE_FRAME_BYTES as usize + 1)
+            ),
+        );
+        let messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 7);
+    }
+
+    #[test]
+    fn native_usage_keeps_its_title_or_falls_back_within_the_same_store() {
+        let (dir, legacy_session) = fixture();
+        let sessions = legacy_session.parent().unwrap();
+        write_file(
+            sessions,
+            "index.json",
+            r#"{"sessions":[{"id":"sess-123","title":"Legacy title"}]}"#,
+        );
+        let legacy = write_file(
+            &legacy_session,
+            "usage-v2.json",
+            r#"{"session_id":"sess-123","snapshot":{"input_tokens":99}}"#,
+        );
+        let own_native = sessions.join("v2/sess-123");
+        let other_native = dir.path().join("other/sessions/v2/sess-123");
+        std::fs::create_dir_all(&own_native).unwrap();
+        std::fs::create_dir_all(&other_native).unwrap();
+        let frame = format!("{}\n", native_usage_frame(1, 7));
+        let other_log = write_file(&other_native, "log.jsonl", &frame);
+        for (extra, expected) in [
+            ("", "Legacy title"),
+            (
+                concat!(
+                    r#"{"v":1,"seq":2,"ts":2,"kind":"set","key":"title","value":"Native title"}"#,
+                    "\n"
+                ),
+                "Native title",
+            ),
+        ] {
+            let own_log = write_file(&own_native, "log.jsonl", &format!("{frame}{extra}"));
+            let mut sources = vec![
+                (legacy.clone(), parse_fx_file(&legacy)),
+                (own_log.clone(), parse_fx_file(&own_log)),
+                (other_log.clone(), parse_fx_file(&other_log)),
+            ];
+            prefer_native_sessions(&mut sources);
+            apply_session_titles(&mut sources);
+            assert_eq!(sources.len(), 2, "only the migrated legacy row is dropped");
+            assert_eq!(sources[0].1[0].tokens.input, 7);
+            assert_eq!(sources[0].1[0].session_title.as_deref(), Some(expected));
+            assert_eq!(sources[1].1[0].session_title, None);
+        }
     }
 
     #[test]

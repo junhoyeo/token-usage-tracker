@@ -15,8 +15,10 @@ use tokscale_core::{sessions, GroupBy, ModelPerformance};
 use crate::ClientFilter;
 
 use super::data::{
-    aggregate_monthly_from_daily, AgentUsage, ContributionDay, DailyModelInfo, DailySourceInfo,
-    DailyUsage, GraphData, HourlyModelInfo, HourlyUsage, ModelUsage, TokenBreakdown, UsageData,
+    aggregate_monthly_from_daily, build_contribution_graph_for_today, stats_needs_separate_daily,
+    AgentUsage, ContributionDay, DailyModelInfo, DailySourceInfo, DailyUsage, GraphData,
+    HourlyModelInfo, HourlySourceUsage, HourlyUsage, ModelUsage, StatsWindow, TokenBreakdown,
+    UsageData,
 };
 
 /// Cache staleness threshold: 5 minutes (matches TS implementation)
@@ -105,6 +107,14 @@ struct CachedTUIData {
     /// enabled for this aggregate.
     #[serde(default)]
     capy_scope_identity: Option<String>,
+    /// Credential/cache scope used for Devin Cloud totals. `None` when Devin
+    /// Cloud was not enabled for this aggregate.
+    #[serde(default)]
+    devin_cloud_scope_identity: Option<String>,
+    /// Credential/cache scope used for Factory Cloud totals. `None` when Factory
+    /// Cloud was not enabled for this aggregate.
+    #[serde(default)]
+    factory_cloud_scope_identity: Option<String>,
     timestamp: u64,
     enabled_clients: Vec<String>,
     #[serde(default)]
@@ -124,6 +134,8 @@ struct CachedUsageData {
     #[serde(default)]
     agents: Vec<CachedAgentUsage>,
     daily: Vec<CachedDailyUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stats_daily: Option<Vec<CachedDailyUsage>>,
     #[serde(default)]
     hourly: Vec<CachedHourlyUsage>,
     graph: Option<CachedGraphData>,
@@ -143,6 +155,8 @@ struct CachedTokenBreakdown {
     cache_read: u64,
     cache_write: u64,
     reasoning: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cache_hit_rate_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,12 +250,25 @@ struct CachedHourlyModelInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CachedHourlySourceUsage {
+    tokens: CachedTokenBreakdown,
+    cost: f64,
+    message_count: u32,
+    turn_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CachedHourlyUsage {
     datetime: String, // NaiveDateTime as "YYYY-MM-DD HH:MM:SS"
     tokens: CachedTokenBreakdown,
     cost: f64,
     clients: Vec<String>,
     models: Vec<(String, CachedHourlyModelInfo)>,
+    // Both fields are required. Older hourly rows cannot populate the
+    // expanded table or answer client/model filters until the next scan.
+    source_breakdown: BTreeMap<String, CachedHourlySourceUsage>,
+    client_model_tokens: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
     message_count: u32,
     #[serde(default)]
@@ -273,6 +300,7 @@ impl From<&TokenBreakdown> for CachedTokenBreakdown {
             cache_read: t.cache_read,
             cache_write: t.cache_write,
             reasoning: t.reasoning,
+            cache_hit_rate_incomplete: t.cache_hit_rate_incomplete,
         }
     }
 }
@@ -285,6 +313,7 @@ impl From<CachedTokenBreakdown> for TokenBreakdown {
             cache_read: t.cache_read,
             cache_write: t.cache_write,
             reasoning: t.reasoning,
+            cache_hit_rate_incomplete: t.cache_hit_rate_incomplete,
         }
     }
 }
@@ -477,6 +506,22 @@ impl From<&HourlyUsage> for CachedHourlyUsage {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.into()))
                 .collect(),
+            source_breakdown: h
+                .source_breakdown
+                .iter()
+                .map(|(name, source)| {
+                    (
+                        name.clone(),
+                        CachedHourlySourceUsage {
+                            tokens: (&source.tokens).into(),
+                            cost: source.cost,
+                            message_count: source.message_count,
+                            turn_count: source.turn_count,
+                        },
+                    )
+                })
+                .collect(),
+            client_model_tokens: h.client_model_tokens.clone(),
             message_count: h.message_count,
             turn_count: h.turn_count,
         }
@@ -501,6 +546,22 @@ impl TryFrom<CachedHourlyUsage> for HourlyUsage {
                     (key, model_info)
                 })
                 .collect(),
+            source_breakdown: h
+                .source_breakdown
+                .into_iter()
+                .map(|(name, source)| {
+                    (
+                        name,
+                        HourlySourceUsage {
+                            tokens: source.tokens.into(),
+                            cost: source.cost,
+                            message_count: source.message_count,
+                            turn_count: source.turn_count,
+                        },
+                    )
+                })
+                .collect(),
+            client_model_tokens: h.client_model_tokens,
             message_count: h.message_count,
             turn_count: h.turn_count,
         })
@@ -547,23 +608,7 @@ impl TryFrom<CachedDailyUsage> for DailyUsage {
                         cost: 0.0,
                         models: BTreeMap::new(),
                     });
-                source.tokens.input = source.tokens.input.saturating_add(model_info.tokens.input);
-                source.tokens.output = source
-                    .tokens
-                    .output
-                    .saturating_add(model_info.tokens.output);
-                source.tokens.cache_read = source
-                    .tokens
-                    .cache_read
-                    .saturating_add(model_info.tokens.cache_read);
-                source.tokens.cache_write = source
-                    .tokens
-                    .cache_write
-                    .saturating_add(model_info.tokens.cache_write);
-                source.tokens.reasoning = source
-                    .tokens
-                    .reasoning
-                    .saturating_add(model_info.tokens.reasoning);
+                source.tokens.merge(&model_info.tokens);
                 source.cost += model_info.cost;
                 source.models.insert(key, model_info);
             }
@@ -597,20 +642,6 @@ impl From<&ContributionDay> for CachedContributionDay {
     }
 }
 
-impl TryFrom<CachedContributionDay> for ContributionDay {
-    type Error = chrono::ParseError;
-
-    fn try_from(c: CachedContributionDay) -> Result<Self, Self::Error> {
-        use chrono::NaiveDate;
-        Ok(Self {
-            date: NaiveDate::parse_from_str(&c.date, "%Y-%m-%d")?,
-            tokens: c.tokens,
-            cost: c.cost,
-            intensity: c.intensity,
-        })
-    }
-}
-
 impl From<&GraphData> for CachedGraphData {
     fn from(g: &GraphData) -> Self {
         Self {
@@ -627,29 +658,16 @@ impl From<&GraphData> for CachedGraphData {
     }
 }
 
-impl TryFrom<CachedGraphData> for GraphData {
-    type Error = chrono::ParseError;
-
-    fn try_from(g: CachedGraphData) -> Result<Self, Self::Error> {
-        let weeks: Result<Vec<Vec<Option<ContributionDay>>>, _> = g
-            .weeks
-            .into_iter()
-            .map(|week| {
-                week.into_iter()
-                    .map(|day| day.map(|d| d.try_into()).transpose())
-                    .collect()
-            })
-            .collect();
-        Ok(Self { weeks: weeks? })
-    }
-}
-
 impl From<&UsageData> for CachedUsageData {
     fn from(u: &UsageData) -> Self {
         Self {
             models: u.models.iter().map(|m| m.into()).collect(),
             agents: u.agents.iter().map(|a| a.into()).collect(),
             daily: u.daily.iter().map(|d| d.into()).collect(),
+            stats_daily: u
+                .stats_daily
+                .as_ref()
+                .map(|days| days.iter().map(Into::into).collect()),
             hourly: u.hourly.iter().map(|h| h.into()).collect(),
             graph: u.graph.as_ref().map(|g| g.into()),
             total_tokens: u.total_tokens,
@@ -668,14 +686,27 @@ impl TryFrom<CachedUsageData> for UsageData {
         let daily: Result<Vec<DailyUsage>, _> = u.daily.into_iter().map(|d| d.try_into()).collect();
         let hourly: Result<Vec<HourlyUsage>, _> =
             u.hourly.into_iter().map(|h| h.try_into()).collect();
-        let graph: Option<Result<GraphData, _>> = u.graph.map(|g| g.try_into());
         let daily = daily?;
+        // The persisted calendar may come from yesterday or from the older,
+        // Sunday-extended window. Rebuild it from the cached daily aggregates.
+        let stats_window = StatsWindow::default();
+        let graph = (u.graph.is_some() || !daily.is_empty())
+            .then(|| build_contribution_graph_for_today(&daily, stats_window.end));
+        let (current_streak, longest_streak) = stats_window.streaks(&daily);
         let monthly = aggregate_monthly_from_daily(&daily);
 
         Ok(Self {
             models: u.models.into_iter().map(|m| m.into()).collect(),
             agents: normalize_cached_agents(u.agents),
             daily,
+            stats_daily: u
+                .stats_daily
+                .map(|days| {
+                    days.into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<_, _>>()
+                })
+                .transpose()?,
             hourly: hourly?,
             // Minutely data is recomputed on each load (high cardinality,
             // not worth round-tripping through the on-disk cache); the
@@ -693,14 +724,15 @@ impl TryFrom<CachedUsageData> for UsageData {
             // first background refresh after cache hit will populate them.
             projects: Vec::new(),
             sessions_rolled: Vec::new(),
-            graph: graph.transpose()?,
+            graph,
+            stats_window,
             total_tokens: u.total_tokens,
             undated_tokens: u.undated_tokens,
             total_cost: u.total_cost,
             loading: false,
             error: None,
-            current_streak: u.current_streak,
-            longest_streak: u.longest_streak,
+            current_streak,
+            longest_streak,
         })
     }
 }
@@ -722,11 +754,7 @@ fn normalize_cached_agents(agents: Vec<CachedAgentUsage>) -> Vec<AgentUsage> {
             });
 
         let tokens: TokenBreakdown = cached.tokens.into();
-        entry.tokens.input = entry.tokens.input.saturating_add(tokens.input);
-        entry.tokens.output = entry.tokens.output.saturating_add(tokens.output);
-        entry.tokens.cache_read = entry.tokens.cache_read.saturating_add(tokens.cache_read);
-        entry.tokens.cache_write = entry.tokens.cache_write.saturating_add(tokens.cache_write);
-        entry.tokens.reasoning = entry.tokens.reasoning.saturating_add(tokens.reasoning);
+        entry.tokens.merge(&tokens);
         entry.cost += cached.cost;
         entry.message_count = entry.message_count.saturating_add(cached.message_count);
 
@@ -792,6 +820,24 @@ fn capy_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String
     })
 }
 
+fn devin_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String> {
+    enabled_clients
+        .contains(&ClientFilter::DevinCloud)
+        .then(|| {
+            let usage = crate::devin_cloud::get_devin_cloud_cache_dir().join("usage.json");
+            tokscale_core::sessions::devin_cloud::report_scope_identity(&usage)
+        })
+}
+
+fn factory_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String> {
+    enabled_clients
+        .contains(&ClientFilter::FactoryCloud)
+        .then(|| {
+            let usage = crate::factory_cloud::get_factory_cloud_cache_dir().join("usage.json");
+            tokscale_core::sessions::factory_cloud::report_scope_identity(&usage)
+        })
+}
+
 /// Load cached TUI data from disk with a single read/parse.
 /// Returns Fresh/Stale/Miss so the caller can decide whether to
 /// display cached data immediately and/or trigger a background refresh.
@@ -836,6 +882,8 @@ fn classify_cached_payload(
         || cached.codex_max_decoded_bytes
             != tokscale_core::sessions::codex::max_codex_archive_bytes()
         || cached.capy_scope_identity != capy_scope_identity(enabled_clients)
+        || cached.devin_cloud_scope_identity != devin_cloud_scope_identity(enabled_clients)
+        || cached.factory_cloud_scope_identity != factory_cloud_scope_identity(enabled_clients)
     {
         return CacheResult::Miss;
     }
@@ -849,6 +897,12 @@ fn classify_cached_payload(
     }
 
     if cached_group_by.as_ref() != Some(group_by) {
+        return CacheResult::Miss;
+    }
+
+    // Older caches still contain exact Stats rows for the default grouping.
+    // Other groupings need a fresh load before they can offer harness filters.
+    if stats_needs_separate_daily(group_by) && cached.data.stats_daily.is_none() {
         return CacheResult::Miss;
     }
 
@@ -1006,6 +1060,8 @@ pub fn save_cached_data(
         parser_generation: tokscale_core::parser_generation(),
         codex_max_decoded_bytes: tokscale_core::sessions::codex::max_codex_archive_bytes(),
         capy_scope_identity: capy_scope_identity(enabled_clients),
+        devin_cloud_scope_identity: devin_cloud_scope_identity(enabled_clients),
+        factory_cloud_scope_identity: factory_cloud_scope_identity(enabled_clients),
         timestamp,
         enabled_clients: clients_vec,
         include_synthetic,
@@ -1070,6 +1126,51 @@ mod tests {
     use std::{env, fs};
     use tempfile::TempDir;
 
+    #[test]
+    fn warm_start_rebuilds_the_calendar_and_streaks_from_dated_usage() {
+        let window = StatsWindow::default();
+        let day = DailyUsage {
+            date: window.end,
+            tokens: TokenBreakdown {
+                input: 10,
+                ..Default::default()
+            },
+            cost: 1.0,
+            source_breakdown: Default::default(),
+            message_count: 1,
+            turn_count: 0,
+        };
+        let previously = window.end - chrono::Duration::days(364);
+        let data = UsageData {
+            graph: Some(build_contribution_graph_for_today(&[], previously)),
+            daily: vec![
+                day.clone(),
+                DailyUsage {
+                    date: previously,
+                    ..day
+                },
+            ],
+            current_streak: 90,
+            longest_streak: 90,
+            ..Default::default()
+        };
+        let restored: UsageData = CachedUsageData::from(&data).try_into().unwrap();
+        assert_eq!(restored.stats_days().len(), 1);
+        assert_eq!((restored.current_streak, restored.longest_streak), (1, 1));
+        let cells: Vec<_> = restored
+            .graph
+            .as_ref()
+            .unwrap()
+            .weeks
+            .iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert_eq!(cells.len(), 364);
+        assert_eq!(cells.last().unwrap().date, restored.stats_window.end);
+        assert_eq!(cells.iter().map(|day| day.tokens).sum::<u64>(), 10);
+    }
+
     /// Redirect `$HOME` **and** the canonical cache dir at a scratch root.
     ///
     /// `$HOME` alone is not enough. `legacy_dot_cache_tokscale_dir()` follows
@@ -1091,6 +1192,8 @@ mod tests {
         home: Option<OsString>,
         config_dir: Option<OsString>,
         capy_api_key: Option<OsString>,
+        devin_api_key: Option<OsString>,
+        factory_api_key: Option<OsString>,
     }
 
     impl CacheEnv {
@@ -1099,6 +1202,8 @@ mod tests {
                 home: env::var_os("HOME"),
                 config_dir: env::var_os("TOKSCALE_CONFIG_DIR"),
                 capy_api_key: env::var_os("CAPY_API_KEY"),
+                devin_api_key: env::var_os("DEVIN_API_KEY"),
+                factory_api_key: env::var_os("FACTORY_API_KEY"),
             }
         }
 
@@ -1108,6 +1213,8 @@ mod tests {
                 env::set_var("HOME", root);
                 env::set_var("TOKSCALE_CONFIG_DIR", root.join("config"));
                 env::remove_var("CAPY_API_KEY");
+                env::remove_var("DEVIN_API_KEY");
+                env::remove_var("FACTORY_API_KEY");
             }
             saved
         }
@@ -1127,6 +1234,14 @@ mod tests {
                 match &self.capy_api_key {
                     Some(value) => env::set_var("CAPY_API_KEY", value),
                     None => env::remove_var("CAPY_API_KEY"),
+                }
+                match &self.devin_api_key {
+                    Some(value) => env::set_var("DEVIN_API_KEY", value),
+                    None => env::remove_var("DEVIN_API_KEY"),
+                }
+                match &self.factory_api_key {
+                    Some(value) => env::set_var("FACTORY_API_KEY", value),
+                    None => env::remove_var("FACTORY_API_KEY"),
                 }
             }
         }
@@ -1153,10 +1268,23 @@ mod tests {
                 cache_read: 2,
                 cache_write: 3,
                 reasoning: 4,
+                cache_hit_rate_incomplete: false,
             },
             cost: total_seed as f64,
             message_count: 1,
         }
+    }
+
+    #[test]
+    fn incomplete_cache_rate_survives_tui_cache_round_trip() {
+        let tokens = TokenBreakdown {
+            input: 100,
+            cache_hit_rate_incomplete: true,
+            ..TokenBreakdown::default()
+        };
+        let json = serde_json::to_string(&CachedTokenBreakdown::from(&tokens)).unwrap();
+        let restored: CachedTokenBreakdown = serde_json::from_str(&json).unwrap();
+        assert!(TokenBreakdown::from(restored).cache_hit_rate_incomplete);
     }
 
     #[test]
@@ -1375,6 +1503,130 @@ mod tests {
 
         unsafe {
             env::set_var("CAPY_API_KEY", "capy_scope_b_synthetic");
+        }
+        let result = classify_cached_payload(
+            payload,
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(result, CacheResult::Miss));
+    }
+
+    #[test]
+    #[serial]
+    fn a_cache_from_another_devin_cloud_scope_misses() {
+        let temp = TempDir::new().unwrap();
+        let _env = CacheEnv::redirect(temp.path());
+        let devin_cloud_dir = crate::devin_cloud::get_devin_cloud_cache_dir();
+        fs::create_dir_all(&devin_cloud_dir).unwrap();
+        fs::write(
+            devin_cloud_dir.join("usage.json"),
+            r#"{"identity":"stale-devin-cloud-scope","items":[]}"#,
+        )
+        .unwrap();
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_cloud_scope_a_synthetic");
+        }
+
+        let clients = make_filters(&[ClientFilter::DevinCloud], false);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&with_current_generation(LEGACY_FALLBACK_PAYLOAD)).unwrap();
+        value["enabledClients"] = serde_json::json!(["devin-cloud"]);
+        value["devinCloudScopeIdentity"] = serde_json::json!(devin_cloud_scope_identity(&clients));
+        let payload: CachedTUIData = serde_json::from_value(value).unwrap();
+        let matching = classify_cached_payload(
+            payload.clone(),
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(
+            matching,
+            CacheResult::Fresh(_) | CacheResult::Stale(_)
+        ));
+
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_cloud_scope_b_synthetic");
+        }
+        let result = classify_cached_payload(
+            payload,
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(result, CacheResult::Miss));
+    }
+
+    #[test]
+    #[serial]
+    fn cache_env_restores_synthetic_devin_api_key() {
+        // Regression: CacheEnv must save and restore DEVIN_API_KEY too, or a
+        // scope test's synthetic B credential leaks into later tests.
+        let previous = env::var_os("DEVIN_API_KEY");
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_api_key_sentinel");
+        }
+        {
+            let temp = TempDir::new().unwrap();
+            let _env = CacheEnv::redirect(temp.path());
+            unsafe {
+                env::set_var("DEVIN_API_KEY", "devin_cloud_scope_b_synthetic");
+            }
+            assert_eq!(
+                env::var_os("DEVIN_API_KEY").as_deref(),
+                Some(std::ffi::OsStr::new("devin_cloud_scope_b_synthetic"))
+            );
+        }
+        assert_eq!(
+            env::var_os("DEVIN_API_KEY").as_deref(),
+            Some(std::ffi::OsStr::new("devin_api_key_sentinel")),
+            "CacheEnv must restore the pre-test DEVIN_API_KEY"
+        );
+        unsafe {
+            match &previous {
+                Some(value) => env::set_var("DEVIN_API_KEY", value),
+                None => env::remove_var("DEVIN_API_KEY"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_cache_from_another_factory_cloud_scope_misses() {
+        let temp = TempDir::new().unwrap();
+        let _env = CacheEnv::redirect(temp.path());
+        let factory_cloud_dir = crate::factory_cloud::get_factory_cloud_cache_dir();
+        fs::create_dir_all(&factory_cloud_dir).unwrap();
+        fs::write(
+            factory_cloud_dir.join("usage.json"),
+            r#"{"identity":"stale-factory-cloud-scope","items":[]}"#,
+        )
+        .unwrap();
+        unsafe {
+            env::set_var("FACTORY_API_KEY", "factory_cloud_scope_a_synthetic");
+        }
+
+        let clients = make_filters(&[ClientFilter::FactoryCloud], false);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&with_current_generation(LEGACY_FALLBACK_PAYLOAD)).unwrap();
+        value["enabledClients"] = serde_json::json!(["factory-cloud"]);
+        value["factoryCloudScopeIdentity"] =
+            serde_json::json!(factory_cloud_scope_identity(&clients));
+        let payload: CachedTUIData = serde_json::from_value(value).unwrap();
+        let matching = classify_cached_payload(
+            payload.clone(),
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(
+            matching,
+            CacheResult::Fresh(_) | CacheResult::Stale(_)
+        ));
+
+        unsafe {
+            env::set_var("FACTORY_API_KEY", "factory_cloud_scope_b_synthetic");
         }
         let result = classify_cached_payload(
             payload,
@@ -1951,7 +2203,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_load_cache_stale_legacy_hourly_models_without_display_fields() {
+    fn hourly_cache_requires_source_and_model_totals_for_warm_start() {
         let temp_dir = TempDir::new().unwrap();
         let _env = CacheEnv::redirect(temp_dir.path());
 
@@ -1961,7 +2213,7 @@ mod tests {
             &cache_path,
             with_current_generation(
                 r#"{
-  "schemaVersion": 5,
+  "schemaVersion": 12,
   "timestamp": 9999999999999,
   "enabledClients": ["claude"],
   "includeSynthetic": false,
@@ -1981,6 +2233,11 @@ mod tests {
       },
       "cost": 1.25,
       "clients": ["claude"],
+      "clientModelTokens": {"claude": {"claude-sonnet-4-5": 15}},
+      "sourceBreakdown": {"claude": {
+        "tokens": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+        "cost": 1.25, "messageCount": 1, "turnCount": 1
+      }},
       "models": [[
         "claude-sonnet-4-5",
         {
@@ -2010,12 +2267,32 @@ mod tests {
 
         let clients = make_filters(&[ClientFilter::Claude], false);
         match load_cache(&clients, &GroupBy::Model, &CacheReportScope::default()) {
-            CacheResult::Fresh(data) | CacheResult::Stale(data) => {
+            CacheResult::Fresh(data) => {
+                assert_eq!(data.hourly[0].source_breakdown["claude"].tokens.total(), 15);
+                assert_eq!(
+                    data.hourly[0].client_model_tokens["claude"]["claude-sonnet-4-5"],
+                    15
+                );
                 let hourly_model = data.hourly[0].models.get("claude-sonnet-4-5").unwrap();
                 assert_eq!(hourly_model.display_name, "claude-sonnet-4-5");
                 assert_eq!(hourly_model.color_key, "claude-sonnet-4-5");
             }
             other => panic!("expected cache data, got {:?}", other_variant_name(&other)),
+        }
+        let complete: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        for field in ["sourceBreakdown", "clientModelTokens"] {
+            let mut incomplete = complete.clone();
+            incomplete["data"]["hourly"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            fs::write(&cache_path, incomplete.to_string()).unwrap();
+            assert!(matches!(
+                load_cache(&clients, &GroupBy::Model, &CacheReportScope::default()),
+                CacheResult::Miss
+            ));
         }
     }
 

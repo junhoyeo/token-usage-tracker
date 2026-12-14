@@ -24,9 +24,11 @@ pub mod copilot_vscode;
 pub mod crush;
 pub mod cursor;
 pub mod devin;
+pub mod devin_cloud;
 pub mod droid;
 pub mod dsh;
 pub mod empryo;
+pub mod factory_cloud;
 pub mod freebuff;
 pub mod fx;
 pub mod gemini;
@@ -202,6 +204,10 @@ pub struct UnifiedMessage {
     /// Stored separately in the Gemini source cache.
     #[serde(skip)]
     pub gemini_stats_aggregate: bool,
+    /// The source did not report enough input usage to calculate a hit rate.
+    /// Stored separately in source caches for the parsers that set it.
+    #[serde(skip)]
+    pub cache_hit_rate_incomplete: bool,
     /// Machine whose session file this message was read from: the
     /// `scanner.machineLabels` label of the folder holding the file, else
     /// `scanner.localMachineLabel` when set. `None` is the default local
@@ -215,6 +221,10 @@ pub struct UnifiedMessage {
     /// digest. See [`ClaudeEntryUuid`].
     #[serde(skip)]
     pub claude_entry_uuid: ClaudeEntryUuid,
+    /// Response evidence for a confirmed Codex token_count. Kept separate
+    /// from replay identity and persisted only in the Codex cache envelope.
+    #[serde(skip)]
+    pub codex_response_id: Option<String>,
 }
 
 /// The `uuid` of the last Claude Code transcript entry a Claude row covers.
@@ -562,7 +572,9 @@ impl UnifiedMessage {
             copilot_context: None,
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
+            codex_response_id: None,
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             billing_identity: BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: EstimateStatus::Unpriced,
@@ -606,9 +618,12 @@ impl UnifiedMessage {
             // per-request full-request tier boundaries cannot be inferred
             // from its token sums (#1410). Every Capy row sums a whole
             // hour or day bucket of a thread's requests, so the same holds.
+            // Devin Cloud rows are likewise UTC-day/session/model aggregates.
             multi_call_aggregate: self.gemini_stats_aggregate
                 || (self.client == "grok" && self.message_count > 1)
-                || self.client == "capy",
+                || self.client == "capy"
+                || self.client == "devin-cloud"
+                || self.client == "factory-cloud",
         }
     }
 

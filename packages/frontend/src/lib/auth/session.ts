@@ -11,6 +11,7 @@ export interface SessionUser {
   id: string;
   username: string;
   displayName: string | null;
+  displayNameCustom?: boolean;
   avatarUrl: string | null;
   /**
    * GitHub's immutable numeric account id, used for admin gating — usernames
@@ -60,6 +61,9 @@ export async function getSession(): Promise<SessionUser | null> {
     id: user.id,
     username: user.username,
     displayName: user.displayName,
+    ...(typeof user.displayNameCustom === "boolean"
+      ? { displayNameCustom: user.displayNameCustom }
+      : {}),
     avatarUrl: user.avatarUrl,
     githubId: user.githubId,
   };

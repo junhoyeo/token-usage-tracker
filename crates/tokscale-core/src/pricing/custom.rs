@@ -633,10 +633,10 @@ fn to_per_token(per_million: Option<f64>) -> Option<f64> {
 }
 
 fn warn_custom_pricing(path: &Path, message: fmt::Arguments<'_>) {
-    eprintln!(
+    crate::tui_signal::emit_or_defer_stderr(format!(
         "[tokscale] Warning: custom pricing {}: {message}",
         path.display()
-    );
+    ));
 }
 
 fn deserialize_models<'de, D>(deserializer: D) -> Result<Vec<(String, Value)>, D::Error>

@@ -524,7 +524,9 @@ mod tests {
             estimate_status: crate::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
             duration_ms: None,
         }

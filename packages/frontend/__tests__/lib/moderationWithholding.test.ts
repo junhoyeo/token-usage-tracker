@@ -354,6 +354,8 @@ describe("ledger volume withholding", () => {
     ...new Set([
       ...NON_PER_INFERENCE_MESSAGE_CLIENTS,
       "capy",
+      "devin-cloud",
+      "factory-cloud",
       "cc-mirror/custom",
       "  CC-MIRROR/ANOTHER-VARIANT  ",
     ]),

@@ -8,16 +8,22 @@ import { Select } from "@/components/ui/Select";
 import { Navigation } from "@/components/layout/Navigation";
 import { Footer } from "@/components/layout/Footer";
 import { deviceDisplayLabel } from "@/lib/devices/shared";
+import {
+  DISPLAY_NAME_MAX_LENGTH,
+  validateDisplayName,
+} from "@/lib/validation/displayName";
 import { formatNumber, formatCurrency } from "@/lib/utils";
 import { formatRelativeTime } from "@/lib/format";
 import { useSettings } from "@/lib/useSettings";
 import { COMMON_TIMEZONE_GROUPS, getBrowserTimeZone } from "@/lib/timezone";
 import { avatarSrc } from "@/lib/avatar";
+import { HiddenUsageSection } from "./HiddenUsageSection";
 
 interface User {
   id: string;
   username: string;
   displayName: string | null;
+  displayNameCustom?: boolean;
   avatarUrl: string | null;
   email: string | null;
 }
@@ -295,9 +301,16 @@ const IconWrapper = styled.div`
   color: var(--service-text-muted);
 `;
 
-const DeviceEditRow = styled.div`
+const ProfileDisplayNameForm = styled.form`
+  margin-top: 20px;
+`;
+
+const DeviceEditRow = styled.div<{ $columns?: 2 | 3 }>`
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: ${(props) =>
+    props.$columns === 2
+      ? "minmax(0, 1fr) auto"
+      : "minmax(0, 1fr) auto auto"};
   gap: 8px;
   align-items: center;
   width: 100%;
@@ -749,6 +762,10 @@ export default function SettingsClient() {
   const [isSyncingProfile, setIsSyncingProfile] = useState(false);
   const [profileSyncMessage, setProfileSyncMessage] = useState<string | null>(null);
   const [profileSyncError, setProfileSyncError] = useState<string | null>(null);
+  const [displayNameInput, setDisplayNameInput] = useState("");
+  const [isSavingDisplayName, setIsSavingDisplayName] = useState(false);
+  const [displayNameMessage, setDisplayNameMessage] = useState<string | null>(null);
+  const [displayNameError, setDisplayNameError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -773,6 +790,7 @@ export default function SettingsClient() {
 
         if (!cancelled) {
           setUser(sessionData.user);
+          setDisplayNameInput(sessionData.user.displayName ?? "");
           setTokens((current) => mergeApiTokenList(loadedTokens, current));
           setDevices(loadedDevices);
           setIsLoading(false);
@@ -944,13 +962,20 @@ export default function SettingsClient() {
         throw new Error(data.error || "Failed to sync profile from GitHub");
       }
 
+      const previousDisplayName = user?.displayName ?? "";
       setUser({
         id: data.user.id,
         username: data.user.username,
         displayName: data.user.displayName,
+        displayNameCustom: data.user.displayNameCustom,
         avatarUrl: data.user.avatarUrl,
         email: data.user.email,
       });
+      setDisplayNameInput((current) =>
+        current === previousDisplayName
+          ? (data.user.displayName ?? "")
+          : current
+      );
       setProfileSyncMessage(
         data.usernameChanged
           ? `Synced from GitHub — updated username to @${data.user.username}.`
@@ -965,6 +990,64 @@ export default function SettingsClient() {
     } finally {
       setIsSyncingProfile(false);
     }
+  };
+
+  const submitDisplayNameUpdate = async (nextDisplayName: string | null) => {
+    setIsSavingDisplayName(true);
+    setDisplayNameMessage(null);
+    setDisplayNameError(null);
+    setProfileSyncMessage(null);
+
+    try {
+      const response = await fetch("/api/settings/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayName: nextDisplayName }),
+      });
+
+      const data = await response.json();
+      if (!response.ok || !data.user) {
+        throw new Error(data.error || "Failed to update display name");
+      }
+
+      setUser({
+        id: data.user.id,
+        username: data.user.username,
+        displayName: data.user.displayName,
+        displayNameCustom: data.user.displayNameCustom,
+        avatarUrl: data.user.avatarUrl,
+        email: data.user.email,
+      });
+      setDisplayNameInput(data.user.displayName ?? "");
+      setDisplayNameMessage(
+        data.user.displayNameCustom
+          ? "Display name updated."
+          : 'Custom display name cleared. Click "Sync from GitHub" to restore your GitHub name.'
+      );
+    } catch (error) {
+      setDisplayNameError(
+        error instanceof Error ? error.message : "Failed to update display name"
+      );
+    } finally {
+      setIsSavingDisplayName(false);
+    }
+  };
+
+  const handleSaveDisplayName = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = displayNameInput.trim();
+    const validationError = validateDisplayName(trimmed);
+    if (validationError) {
+      setDisplayNameError(validationError);
+      setDisplayNameMessage(null);
+      return;
+    }
+
+    await submitDisplayNameUpdate(trimmed === "" ? null : trimmed);
+  };
+
+  const handleResetDisplayName = async () => {
+    await submitDisplayNameUpdate(null);
   };
 
   if (isLoading) {
@@ -982,6 +1065,12 @@ export default function SettingsClient() {
   if (!user) {
     return null;
   }
+
+  const trimmedDisplayNameInput = displayNameInput.trim();
+  const nextDisplayNameCustom = trimmedDisplayNameInput !== "";
+  const hasDisplayNameChanges =
+    trimmedDisplayNameInput !== (user.displayName ?? "") ||
+    nextDisplayNameCustom !== Boolean(user.displayNameCustom);
 
   return (
     <PageWrapper>
@@ -1044,8 +1133,69 @@ export default function SettingsClient() {
               {profileSyncError}
             </ErrorText>
           )}
+          <ProfileDisplayNameForm onSubmit={handleSaveDisplayName}>
+            <FieldLabel
+              htmlFor="profile-display-name"
+              style={{ color: "var(--service-text)" }}
+            >
+              Display name
+            </FieldLabel>
+            <DeviceEditRow $columns={user.displayNameCustom ? 3 : 2}>
+              <TextInput
+                id="profile-display-name"
+                value={displayNameInput}
+                maxLength={DISPLAY_NAME_MAX_LENGTH}
+                placeholder={user.username}
+                disabled={isSavingDisplayName}
+                onChange={(event) => {
+                  setDisplayNameInput(event.target.value);
+                  if (displayNameMessage) setDisplayNameMessage(null);
+                  if (displayNameError) setDisplayNameError(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    setDisplayNameInput(user.displayName ?? "");
+                    setDisplayNameMessage(null);
+                    setDisplayNameError(null);
+                  }
+                }}
+              />
+              <PrimaryButton
+                type="submit"
+                disabled={isSavingDisplayName || !hasDisplayNameChanges}
+              >
+                {isSavingDisplayName ? "Saving..." : "Save"}
+              </PrimaryButton>
+              {user.displayNameCustom && (
+                <SecondaryButton
+                  type="button"
+                  disabled={isSavingDisplayName}
+                  onClick={handleResetDisplayName}
+                >
+                  Reset
+                </SecondaryButton>
+              )}
+            </DeviceEditRow>
+            {displayNameMessage && (
+              <SmallText
+                role="status"
+                style={{ color: "var(--color-success-fg)", marginTop: 10 }}
+              >
+                {displayNameMessage}
+              </SmallText>
+            )}
+            {displayNameError && (
+              <ErrorText
+                role="alert"
+                style={{ marginTop: 10, marginBottom: 0 }}
+              >
+                {displayNameError}
+              </ErrorText>
+            )}
+          </ProfileDisplayNameForm>
           <InfoBanner style={{ marginTop: 16 }}>
-            Profile information is synced from GitHub and cannot be edited here.
+            Username and avatar sync from GitHub. Custom display names stay
+            preserved across logins and GitHub syncs until reset.
           </InfoBanner>
         </Section>
 
@@ -1302,6 +1452,8 @@ export default function SettingsClient() {
             </TokenList>
           )}
         </Section>
+
+        <HiddenUsageSection />
 
         <DangerSection
           style={{ backgroundColor: "var(--service-surface)" }}

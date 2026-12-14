@@ -2,11 +2,12 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use super::widgets::{
-    format_cache_hit_rate, format_cost, format_cost_per_million, format_tokens, total_tokens_cell,
+    format_cost, format_cost_per_million, format_tokens, total_tokens_cell,
     viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 
 /// The Monthly table's header labels for a layout, in display order.
 ///
@@ -17,6 +18,7 @@ use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 /// `메시지` clip in `sessions.rs` survived a header test that already existed.
 fn header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     is_narrow: bool,
     is_very_narrow: bool,
     has_turn_data: bool,
@@ -55,7 +57,7 @@ fn header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
         tr(lang, MessageKey::ColCost),
         tr(lang, MessageKey::ColCostPer1M),
@@ -120,6 +122,7 @@ fn header_widths(
 /// table is a Date column where that one has Month.
 fn detail_header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     is_narrow: bool,
     is_very_narrow: bool,
     has_turn_data: bool,
@@ -155,7 +158,7 @@ fn detail_header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
         tr(lang, MessageKey::ColCost),
         tr(lang, MessageKey::ColCostPer1M),
@@ -230,7 +233,18 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let month_col_width: u16 = if compact_full_date { 7 } else { 12 };
 
     let lang = app.settings.tui_language;
-    let header_cells = header_labels(lang, is_narrow, is_very_narrow, has_turn_data);
+    let header_cells = header_labels(
+        lang,
+        app.settings.cache_metric,
+        is_narrow,
+        is_very_narrow,
+        has_turn_data,
+    );
+    let widths = header_widths(month_col_width, is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -327,11 +341,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                         .style(metric_cache_read_style),
                     Cell::from(format_tokens(month.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        month.tokens.cache_read,
-                        month.tokens.input,
-                        month.tokens.cache_write,
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &month.tokens,
                         app.glyphs,
+                        cache_width,
                     ))
                     .style(app.theme.count_style()),
                     total_tokens_cell(month.tokens.total(), &app.theme),
@@ -357,8 +370,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = header_widths(month_col_width, is_narrow, is_very_narrow, has_turn_data);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -450,7 +461,18 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let lang = app.settings.tui_language;
-    let header_cells = detail_header_labels(lang, is_narrow, is_very_narrow, has_turn_data);
+    let header_cells = detail_header_labels(
+        lang,
+        app.settings.cache_metric,
+        is_narrow,
+        is_very_narrow,
+        has_turn_data,
+    );
+    let widths = detail_header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -546,11 +568,10 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(day.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(day.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        day.tokens.cache_read,
-                        day.tokens.input,
-                        day.tokens.cache_write,
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &day.tokens,
                         app.glyphs,
+                        cache_width,
                     ))
                     .style(app.theme.count_style()),
                     total_tokens_cell(day.tokens.total(), &app.theme),
@@ -576,8 +597,6 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = detail_header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -618,10 +637,7 @@ mod tests {
             month: month.to_string(),
             tokens: TokenBreakdown {
                 input,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                reasoning: 0,
+                ..TokenBreakdown::default()
             },
             cost,
             message_count: 1,
@@ -634,10 +650,7 @@ mod tests {
             date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
             tokens: TokenBreakdown {
                 input,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                reasoning: 0,
+                ..TokenBreakdown::default()
             },
             cost,
             source_breakdown: BTreeMap::new(),
@@ -704,6 +717,42 @@ mod tests {
     }
 
     #[test]
+    fn monthly_and_detail_tables_render_hit_rates_and_missing_values() {
+        let mut app = make_app(200);
+        app.settings.cache_metric = CacheMetric::HitRate;
+        app.data.monthly = vec![month("2026-05", 1, 1.0)];
+        app.data.daily = vec![day("2026-05-10", 1, 1.0)];
+        for incomplete in [false, true] {
+            for tokens in [
+                &mut app.data.monthly[0].tokens,
+                &mut app.data.daily[0].tokens,
+            ] {
+                tokens.cache_read = 9;
+                tokens.cache_hit_rate_incomplete = incomplete;
+            }
+            let expected = if incomplete {
+                app.glyphs.missing
+            } else {
+                "90.00%"
+            };
+            for selected in [None, Some("2026-05".to_string())] {
+                app.selected_monthly_detail_month = selected;
+                let body = render_body(&mut app, 200, 12);
+                let mut lines = body.lines().skip(1);
+                let header = lines.next().unwrap();
+                let row = lines.next().unwrap();
+                let (before, _) = header.split_once("Cache%").expect("cache hit rate header");
+                let cell: String = row
+                    .chars()
+                    .skip(before.chars().count())
+                    .take_while(|c| !c.is_whitespace())
+                    .collect();
+                assert_eq!(cell, expected, "{body}");
+            }
+        }
+    }
+
+    #[test]
     fn monthly_detail_renders_daily_breakdown_title() {
         let mut app = make_app(130);
         app.data.monthly = vec![month("2026-05", 1000, 1.5)];
@@ -737,9 +786,15 @@ mod tests {
     }
 
     /// The rendered header row of the monthly table.
-    fn header_for(lang: TuiLanguage, width: u16, has_turn: bool) -> String {
+    fn header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        width: u16,
+        has_turn: bool,
+    ) -> String {
         let mut app = make_app(width);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         app.data.monthly = vec![if has_turn {
             month_with_turns("2026-05", 1000, 1.5)
         } else {
@@ -753,9 +808,15 @@ mod tests {
     }
 
     /// The rendered header row of the monthly *detail* (days-in-month) table.
-    fn detail_header_for(lang: TuiLanguage, width: u16, has_turn: bool) -> String {
+    fn detail_header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        width: u16,
+        has_turn: bool,
+    ) -> String {
         let mut app = make_app(width);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         app.data.monthly = vec![month("2026-05", 1000, 1.5)];
         app.data.daily = vec![if has_turn {
             day_with_turns("2026-05-10", 500, 0.75)
@@ -803,6 +864,12 @@ mod tests {
     /// renderer uses something else.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for has_turn in [true, false] {
                 // Both first-column widths, since `compact_full_date` narrows
@@ -811,14 +878,14 @@ mod tests {
                     assert_header_layout_fits(
                         &format!("monthly/wide(turn={has_turn},month={col_width})"),
                         lang,
-                        &header_labels(lang, false, false, has_turn),
+                        &header_labels(lang, cache_metric, false, false, has_turn),
                         &header_widths(col_width, false, false, has_turn),
                         &sortable_flags(has_turn),
                     );
                     assert_header_layout_fits(
                         &format!("monthly-detail/wide(turn={has_turn},date={col_width})"),
                         lang,
-                        &detail_header_labels(lang, false, false, has_turn),
+                        &detail_header_labels(lang, cache_metric, false, false, has_turn),
                         &detail_header_widths(col_width, false, false, has_turn),
                         &sortable_flags(has_turn),
                     );
@@ -834,6 +901,12 @@ mod tests {
     /// solved, not a localization defect.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for has_turn in [true, false] {
             let widths = header_widths(12, false, false, has_turn);
             let needed = fixed_layout_width(&widths, 1).expect("wide layout is all Length");
@@ -843,8 +916,8 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("monthly(width={width},turn={has_turn})"),
                         lang,
-                        &header_for(lang, width, has_turn),
-                        &header_labels(lang, false, false, has_turn),
+                        &header_for(lang, cache_metric, width, has_turn),
+                        &header_labels(lang, cache_metric, false, false, has_turn),
                     );
                 }
             }
@@ -855,6 +928,12 @@ mod tests {
     /// header set (Date where the monthly table has Month) and its own renderer.
     #[test]
     fn every_language_renders_its_full_detail_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_detail_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_detail_headers(cache_metric: CacheMetric) {
         for has_turn in [true, false] {
             let widths = detail_header_widths(12, false, false, has_turn);
             let needed = fixed_layout_width(&widths, 1).expect("wide layout is all Length");
@@ -863,8 +942,8 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("monthly-detail(width={width},turn={has_turn})"),
                         lang,
-                        &detail_header_for(lang, width, has_turn),
-                        &detail_header_labels(lang, false, false, has_turn),
+                        &detail_header_for(lang, cache_metric, width, has_turn),
+                        &detail_header_labels(lang, cache_metric, false, false, has_turn),
                     );
                 }
             }

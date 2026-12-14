@@ -3,7 +3,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::spinner::{get_phase_message, get_scanner_spans};
 use super::widgets::{format_cost, format_tokens};
-use crate::tui::app::{App, ClickAction, SortField, Tab};
+use crate::tui::app::{App, ClickAction, HourlyViewMode, SortField, Tab};
 use crate::tui::i18n::{format_count, tr, tr_with_glyphs, MessageKey, TuiLanguage};
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -154,7 +154,12 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Total tokens
-    let total_tokens = app.data.total_tokens;
+    let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
+    let (total_tokens, total_cost) = stats
+        .as_ref()
+        .map_or((app.data.total_tokens, app.data.total_cost), |scope| {
+            (scope.tokens.total(), scope.cost)
+        });
     right_spans.push(Span::styled(
         format_tokens(total_tokens),
         app.theme.count_style(),
@@ -175,7 +180,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Total cost
     right_spans.push(Span::styled(
-        format_cost(app.data.total_cost),
+        format_cost(total_cost),
         Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -190,7 +195,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
 
-    if !is_very_narrow && app.data.undated_tokens > 0 {
+    if stats.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
         let annotation = Span::styled(
             format!(
                 " ({} {})",
@@ -247,6 +252,13 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
     let is_very_narrow = app.is_very_narrow();
     let hint_style = app.theme.hint_key_style();
     let count_style = app.theme.count_style();
+
+    let shows_cache_metric = match app.current_tab {
+        Tab::Models => !app.is_model_trend_active(),
+        Tab::Hourly => app.hourly_view_mode == HourlyViewMode::Table,
+        Tab::Daily | Tab::Minutely | Tab::Monthly | Tab::Sessions | Tab::Projects => true,
+        _ => false,
+    };
 
     let compact_spans = |bracket_keys: bool| {
         let shortcuts = if bracket_keys {
@@ -346,7 +358,12 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 app.glyphs.compact_separator,
                 Style::default().fg(app.theme.muted),
             ));
-            spans.push(Span::styled("v", hint_style));
+            let keys = if app.hourly_view_mode == HourlyViewMode::Table {
+                "v/↵"
+            } else {
+                "v"
+            };
+            spans.push(Span::styled(keys, hint_style));
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -359,6 +376,16 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(app.theme.muted),
             ));
             spans.push(Span::styled("b", hint_style));
+        }
+        if shows_cache_metric {
+            spans.push(Span::styled(
+                app.glyphs.compact_separator,
+                Style::default().fg(app.theme.muted),
+            ));
+            spans.push(Span::styled(
+                if bracket_keys { "[%]" } else { "%" },
+                hint_style,
+            ));
         }
         spans
     };
@@ -453,12 +480,29 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(app.theme.muted),
             ));
         }
+        if shows_cache_metric {
+            spans.push(Span::styled(
+                format!("[%:{}]", app.settings.cache_metric.label(lang)),
+                hint_style,
+            ));
+            spans.push(Span::styled(
+                separator,
+                Style::default().fg(app.theme.muted),
+            ));
+        }
         if app.current_tab == Tab::Hourly {
             spans.push(Span::styled(tr(lang, MessageKey::HelpProfile), hint_style));
             spans.push(Span::styled(
                 separator,
                 Style::default().fg(app.theme.muted),
             ));
+            if app.hourly_view_mode == HourlyViewMode::Table {
+                spans.push(Span::styled(tr(lang, MessageKey::HelpDetails), hint_style));
+                spans.push(Span::styled(
+                    separator,
+                    Style::default().fg(app.theme.muted),
+                ));
+            }
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -744,6 +788,27 @@ mod tests {
         text.trim_end().to_string()
     }
 
+    #[test]
+    fn hourly_footer_advertises_cache_metric_in_full_and_compact_tables() {
+        let mut app = make_app_on(Tab::Hourly);
+        app.settings.cache_metric = crate::tui::settings::CacheMetric::HitRate;
+        let full = rendered_help_text(&mut app, 200, 200);
+        assert!(
+            full.contains(&format!(
+                "[%:Cache%]{}[v:profile]",
+                app.glyphs.spaced_separator
+            )),
+            "{full}"
+        );
+        let compact = rendered_help_text(&mut app, 80, 80);
+        assert!(compact.contains("[%]"), "{compact}");
+        assert!(compact.contains("v/↵"), "{compact}");
+        app.hourly_view_mode = HourlyViewMode::Profile;
+        assert!(!rendered_help_text(&mut app, 80, 80).contains('↵'));
+        let profile = rendered_help_text(&mut app, 200, 200);
+        assert!(!profile.contains("[%:"), "{profile}");
+    }
+
     fn assert_help_row_fits(app: &mut App, context: &str) {
         let full = rendered_help_text(app, 1026, 1026);
         let compact = rendered_help_text(app, 59, 1026);
@@ -873,6 +938,38 @@ mod tests {
     }
 
     #[test]
+    fn cache_metric_help_has_separators_on_both_sides() {
+        use crate::tui::settings::CacheMetric;
+
+        for tab in [
+            Tab::Models,
+            Tab::Daily,
+            Tab::Hourly,
+            Tab::Minutely,
+            Tab::Monthly,
+            Tab::Sessions,
+            Tab::Projects,
+        ] {
+            let mut app = make_app_on(tab);
+            app.current_tab = tab;
+            for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+                app.settings.cache_metric = cache_metric;
+                let help = rendered_help_text(&mut app, 1026, 1026);
+                let separator = app.glyphs.spaced_separator;
+                let hint = format!("[%:{}]", cache_metric.label(TuiLanguage::En));
+                assert!(
+                    help.contains(&format!("{separator}{hint}{separator}")),
+                    "{tab:?}: {help}"
+                );
+                assert!(
+                    !help.contains(&format!("{separator}{separator}{hint}")),
+                    "{tab:?}: {help}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn help_row_uses_labeled_compaction_before_keys_only() {
         use std::time::Duration;
 
@@ -907,7 +1004,7 @@ mod tests {
     fn very_narrow_sessions_footer_preserves_all_compact_hints() {
         let mut app = make_app_on(Tab::Sessions);
         let actual = rendered_help_text(&mut app, 40, 40);
-        assert_eq!(actual, "▴▾∙◂▸∙d/t/c∙s∙k∙g∙p∙r∙q∙↵/i∙b");
+        assert_eq!(actual, "▴▾∙◂▸∙d/t/c∙s∙k∙g∙p∙r∙q∙↵/i∙b∙%");
     }
 
     #[test]

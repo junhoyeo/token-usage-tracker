@@ -91,6 +91,41 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_omp_subagent_takes_agent_from_session_init() {
+        // given: OMP names the file after the task label (`SmokePrCritic`) and
+        // records the agent definition it runs as only on `session_init`.
+        let content = r#"{"type":"session","version":3,"id":"01a06e0e-ace1-7322-ac21-c675bfc664c1","timestamp":"2026-09-04T20:14:10.657Z","cwd":"/tmp/proj"}
+{"type":"model_change","id":"a1","parentId":null,"timestamp":"2026-09-04T20:14:10.775Z","model":"anthropic/claude-opus-5-5"}
+{"type":"session_init","id":"a2","parentId":"a1","timestamp":"2026-09-04T20:14:10.784Z","systemPrompt":"...","task":"review","tools":["read"],"agent":"pr-critic","modelRole":"default","readOnly":true}
+{"type":"message","id":"m1","parentId":"a2","timestamp":"2026-09-04T20:14:20.000Z","message":{"role":"assistant","model":"claude-opus-5-5","provider":"anthropic","usage":{"input":12,"output":34,"cacheRead":0,"cacheWrite":0,"totalTokens":46}}}"#;
+        let file = create_test_file(content);
+
+        // when
+        let messages = parse_omp_file(file.path());
+
+        // then
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].agent.as_deref(), Some("pr-critic"));
+    }
+
+    #[test]
+    fn test_parse_omp_session_init_without_agent_leaves_agent_unset() {
+        // given: subagents written before OMP recorded `agent` have a
+        // `session_init` without it; no agent may be invented.
+        let content = r#"{"type":"session","version":3,"id":"old-1","timestamp":"2026-07-12T17:10:13.294Z","cwd":"/tmp/proj"}
+{"type":"session_init","id":"a2","parentId":null,"timestamp":"2026-07-12T17:10:13.300Z","task":"old","tools":["read"]}
+{"type":"message","id":"m1","parentId":"a2","timestamp":"2026-07-12T17:10:20.000Z","message":{"role":"assistant","model":"claude-opus-5-5","provider":"anthropic","usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3}}}"#;
+        let file = create_test_file(content);
+
+        // when
+        let messages = parse_omp_file(file.path());
+
+        // then
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].agent, None);
+    }
+
+    #[test]
     fn test_parse_omp_falls_back_to_omp_when_provider_unrecoverable() {
         // given: an unrecognizable model with no provider falls back to the omp
         // client id rather than pi's, and the message is still counted.

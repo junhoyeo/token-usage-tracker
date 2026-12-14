@@ -116,12 +116,16 @@ fn save_credentials(
     let content = match serde_json::to_string_pretty(&json) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("warning: failed to serialize Kimi credentials: {e}");
+            tokscale_core::tui_signal::emit_or_defer_stderr(format!(
+                "warning: failed to serialize Kimi credentials: {e}"
+            ));
             return;
         }
     };
     if let Err(e) = super::helpers::atomic_write_secret(path, content.as_bytes()) {
-        eprintln!("warning: failed to save Kimi credentials: {e}");
+        tokscale_core::tui_signal::emit_or_defer_stderr(format!(
+            "warning: failed to save Kimi credentials: {e}"
+        ));
     }
 }
 

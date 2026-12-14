@@ -6,6 +6,9 @@ mod client_diagnostics;
 mod commands;
 mod cursor;
 mod device;
+mod devin_cloud;
+mod factory_auth;
+mod factory_cloud;
 mod hindsight;
 mod paths;
 mod process_liveness;
@@ -112,7 +115,11 @@ struct Cli {
     )]
     merge_worktrees: bool,
 
-    #[arg(long, help = "Disable spinner (for AI agents and scripts)")]
+    #[arg(
+        long,
+        global = true,
+        help = "Disable spinner (for AI agents and scripts)"
+    )]
     no_spinner: bool,
 }
 
@@ -309,7 +316,10 @@ enum Commands {
         #[command(flatten)]
         date: DateRangeFlags,
     },
-    #[command(about = "Submit usage data to the Tokscale social platform")]
+    #[command(
+        about = "Submit usage data to the Tokscale social platform",
+        after_help = "Devin Cloud and Factory Cloud require explicit --client selection. For personal Devin Cloud usage, first run `tokscale devin-cloud login --user <email>`."
+    )]
     Submit {
         #[command(flatten)]
         clients: ClientFlags,
@@ -338,7 +348,11 @@ enum Commands {
     Headless {
         #[arg(help = "Source CLI ('codex' or 'mcode')")]
         source: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            help = "Arguments passed to the source CLI; put -- before a leading flag both Tokscale and the source accept"
+        )]
         args: Vec<String>,
         #[arg(long, help = "Override output format (json or jsonl)")]
         format: Option<String>,
@@ -411,6 +425,16 @@ enum Commands {
     Capy {
         #[command(subcommand)]
         subcommand: CapySubcommand,
+    },
+    #[command(about = "Devin Cloud usage integration commands")]
+    DevinCloud {
+        #[command(subcommand)]
+        subcommand: DevinCloudSubcommand,
+    },
+    #[command(about = "Factory Cloud usage integration commands")]
+    FactoryCloud {
+        #[command(subcommand)]
+        subcommand: FactoryCloudSubcommand,
     },
     #[command(about = "Hindsight memory backend integration commands")]
     Hindsight {
@@ -605,6 +629,12 @@ enum CodexSubcommand {
     },
     #[command(about = "Show an opt-in Codex account-activity snapshot")]
     Activity {
+        #[arg(
+            long,
+            value_name = "UUID",
+            help = "Look up token usage for one Codex thread in the active workspace"
+        )]
+        thread: Option<uuid::Uuid>,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
@@ -706,6 +736,64 @@ enum CapySubcommand {
     Sync {
         #[arg(long, help = "Output as JSON")]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevinCloudSubcommand {
+    #[command(about = "Save a Devin service-user API key from DEVIN_API_KEY or a hidden prompt")]
+    Login {
+        #[arg(
+            long = "user",
+            help = "Only count this member's usage (Devin user id or email); repeatable"
+        )]
+        users: Vec<String>,
+    },
+    #[command(about = "Remove the saved Devin Cloud API key")]
+    Logout {
+        #[arg(long, help = "Also delete cached Devin Cloud usage")]
+        purge_cache: bool,
+    },
+    #[command(about = "Show Devin Cloud sync status")]
+    Status {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Sync Devin Cloud usage into the local cache")]
+    Sync {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Refetch the full available history instead of the rolling refresh window"
+        )]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FactoryCloudSubcommand {
+    #[command(about = "Save a Factory API key for BYOK Analytics usage sync")]
+    Login {},
+    #[command(about = "Remove the saved Factory Cloud API key")]
+    Logout {
+        #[arg(long, help = "Also delete cached Factory Cloud usage")]
+        purge_cache: bool,
+    },
+    #[command(about = "Show Factory Cloud sync status")]
+    Status {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Sync Factory Cloud usage into the local cache")]
+    Sync {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Refetch the full available history instead of the rolling refresh window"
+        )]
+        full: bool,
     },
 }
 
@@ -989,7 +1077,19 @@ fn main() -> Result<()> {
             run_import_command(file, format, output, dry_run, submit, importer)
         }
         Some(Commands::Tui { clients, date }) => {
+            // Argument validation first: an unsupported `--home` is actionable
+            // regardless of where the command runs.
             ensure_home_supported_for_tui(&cli.home)?;
+            // The TUI owns the raw-mode terminal and the alternate screen, so a
+            // pipe or a redirect cannot host it. Report that as a usage error
+            // instead of letting `enable_raw_mode` surface a bare OS errno.
+            // Checked before the cursor auto-sync so a piped run does no work.
+            if !can_use_tui {
+                anyhow::bail!(
+                    "The TUI needs an interactive terminal on stdin and stdout. \
+                     Run it from a terminal, or use --light or --json for scripted output."
+                );
+            }
             let (since, until) = build_date_filter(&date, &cli.home);
             let year = normalize_year_filter(&date);
             let clients = build_client_filter(clients, &cli.home);
@@ -1015,12 +1115,7 @@ fn main() -> Result<()> {
             reject_unsupported_home_override(&cli.home, "submit")?;
             let (since, until) = build_date_filter(&date, &cli.home);
             let year = normalize_year_filter(&date);
-            // Bypass settings.json defaultClients for the submit path: we want the
-            // submit-specific default_submit_clients() fallback (in run_submit_command)
-            // to fire when the user passes no client flags, not the user's general
-            // defaultClients view filter (which may exclude clients they still want
-            // to upload). Pass an explicit empty defaults slice.
-            let clients = build_client_filter_with_defaults(clients, &[]);
+            let clients = build_submit_client_filter(clients);
             let cursor_timeout = timeout.map(std::time::Duration::from_secs);
             run_submit_command(
                 clients,
@@ -1092,6 +1187,14 @@ fn main() -> Result<()> {
         Some(Commands::Capy { subcommand }) => {
             reject_unsupported_home_override(&cli.home, "capy")?;
             run_capy_command(subcommand)
+        }
+        Some(Commands::DevinCloud { subcommand }) => {
+            reject_unsupported_home_override(&cli.home, "devin-cloud")?;
+            run_devin_cloud_command(subcommand)
+        }
+        Some(Commands::FactoryCloud { subcommand }) => {
+            reject_unsupported_home_override(&cli.home, "factory-cloud")?;
+            run_factory_cloud_command(subcommand)
         }
         Some(Commands::Hindsight { subcommand }) => {
             run_hindsight_command(subcommand, cli.home.as_deref())
@@ -1318,6 +1421,10 @@ pub enum ClientFilter {
     Capy,
     Raven,
     Empryo,
+    #[value(name = "devin-cloud")]
+    DevinCloud,
+    #[value(name = "factory-cloud")]
+    FactoryCloud,
     Synthetic,
 }
 
@@ -1392,6 +1499,8 @@ impl ClientFilter {
             Self::Capy => "capy",
             Self::Raven => "raven",
             Self::Empryo => "empryo",
+            Self::DevinCloud => "devin-cloud",
+            Self::FactoryCloud => "factory-cloud",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1469,6 +1578,8 @@ impl ClientFilter {
             Self::Capy => Some(ClientId::Capy),
             Self::Raven => Some(ClientId::Raven),
             Self::Empryo => Some(ClientId::Empryo),
+            Self::DevinCloud => Some(ClientId::DevinCloud),
+            Self::FactoryCloud => Some(ClientId::FactoryCloud),
             Self::Synthetic => None,
         }
     }
@@ -1542,6 +1653,8 @@ impl ClientFilter {
             ClientId::Capy => Self::Capy,
             ClientId::Raven => Self::Raven,
             ClientId::Empryo => Self::Empryo,
+            ClientId::DevinCloud => Self::DevinCloud,
+            ClientId::FactoryCloud => Self::FactoryCloud,
         }
     }
 
@@ -1975,10 +2088,14 @@ where
     }
 }
 
-fn client_filter_includes_capy(clients: &Option<Vec<String>>) -> bool {
+fn client_filter_includes_source(clients: &Option<Vec<String>>, client: &str) -> bool {
     clients
         .as_ref()
-        .is_none_or(|sources| sources.iter().any(|source| source == "capy"))
+        .is_none_or(|sources| sources.iter().any(|source| source == client))
+}
+
+fn client_filter_includes_capy(clients: &Option<Vec<String>>) -> bool {
+    client_filter_includes_source(clients, "capy")
 }
 
 /// Refreshes the Capy usage cache before a local report when a key is saved.
@@ -1993,11 +2110,39 @@ fn auto_sync_capy_for_local_report(home_dir: &Option<String>, clients: &Option<V
     }
 }
 
+fn auto_sync_devin_cloud_for_local_report(
+    home_dir: &Option<String>,
+    clients: &Option<Vec<String>>,
+) {
+    if home_dir.is_some() || !client_filter_includes_source(clients, "devin-cloud") {
+        return;
+    }
+    if let Some(warning) = devin_cloud::auto_sync_for_local_report() {
+        use colored::Colorize;
+        eprintln!("{}", warning.yellow());
+    }
+}
+
+fn auto_sync_factory_cloud_for_local_report(
+    home_dir: &Option<String>,
+    clients: &Option<Vec<String>>,
+) {
+    if home_dir.is_some() || !client_filter_includes_source(clients, "factory-cloud") {
+        return;
+    }
+    if let Some(warning) = factory_cloud::auto_sync_for_local_report() {
+        use colored::Colorize;
+        eprintln!("{}", warning.yellow());
+    }
+}
+
 fn auto_sync_cursor_before_tui(
     home_dir: &Option<String>,
     clients: &Option<Vec<String>>,
 ) -> Result<()> {
     auto_sync_capy_for_local_report(home_dir, clients);
+    auto_sync_devin_cloud_for_local_report(home_dir, clients);
+    auto_sync_factory_cloud_for_local_report(home_dir, clients);
     let had_cursor_cache = has_cursor_usage_cache_for_report(home_dir);
     let explicit_cursor_filter = client_filter_explicitly_requests_cursor(clients);
     let cursor_sync_result = auto_sync_cursor_for_local_report(home_dir, clients);
@@ -2035,6 +2180,11 @@ fn emit_cursor_sync_warning(
     }
 }
 
+fn build_submit_client_filter(flags: ClientFlags) -> Option<Vec<String>> {
+    // `defaultClients` controls local views, not which clients may be uploaded.
+    build_client_filter_with_defaults(flags, &[])
+}
+
 fn default_submit_clients() -> Vec<String> {
     let mut clients: Vec<String> = tokscale_core::ClientId::iter()
         .filter(|client| client.submit_default())
@@ -2042,6 +2192,10 @@ fn default_submit_clients() -> Vec<String> {
         .collect();
     clients.push("synthetic".to_string());
     clients
+}
+
+fn effective_submit_clients(clients: Option<Vec<String>>) -> Vec<String> {
+    clients.unwrap_or_else(default_submit_clients)
 }
 
 fn reject_unsupported_home_override(home_dir: &Option<String>, command: &str) -> Result<()> {
@@ -2421,6 +2575,8 @@ impl LocalReportContext {
         let spinner = spinner_message.map(LightSpinner::start);
         let cursor_sync_result = auto_sync_cursor_for_local_report(&home_dir, &clients);
         auto_sync_capy_for_local_report(&home_dir, &clients);
+        auto_sync_devin_cloud_for_local_report(&home_dir, &clients);
+        auto_sync_factory_cloud_for_local_report(&home_dir, &clients);
         let cursor_setup_warnings = setup_warnings_for_report(&home_dir, &clients);
         let use_env_roots = use_env_roots(&home_dir);
 
@@ -7572,7 +7728,7 @@ fn run_submit_command(
     let explicit_hindsight_filter = client_filter_explicitly_requests_hindsight(&clients);
     let full_history_scan = since.is_none() && until.is_none() && year.is_none();
     let explicit_client_filter = clients.is_some();
-    let clients = clients.or_else(|| Some(default_submit_clients()));
+    let clients = Some(effective_submit_clients(clients));
 
     let include_cursor = clients
         .as_ref()
@@ -7616,6 +7772,54 @@ fn run_submit_command(
             println!(
                 "{}",
                 capy::sync_failure_warning(&err, had_capy_cache).yellow()
+            );
+        }
+    }
+
+    let include_devin_cloud = client_filter_includes_source(&clients, "devin-cloud");
+    if include_devin_cloud && devin_cloud::has_credentials() {
+        println!("{}", "  Syncing Devin Cloud usage data...".bright_black());
+        let had_devin_cloud_cache = devin_cloud::has_reportable_usage_cache();
+        let rt_sync = Runtime::new()?;
+        let sync_result = rt_sync.block_on(devin_cloud::sync_devin_cloud_cache(full_history_scan));
+        if sync_result.synced {
+            println!(
+                "{}",
+                format!(
+                    "  Devin Cloud: {} consumption rows synced ({} with exact tokens)",
+                    sync_result.rows, sync_result.token_rows
+                )
+                .bright_black()
+            );
+        } else if let Some(err) = sync_result.error {
+            println!(
+                "{}",
+                devin_cloud::sync_failure_warning(&err, had_devin_cloud_cache).yellow()
+            );
+        }
+    }
+    let include_factory_cloud = clients
+        .as_ref()
+        .is_none_or(|s| s.iter().any(|src| src == "factory-cloud"));
+    if include_factory_cloud && factory_cloud::has_credentials() {
+        println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
+        let had_factory_cloud_cache = factory_cloud::has_reportable_usage_cache();
+        let rt_sync = Runtime::new()?;
+        let sync_result =
+            rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(full_history_scan));
+        if sync_result.synced {
+            println!(
+                "{}",
+                format!(
+                    "  Factory Cloud: {} consumption rows synced ({} with exact tokens)",
+                    sync_result.rows, sync_result.token_rows
+                )
+                .bright_black()
+            );
+        } else if let Some(err) = sync_result.error {
+            println!(
+                "{}",
+                factory_cloud::sync_failure_warning(&err, had_factory_cloud_cache).yellow()
             );
         }
     }
@@ -8230,7 +8434,7 @@ fn run_codex_command(subcommand: CodexSubcommand) -> Result<()> {
         CodexSubcommand::Status { name, json } => {
             commands::usage::codex::run_codex_status(name, json)
         }
-        CodexSubcommand::Activity { json } => commands::codex_activity::run(json),
+        CodexSubcommand::Activity { thread, json } => commands::codex_activity::run(thread, json),
     }
 }
 
@@ -8391,6 +8595,30 @@ fn run_capy_command(subcommand: CapySubcommand) -> Result<()> {
         CapySubcommand::Logout { purge_cache } => capy::run_capy_logout(purge_cache),
         CapySubcommand::Status { json } => capy::run_capy_status(json),
         CapySubcommand::Sync { json } => capy::run_capy_sync(json),
+    }
+}
+
+fn run_devin_cloud_command(subcommand: DevinCloudSubcommand) -> Result<()> {
+    match subcommand {
+        DevinCloudSubcommand::Login { users } => devin_cloud::run_devin_cloud_login(users),
+        DevinCloudSubcommand::Logout { purge_cache } => {
+            devin_cloud::run_devin_cloud_logout(purge_cache)
+        }
+        DevinCloudSubcommand::Status { json } => devin_cloud::run_devin_cloud_status(json),
+        DevinCloudSubcommand::Sync { json, full } => devin_cloud::run_devin_cloud_sync(json, full),
+    }
+}
+
+fn run_factory_cloud_command(subcommand: FactoryCloudSubcommand) -> Result<()> {
+    match subcommand {
+        FactoryCloudSubcommand::Login {} => factory_cloud::run_factory_cloud_login(),
+        FactoryCloudSubcommand::Logout { purge_cache } => {
+            factory_cloud::run_factory_cloud_logout(purge_cache)
+        }
+        FactoryCloudSubcommand::Status { json } => factory_cloud::run_factory_cloud_status(json),
+        FactoryCloudSubcommand::Sync { json, full } => {
+            factory_cloud::run_factory_cloud_sync(json, full)
+        }
     }
 }
 
@@ -9666,7 +9894,10 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Codex {
-                subcommand: CodexSubcommand::Activity { json: true }
+                subcommand: CodexSubcommand::Activity {
+                    thread: None,
+                    json: true
+                }
             })
         ));
     }
@@ -11864,6 +12095,166 @@ mod tests {
         assert_eq!(
             ClientFilter::Capy.to_client_id(),
             Some(tokscale_core::ClientId::Capy)
+        );
+    }
+
+    #[test]
+    fn clap_accepts_devin_cloud_commands() {
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "sync"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "sync", "--full"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "logout"]).is_ok());
+    }
+
+    #[test]
+    fn clap_devin_cloud_login_accepts_user_filters_but_not_key_arguments() {
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "login"]).is_ok());
+        let cli = Cli::try_parse_from([
+            "tokscale",
+            "devin-cloud",
+            "login",
+            "--user",
+            "devin@example.com",
+            "--user",
+            "user-123",
+        ])
+        .expect("Devin Cloud login should accept repeated --user filters");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::DevinCloud {
+                subcommand: DevinCloudSubcommand::Login { users, .. },
+            }) if users == ["devin@example.com", "user-123"]
+        ));
+
+        // Org secrets must not be accepted through shell history or process arguments.
+        let error = Cli::try_parse_from(["tokscale", "devin-cloud", "login", "--key", "synthetic"])
+            .err()
+            .expect("Devin Cloud login should reject --key");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn devin_cloud_submit_requires_explicit_client_selection() {
+        let submit_flags = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["tokscale", "submit"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(Commands::Submit { clients, .. }) = cli.command else {
+                panic!("expected submit");
+            };
+            clients
+        };
+        let view_defaults = vec!["devin-cloud".to_string()];
+        assert_eq!(
+            build_client_filter_with_defaults(submit_flags(&[]), &view_defaults),
+            Some(view_defaults.clone())
+        );
+        let implicit_submit = build_submit_client_filter(submit_flags(&[]));
+        assert!(implicit_submit.is_none());
+        let default_submit = effective_submit_clients(implicit_submit);
+        assert!(!default_submit.contains(&"devin-cloud".to_string()));
+        let explicit_submit =
+            build_submit_client_filter(submit_flags(&["--client", "devin-cloud"]));
+        assert_eq!(effective_submit_clients(explicit_submit), view_defaults);
+    }
+
+    #[test]
+    fn devin_cloud_submit_respects_offline_and_home_boundaries() {
+        for command in [
+            &["submit", "--client", "devin-cloud"][..],
+            &["autosubmit", "run"][..],
+        ] {
+            let cli = Cli::try_parse_from(
+                ["tokscale", "--offline", "--home", "isolated-home"]
+                    .into_iter()
+                    .chain(command.iter().copied()),
+            )
+            .unwrap();
+            assert!(validate_offline_command(cli.command.as_ref()).is_err());
+            assert!(reject_unsupported_home_override(&cli.home, command[0]).is_err());
+        }
+        let local = Cli::try_parse_from([
+            "tokscale",
+            "--offline",
+            "--home",
+            "isolated-home",
+            "graph",
+            "--client",
+            "devin-cloud",
+            "--no-spinner",
+        ])
+        .unwrap();
+        assert!(validate_offline_command(local.command.as_ref()).is_ok());
+        assert!(!use_env_roots(&local.home));
+    }
+
+    #[test]
+    fn client_filter_round_trips_devin_cloud() {
+        assert_eq!(
+            ClientFilter::from_filter_str("devin-cloud"),
+            Some(ClientFilter::DevinCloud)
+        );
+        assert_eq!(ClientFilter::DevinCloud.as_filter_str(), "devin-cloud");
+        assert_eq!(
+            ClientFilter::DevinCloud.to_client_id(),
+            Some(tokscale_core::ClientId::DevinCloud)
+        );
+    }
+
+    #[test]
+    fn clap_accepts_factory_cloud_commands() {
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync", "--full"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "logout"]).is_ok());
+        // The API key is a secret: it must not be passable as a CLI argument,
+        // where shell history and process listings would expose it.
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "login"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "tokscale",
+            "factory-cloud",
+            "login",
+            "--key",
+            "factory_synthetic"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn factory_cloud_is_not_submitted_by_default_but_round_trips_explicitly() {
+        // Factory Cloud rows are org-wide UTC day/model aggregates that overlap
+        // the same BYOK usage Droid logs locally, so the default submit set
+        // must exclude factory-cloud; only explicit selection may include it.
+        let default_clients = default_submit_clients();
+        assert!(!default_clients.contains(&"factory-cloud".to_string()));
+        assert!(default_clients.contains(&"droid".to_string()));
+
+        assert_eq!(
+            ClientFilter::from_filter_str("factory-cloud"),
+            Some(ClientFilter::FactoryCloud)
+        );
+        assert_eq!(
+            ClientFilter::FactoryCloud.to_client_id(),
+            Some(tokscale_core::ClientId::FactoryCloud)
+        );
+        assert!(!tokscale_core::ClientId::FactoryCloud.submit_default());
+    }
+
+    #[test]
+    fn client_filter_round_trips_factory_cloud() {
+        assert_eq!(
+            ClientFilter::from_filter_str("factory-cloud"),
+            Some(ClientFilter::FactoryCloud)
+        );
+        assert_eq!(ClientFilter::FactoryCloud.as_filter_str(), "factory-cloud");
+        assert_eq!(
+            ClientFilter::FactoryCloud.to_client_id(),
+            Some(tokscale_core::ClientId::FactoryCloud)
         );
     }
 

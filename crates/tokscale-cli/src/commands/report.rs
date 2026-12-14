@@ -42,6 +42,26 @@ fn should_auto_sync_capy_for_report(home_dir: &Option<String>, client: &Option<S
     home_dir.is_none() && client.as_deref().is_none_or(|client| client == "capy")
 }
 
+fn should_auto_sync_devin_cloud_for_report(
+    home_dir: &Option<String>,
+    client: &Option<String>,
+) -> bool {
+    home_dir.is_none()
+        && client
+            .as_deref()
+            .is_none_or(|client| client == "devin-cloud")
+}
+
+fn should_auto_sync_factory_cloud_for_report(
+    home_dir: &Option<String>,
+    client: &Option<String>,
+) -> bool {
+    home_dir.is_none()
+        && client
+            .as_deref()
+            .is_none_or(|client| client == "factory-cloud")
+}
+
 pub fn run_report(opts: ReportOptions) -> Result<()> {
     if should_auto_sync_amp_for_report(&opts.home_dir, &opts.client) {
         if let Some(warning) = crate::amp::auto_sync() {
@@ -50,6 +70,16 @@ pub fn run_report(opts: ReportOptions) -> Result<()> {
     }
     if should_auto_sync_capy_for_report(&opts.home_dir, &opts.client) {
         if let Some(warning) = crate::capy::auto_sync_for_local_report() {
+            eprintln!("{warning}");
+        }
+    }
+    if should_auto_sync_devin_cloud_for_report(&opts.home_dir, &opts.client) {
+        if let Some(warning) = crate::devin_cloud::auto_sync_for_local_report() {
+            eprintln!("{warning}");
+        }
+    }
+    if should_auto_sync_factory_cloud_for_report(&opts.home_dir, &opts.client) {
+        if let Some(warning) = crate::factory_cloud::auto_sync_for_local_report() {
             eprintln!("{warning}");
         }
     }
@@ -951,9 +981,10 @@ const MINIMAX_CN_BASE_URL: &str = "https://api.minimaxi.com/v1";
 /// Resolve the MiniMax OpenAI-compatible base URL for a region string. Defaults
 /// to the global endpoint; any China alias selects the CN endpoint.
 fn minimax_base_url(region: Option<&str>) -> &'static str {
-    match region.map(|r| r.trim().to_ascii_lowercase()).as_deref() {
-        Some("cn") | Some("cn_zh") | Some("china") | Some("zh") => MINIMAX_CN_BASE_URL,
-        _ => MINIMAX_GLOBAL_BASE_URL,
+    if crate::commands::usage::helpers::is_cn_region(region) {
+        MINIMAX_CN_BASE_URL
+    } else {
+        MINIMAX_GLOBAL_BASE_URL
     }
 }
 
@@ -1001,11 +1032,14 @@ fn parse_openai_content(body: &str) -> Option<String> {
 /// model. Runs on a current-thread Tokio runtime so it fits the otherwise
 /// synchronous summarizer pipeline (`main` is not `#[tokio::main]`).
 fn minimax_chat(system_prompt: &str, user_prompt: &str) -> Result<String> {
-    let api_key = std::env::var("MINIMAX_API_KEY")
-        .or_else(|_| std::env::var("MINIMAX_API_TOKEN"))
-        .map_err(|_| anyhow::anyhow!("No MINIMAX_API_KEY or MINIMAX_API_TOKEN set."))?;
-    let region = std::env::var("MINIMAX_API_REGION").ok();
-    let model = std::env::var("MINIMAX_MODEL").ok();
+    let api_key = crate::commands::usage::helpers::first_non_empty_env(&[
+        "MINIMAX_API_KEY",
+        "MINIMAX_API_TOKEN",
+    ])
+    .ok_or_else(|| anyhow::anyhow!("No MINIMAX_API_KEY or MINIMAX_API_TOKEN set."))?;
+    let region = crate::commands::usage::helpers::first_non_empty_env(&["MINIMAX_API_REGION"]);
+    crate::commands::usage::helpers::parse_api_region(region.as_deref(), "MINIMAX_API_REGION")?;
+    let model = crate::commands::usage::helpers::first_non_empty_env(&["MINIMAX_MODEL"]);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

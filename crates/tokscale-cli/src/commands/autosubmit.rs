@@ -1,7 +1,10 @@
 use crate::tui::settings::{
     AutosubmitSettings, MAX_AUTOSUBMIT_INTERVAL_MINUTES, MIN_AUTOSUBMIT_INTERVAL_MINUTES,
 };
-use crate::{build_date_filter_for_date, normalize_year_filter, ClientFlags, DateRangeFlags};
+use crate::{
+    build_date_filter_for_date, default_submit_clients, normalize_year_filter, ClientFlags,
+    DateRangeFlags,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use fs2::FileExt;
@@ -38,7 +41,10 @@ const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
 
 #[derive(Subcommand)]
 pub enum AutosubmitSubcommand {
-    #[command(about = "Enable periodic submit using the OS scheduler")]
+    #[command(
+        about = "Enable periodic submit using the OS scheduler",
+        after_help = "Devin Cloud and Factory Cloud require explicit --client selection. For personal Devin Cloud usage, first run `tokscale devin-cloud login --user <email>`."
+    )]
     Enable(AutosubmitEnableArgs),
     #[command(about = "Show autosubmit status")]
     Status {
@@ -725,15 +731,6 @@ fn clients_for_settings(flags: ClientFlags) -> Vec<String> {
         .map(|client| client.as_filter_str().to_string())
         .filter(|client| seen.insert(client.clone()))
         .collect()
-}
-
-fn default_submit_clients() -> Vec<String> {
-    let mut clients: Vec<String> = tokscale_core::ClientId::iter()
-        .filter(|client| client.submit_default())
-        .map(|client| client.as_str().to_string())
-        .collect();
-    clients.push("synthetic".to_string());
-    clients
 }
 
 fn skip_scheduler_install() -> bool {
@@ -2998,6 +2995,36 @@ done
             ..AutosubmitSettings::default()
         };
         assert!(!managed_executable_is_stale(&settings));
+    }
+
+    #[test]
+    fn devin_cloud_submit_requires_explicit_autosubmit_client_selection() {
+        let settings_for = |args: &[&str]| {
+            use clap::Parser;
+            let cli = crate::Cli::try_parse_from(
+                ["tokscale", "autosubmit", "enable"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(crate::Commands::Autosubmit {
+                subcommand: AutosubmitSubcommand::Enable(args),
+            }) = cli.command
+            else {
+                panic!("expected autosubmit enable");
+            };
+            AutosubmitSettings {
+                clients: clients_for_settings(args.clients),
+                ..Default::default()
+            }
+        };
+        let (implicit, ..) = submit_filters(&settings_for(&[]));
+        assert!(!crate::client_filter_includes_source(
+            &implicit,
+            "devin-cloud"
+        ));
+        let (explicit, ..) = submit_filters(&settings_for(&["--client", "devin-cloud"]));
+        assert_eq!(explicit, Some(vec!["devin-cloud".to_string()]));
     }
 
     #[test]

@@ -306,6 +306,46 @@ fn headless_capture_mcode_injects_stream_json_after_exec() {
     );
 }
 
+/// A tokscale-shaped flag can still reach the wrapped CLI through the `--`
+/// sentinel. `--no-spinner` is a global tokscale argument, so placed directly
+/// after the source it configures tokscale instead of the source (the
+/// already-global `--home` and `--offline` behave the same way); `--` hands it
+/// to the source verbatim.
+#[test]
+fn headless_capture_double_dash_passes_no_spinner_to_source() {
+    let fake_bin = create_fake_codex_bin();
+    let output_dir = TempDir::new().expect("failed to create output dir");
+    let output_path = output_dir.path().join("sentinel.jsonl");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let joined_path = std::env::join_paths(
+        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+
+    cargo_bin_cmd!("tokscale")
+        .env("HOME", fake_bin.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "args")
+        .env("PATH", joined_path)
+        .args([
+            "headless",
+            "--output",
+            output_path.to_str().unwrap(),
+            "--no-auto-flags",
+            "codex",
+            "--",
+            "--no-spinner",
+            "exec",
+            "review this change",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(output_path).unwrap(),
+        "--no-spinner\nexec\nreview this change"
+    );
+}
+
 /// The parent deadline the two `fast` tests give `tokscale`, and the elapsed
 /// bound they assert against it.
 ///
@@ -1089,6 +1129,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1139,6 +1180,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1808,6 +1850,60 @@ fn test_codex_activity_command_help() {
 }
 
 #[test]
+fn test_codex_activity_thread_is_supplemental() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let id = "019fc8ab-1fb2-7000-8000-000000000123";
+    let mut cmd = cmd_with_home(home.path());
+    cmd.env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "thread-activity")
+        .args([
+            "--no-spinner",
+            "codex",
+            "activity",
+            "--thread",
+            &id.to_uppercase(),
+        ]);
+
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("Total: 140"))
+        .stdout(predicate::str::contains("Total: N/A"))
+        .stdout(predicate::str::contains("Lifetime tokens").not());
+
+    let output = cmd.arg("--json").assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert!(json.get("codexAccountActivity").is_none());
+    let thread = &json["codexThreadActivity"];
+    assert_eq!(thread["status"], "available");
+    assert_eq!(thread["threadId"], id);
+    assert!(thread["fetchedAt"].is_string());
+    assert!(thread.get("lifetimeTokens").is_none());
+    let groups = &thread["groups"];
+    assert_eq!(groups[0]["totalTokens"], 140);
+    assert_eq!(groups[0]["cachedInputTokens"], 20);
+    assert!(groups[0].get("estimatedUsageCreditsMicros").is_none());
+    assert_eq!(groups[1]["inputTokens"], 0);
+    assert!(groups[1]["totalTokens"].is_null());
+}
+
+#[test]
+fn test_codex_activity_rejects_task_id_before_launching_codex() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let marker = home.path().join("invoked");
+    cmd_with_home(home.path())
+        .env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "record-invocation")
+        .env("TOKSCALE_FAKE_CODEX_INVOCATION_FILE", &marker)
+        .args(["--no-spinner", "codex", "activity", "--thread", "task_123"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--thread"));
+    assert!(!marker.exists());
+}
+
+#[test]
 fn test_graph_command_help() {
     let mut cmd = cargo_bin_cmd!("tokscale");
     cmd.arg("graph")
@@ -2257,11 +2353,11 @@ fn test_tui_command_help() {
 #[test]
 fn test_headless_command_help() {
     let mut cmd = cargo_bin_cmd!("tokscale");
-    cmd.arg("headless")
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Capture subprocess output"));
+    cmd.arg("headless").arg("--help").assert().success().stdout(
+        predicate::str::contains("Capture subprocess output").and(predicate::str::contains(
+            "put -- before a leading flag both Tokscale and the source accept",
+        )),
+    );
 }
 
 #[test]
@@ -6431,6 +6527,22 @@ fn test_graph_empty_contributions() {
 
 // ── No-spinner flag tests ──────────────────────────────────────────────────
 
+/// `tokscale tui` drives the alternate screen through a raw-mode terminal. With
+/// piped stdio it must explain that instead of failing with a bare errno such as
+/// "No such device or address (os error 6)".
+#[test]
+fn test_tui_without_a_terminal_reports_a_usage_error() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .arg("tui")
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("interactive terminal")
+                .and(predicate::str::contains("--light or --json")),
+        );
+}
+
 #[test]
 fn test_models_no_spinner_flag() {
     let tmp = create_temp_fixture_dir();
@@ -6445,6 +6557,27 @@ fn test_graph_no_spinner_flag() {
     let tmp = create_temp_fixture_dir();
     cmd_with_home(tmp.path())
         .args(["graph", "--client", "opencode", "--no-spinner"])
+        .assert()
+        .success();
+}
+
+/// `--no-spinner` is documented for agents and scripts, which usually append
+/// flags to the subcommand. It must be accepted there for every command, not
+/// just the report commands that declared it locally.
+#[test]
+fn test_clients_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["clients", "--no-spinner"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_usage_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["usage", "--light", "--no-spinner"])
         .assert()
         .success();
 }

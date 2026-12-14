@@ -2,12 +2,13 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use super::widgets::{
-    fit_workspace_label_to_width, format_cache_hit_rate, format_cost, format_cost_per_million,
-    format_ms_per_1k, format_tokens, get_client_display_name, get_provider_display_name,
-    total_tokens_cell, truncate_text, truncate_to_width, viewport_scrollbar_state,
+    fit_workspace_label_to_width, format_cost, format_cost_per_million, format_ms_per_1k,
+    format_tokens, get_client_display_name, get_provider_display_name, total_tokens_cell,
+    truncate_text, truncate_to_width, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 use tokscale_core::GroupBy;
 
 /// Width the Workspace column gets when the row has no spare cells: what every
@@ -84,6 +85,7 @@ fn workspace_granted_width(widths: &[u16], index: usize) -> usize {
 /// column and drops Cache✕, so the two wide branches are not interchangeable.
 fn header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     is_narrow: bool,
     is_very_narrow: bool,
     group_by: &GroupBy,
@@ -132,7 +134,7 @@ fn header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
         tr(lang, MessageKey::ColMsPer1k),
         tr(lang, MessageKey::ColCost),
@@ -297,7 +299,18 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let header_cells = header_labels(lang, is_narrow, is_very_narrow, &group_by);
+    let header_cells = header_labels(
+        lang,
+        app.settings.cache_metric,
+        is_narrow,
+        is_very_narrow,
+        &group_by,
+    );
+    let widths = header_widths(is_narrow, is_very_narrow, &group_by, inner.width);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -451,11 +464,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                         .style(metric_cache_read_style),
                     Cell::from(format_tokens(model.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        model.tokens.cache_read,
-                        model.tokens.input,
-                        model.tokens.cache_write,
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &model.tokens,
                         app.glyphs,
+                        cache_width,
                     ))
                     .style(app.theme.count_style()),
                     total_tokens_cell(model.tokens.total(), &app.theme),
@@ -485,8 +497,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = header_widths(is_narrow, is_very_narrow, &group_by, inner.width);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -850,11 +860,17 @@ mod tests {
     }
 
     /// The rendered header row of the Models table.
-    fn header_for(lang: TuiLanguage, width: u16, group_by: GroupBy) -> String {
+    fn header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        width: u16,
+        group_by: GroupBy,
+    ) -> String {
         use ratatui::{backend::TestBackend, Terminal};
 
         let mut app = make_table_app(width, group_by);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         let backend = TestBackend::new(width, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -903,11 +919,17 @@ mod tests {
     /// widths because that column widens once the row has surplus cells.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             assert_header_layout_fits(
                 "models/wide",
                 lang,
-                &header_labels(lang, false, false, &GroupBy::Model),
+                &header_labels(lang, cache_metric, false, false, &GroupBy::Model),
                 &header_widths(false, false, &GroupBy::Model, 200),
                 &WIDE_SORTABLE,
             );
@@ -918,7 +940,7 @@ mod tests {
                     assert_header_layout_fits(
                         &format!("models/wide-label-column(inner={inner},group={group_by:?})"),
                         lang,
-                        &header_labels(lang, false, false, &group_by),
+                        &header_labels(lang, cache_metric, false, false, &group_by),
                         &header_widths(false, false, &group_by, inner),
                         &WIDE_SORTABLE,
                     );
@@ -934,6 +956,12 @@ mod tests {
     /// this tab never solved, not a localization defect.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for group_by in [
             GroupBy::Model,
             GroupBy::WorkspaceModel,
@@ -957,8 +985,8 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("models(width={width},group={group_by:?})"),
                         lang,
-                        &header_for(lang, width, group_by.clone()),
-                        &header_labels(lang, false, false, &group_by),
+                        &header_for(lang, cache_metric, width, group_by.clone()),
+                        &header_labels(lang, cache_metric, false, false, &group_by),
                     );
                 }
             }
@@ -970,8 +998,20 @@ mod tests {
     #[test]
     fn machine_layout_names_its_label_column_machine() {
         for lang in TuiLanguage::ALL {
-            let machine = header_labels(lang, false, false, &GroupBy::MachineModel);
-            let workspace = header_labels(lang, false, false, &GroupBy::WorkspaceModel);
+            let machine = header_labels(
+                lang,
+                Default::default(),
+                false,
+                false,
+                &GroupBy::MachineModel,
+            );
+            let workspace = header_labels(
+                lang,
+                Default::default(),
+                false,
+                false,
+                &GroupBy::WorkspaceModel,
+            );
             assert_eq!(machine.len(), workspace.len());
             assert_eq!(
                 machine.len(),

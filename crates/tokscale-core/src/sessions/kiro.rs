@@ -9,14 +9,13 @@
 //!    session.json (metadata) + messages.jsonl (conversation). This is the
 //!    VS Code-based Kiro IDE layout, distinct from the CLI's cli/*.json layout.
 //!
-//! Real per-turn token counts win when present and > 0. They are commonly
-//! zero (the Auto agent persists zeros), so usage is then ESTIMATED with a
-//! shared hybrid model across all three paths: fresh `input` is the turn's own
-//! new content — the user prompt bytes PLUS this turn's tool_result bytes (a
-//! tool_result is fresh input on the turn it first appears; on later turns it
-//! becomes resent context) — `cache_read` is the cumulative context
-//! (context_usage_percentage/100 * context_window) minus that fresh input
-//! clamped at zero, and `output` is estimated from response_size / 4.
+//! Real token counts take precedence when available. The hybrid estimate counts
+//! the turn's new user prompt and tool results as fresh input. It estimates cache
+//! read as total context minus fresh input, clamped at zero. CLI session files
+//! and SQLite use the final context percentage for this estimate. Structured
+//! turns use their reported context window when available and sum the context
+//! samples when their count matches the distinct request IDs and any reported
+//! call count. Otherwise the structured estimate uses the last context sample.
 
 use super::utils::{
     back_anchor_timestamp, estimate_tokens, file_modified_timestamp_ms, for_each_json_line,
@@ -26,7 +25,7 @@ use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const CLIENT_ID: &str = "kiro";
@@ -672,7 +671,9 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
         tool_result_chars: usize,
         prompt_timestamp_ms: Option<i64>,
         end_timestamp_ms: Option<i64>,
-        context_usage_percentage: f64,
+        context_usage_samples: Vec<Option<f64>>,
+        sample_request_count: Option<usize>,
+        context_window_tokens: Option<u32>,
         elapsed_ms: Option<i64>,
         request_count: i32,
         credits: f64,
@@ -757,25 +758,43 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                     "session_metadata"
                         if payload.get("key").and_then(|v| v.as_str()) == Some("contextUsage") =>
                     {
-                        if let Some(pct) = payload
-                            .get("value")
-                            .and_then(|v| v.get("usagePercentage"))
-                            .and_then(|v| v.as_f64())
-                        {
-                            if let Some(turn) = current_turn.as_mut() {
-                                turn.context_usage_percentage = pct;
-                            }
+                        if let Some(turn) = current_turn.as_mut() {
+                            let pct = payload
+                                .pointer("/value/usagePercentage")
+                                .and_then(Value::as_f64);
+                            turn.context_usage_samples.push(pct);
                         }
                     }
                     "usage_summary" => {
                         if let Some(turn) = current_turn.as_mut() {
+                            if let Some(tokens) = payload
+                                .pointer("/contextBreakdown/window/sizeTokens")
+                                .and_then(Value::as_u64)
+                                .and_then(|tokens| u32::try_from(tokens).ok())
+                                .filter(|&tokens| tokens > 0)
+                            {
+                                turn.context_window_tokens = Some(tokens);
+                            }
                             if let Some(elapsed) =
                                 payload.get("elapsedTime").and_then(Value::as_i64)
                             {
                                 turn.elapsed_ms = Some(elapsed);
                             }
+                            turn.sample_request_count = None;
                             if let Some(ids) = payload.get("requestIds").and_then(Value::as_array) {
                                 turn.request_count = ids.len() as i32;
+                                let model_calls_match = payload
+                                    .pointer("/contextBreakdown/modelCalls")
+                                    .is_none_or(|count| count.as_u64() == Some(ids.len() as u64));
+                                if ids.len() > 1 && model_calls_match {
+                                    let distinct_ids: HashSet<_> = ids
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .filter(|id| !id.trim().is_empty())
+                                        .collect();
+                                    turn.sample_request_count =
+                                        (distinct_ids.len() == ids.len()).then_some(ids.len());
+                                }
                             }
                             if let Some(summaries) =
                                 payload.get("promptTurnSummaries").and_then(Value::as_array)
@@ -831,16 +850,31 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                 // Property 7 hybrid model: `input` is the turn's OWN new
                 // content — the user prompt bytes PLUS this turn's tool_result
                 // bytes (a tool_result is fresh input on the turn it first
-                // appears; on later turns it folds into `cache_read`). The
-                // cumulative `contextUsage.usagePercentage` becomes
-                // `cache_read` via `max(total_context - input, 0)`, and
-                // `output` is assistant text only.
+                // appears; on later turns it folds into `cache_read`).
+                // Context beyond fresh input is estimated as cache read.
+                // Output is assistant text only.
                 let input = estimate_tokens(turn.prompt_chars + turn.tool_result_chars);
-                let total_context = if turn.context_usage_percentage > 0.0 {
-                    ((DEFAULT_CONTEXT_WINDOW as f64) * turn.context_usage_percentage / 100.0)
-                        .floor() as i64
+                let window = turn
+                    .context_window_tokens
+                    .map(f64::from)
+                    .unwrap_or(DEFAULT_CONTEXT_WINDOW as f64);
+                let estimate_context = |pct: f64| (window * pct.max(0.0) / 100.0).floor() as i64;
+                let samples = turn.context_usage_samples;
+                // Samples carry no request IDs. Require their count to match
+                // the distinct requests listed in the turn summary.
+                let total_context = if turn.sample_request_count == Some(samples.len())
+                    && samples
+                        .iter()
+                        .all(|pct| pct.is_some_and(|pct| (0.0..=100.0).contains(&pct)))
+                {
+                    samples.into_iter().flatten().map(estimate_context).sum()
                 } else {
-                    0
+                    samples
+                        .into_iter()
+                        .rev()
+                        .flatten()
+                        .next()
+                        .map_or(0, estimate_context)
                 };
                 let cache_read = (total_context - input).max(0);
                 let output = estimate_tokens(turn.assistant_chars);
@@ -5925,6 +5959,168 @@ not valid json at all
         assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
         assert_eq!(messages[1].cost_source, CostSource::ProviderReported);
         assert_eq!(messages[2].cost_source, CostSource::Unknown);
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_uses_reported_window_for_its_own_turn() {
+        let dir = TempDir::new().unwrap();
+        let mut records = String::new();
+        for window in [
+            serde_json::json!({"sizeTokens": 1_000_000}),
+            serde_json::json!({"sizeTokens": 0}),
+            Value::Null,
+        ] {
+            for payload in [
+                serde_json::json!({"type": "user", "content": "12345678"}),
+                serde_json::json!({
+                    "type": "session_metadata", "key": "contextUsage",
+                    "value": {"usagePercentage": 20}
+                }),
+                serde_json::json!({"type": "assistant", "content": "abcd"}),
+                serde_json::json!({
+                    "type": "usage_summary",
+                    "requestIds": ["request"],
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 1}],
+                    "contextBreakdown": {"window": window},
+                }),
+                serde_json::json!({"type": "turn_end"}),
+            ] {
+                records.push_str(&serde_json::json!({"payload": payload}).to_string());
+                records.push('\n');
+            }
+        }
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_window",
+            r#"{"modelId":"claude-sonnet-5-5"}"#,
+            &records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), 3);
+        for (message, cache_read) in messages.iter().zip([199_998, 39_998, 39_998]) {
+            assert_eq!(message.tokens.input, 2);
+            assert_eq!(message.tokens.output, 1);
+            assert_eq!(message.tokens.cache_read, cache_read);
+            assert_eq!(message.message_count, 1);
+            assert_cost_approx(message.cost, 0.04, "reported window");
+            assert!(message.has_authoritative_cost());
+        }
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_matches_context_samples_to_requests() {
+        use serde_json::json;
+
+        let dir = TempDir::new().unwrap();
+        let ids: &[&str] = &["first", "second", "third"];
+        let duplicates: &[&str] = &["first", "first", "third"];
+        let cases = [
+            ("matched", "[5,10,20]", Some(ids), Some(3), 70_000),
+            (
+                "equal samples",
+                "[5.0009,5.0009,0]",
+                Some(ids),
+                None,
+                20_002,
+            ),
+            ("missing", "[5,20]", Some(ids), Some(3), 40_000),
+            ("extra", "[5,10,15,20]", Some(ids), Some(3), 40_000),
+            ("malformed", "[5,null,20]", Some(ids), Some(3), 40_000),
+            ("out of range", "[5,110,20]", Some(ids), Some(3), 40_000),
+            ("no IDs", "[5,10,20]", None, Some(3), 40_000),
+            (
+                "duplicate IDs",
+                "[5,10,20]",
+                Some(duplicates),
+                Some(3),
+                40_000,
+            ),
+            ("count disagrees", "[5,10,20]", Some(ids), Some(4), 40_000),
+        ];
+        let mut records = String::new();
+        for (_, percentages, ids, model_calls, _) in &cases {
+            let mut payloads = vec![
+                json!({"type": "user", "content": "12345678"}),
+                json!({"type": "tool_result", "content": "abcd"}),
+            ];
+            let percentages: Vec<Value> = serde_json::from_str(percentages).unwrap();
+            payloads.extend(percentages.into_iter().map(|pct| {
+                json!({
+                    "type": "session_metadata", "key": "contextUsage",
+                    "value": {"usagePercentage": pct}
+                })
+            }));
+            payloads.extend([
+                json!({"type": "assistant", "content": "done"}),
+                json!({
+                    "type": "usage_summary",
+                    "requestIds": ids,
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 1}],
+                    "contextBreakdown": model_calls.map(|count| json!({"modelCalls": count})),
+                }),
+                json!({"type": "turn_end"}),
+            ]);
+            for payload in payloads {
+                records.push_str(&json!({"payload": payload}).to_string());
+                records.push('\n');
+            }
+        }
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_context_samples",
+            r#"{"modelId":"claude-sonnet-5-5"}"#,
+            &records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), cases.len());
+        for (message, (case, _, ids, _, prompt_tokens)) in messages.iter().zip(cases) {
+            assert_eq!(message.tokens.input, 3, "{case}");
+            assert_eq!(message.tokens.output, 1, "{case}");
+            assert_eq!(message.tokens.cache_read, prompt_tokens - 3, "{case}");
+            assert_eq!(
+                message.message_count,
+                if ids.is_none() { 1 } else { 3 },
+                "{case}"
+            );
+            assert_cost_approx(message.cost, 0.04, case);
+            assert!(message.has_authoritative_cost(), "{case}");
+        }
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_sums_requests_using_reported_window() {
+        let dir = TempDir::new().unwrap();
+        let records = r#"{"payload":{"type":"user","content":"12345678"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":5}}}
+{"payload":{"type":"tool_result","content":"abcd"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":10}}}
+{"payload":{"type":"assistant","content":"done"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":20}}}
+{"payload":{"type":"usage_summary","requestIds":["first","second","third"],"promptTurnSummaries":[{"unit":"credit","usage":1}],"contextBreakdown":{"modelCalls":3,"window":{"sizeTokens":1000000}}}}
+{"payload":{"type":"turn_end"}}
+"#;
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_reported_window_requests",
+            r#"{"modelId":"claude-sonnet-5-5"}"#,
+            records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(message.tokens.input, 3);
+        assert_eq!(message.tokens.input + message.tokens.cache_read, 350_000);
+        assert_eq!(message.tokens.output, 1);
+        assert_eq!(message.message_count, 3);
+        assert_cost_approx(
+            message.cost,
+            0.04,
+            "three requests with the reported window",
+        );
+        assert!(message.has_authoritative_cost());
     }
 
     #[test]

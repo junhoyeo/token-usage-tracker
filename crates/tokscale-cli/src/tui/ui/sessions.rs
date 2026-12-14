@@ -3,13 +3,14 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use super::widgets::{
-    display_width, format_cache_hit_rate, format_cost, format_cost_per_million, format_tokens,
+    display_width, format_cost, format_cost_per_million, format_tokens,
     get_compact_client_display_name, prefix_to_width, total_tokens_cell, truncate_text,
     truncate_to_width, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::data::{SessionModel, SessionUsage};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 
 /// Widest the Model column ever grows; surplus past this goes to Session.
 const MODEL_COLUMN_MAX_CHARS: u16 = 36;
@@ -155,7 +156,7 @@ struct WideLayout {
 }
 
 impl SessionColumn {
-    fn header(self, lang: TuiLanguage) -> &'static str {
+    fn header(self, lang: TuiLanguage, cache_metric: CacheMetric) -> &'static str {
         match self {
             Self::Session => tr(lang, MessageKey::ColSession),
             Self::Client => tr(lang, MessageKey::ColClient),
@@ -171,7 +172,7 @@ impl SessionColumn {
             Self::Output => tr(lang, MessageKey::ColOutput),
             Self::CacheRead => tr(lang, MessageKey::ColCacheRead),
             Self::CacheWrite => tr(lang, MessageKey::ColCacheWrite),
-            Self::CacheHit => tr(lang, MessageKey::ColCacheHit),
+            Self::CacheHit => cache_metric.label(lang),
             Self::Total => tr(lang, MessageKey::ColTotal),
             Self::Cost => tr(lang, MessageKey::ColCost),
             Self::CostPerMillion => tr(lang, MessageKey::ColCostPer1M),
@@ -326,16 +327,10 @@ impl SessionColumn {
                 .style(app.theme.metric_cache_read_style()),
             Self::CacheWrite => Cell::from(self.fit(format_tokens(s.tokens.cache_write), ctx))
                 .style(app.theme.metric_cache_write_style()),
-            Self::CacheHit => Cell::from(self.fit(
-                format_cache_hit_rate(
-                    s.tokens.cache_read,
-                    s.tokens.input,
-                    s.tokens.cache_write,
-                    app.glyphs,
-                ),
-                ctx,
-            ))
-            .style(app.theme.count_style()),
+            Self::CacheHit => {
+                Cell::from(self.fit(app.settings.cache_metric.format(&s.tokens, app.glyphs), ctx))
+                    .style(app.theme.count_style())
+            }
             // Spelled out rather than `total_tokens_cell` — same style, but the
             // helper has no width to clamp against.
             Self::Total => Cell::from(self.fit(format_tokens(s.tokens.total()), ctx))
@@ -681,7 +676,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             .iter()
             .map(|c| {
                 let indicator = c.sort_field().map(sort_indicator).unwrap_or("");
-                format!("{}{}", c.header(lang), indicator)
+                format!("{}{}", c.header(lang, app.settings.cache_metric), indicator)
             })
             .collect()
     } else {
@@ -1024,8 +1019,10 @@ mod tests {
     /// substring of `Cost/1M`, so the longer label is stripped before looking for
     /// the shorter one; no other pair of labels overlaps.
     fn header_columns(header: &str) -> Vec<SessionColumn> {
-        let without_cost_per_million =
-            header.replace(SessionColumn::CostPerMillion.header(TuiLanguage::En), "");
+        let without_cost_per_million = header.replace(
+            SessionColumn::CostPerMillion.header(TuiLanguage::En, Default::default()),
+            "",
+        );
         ALL.iter()
             .copied()
             .filter(|c| {
@@ -1034,7 +1031,7 @@ mod tests {
                 } else {
                     header
                 };
-                haystack.contains(c.header(TuiLanguage::En))
+                haystack.contains(c.header(TuiLanguage::En, Default::default()))
             })
             .collect()
     }
@@ -1048,6 +1045,7 @@ mod tests {
 
     fn session(id: &str, client: &str, cost: f64, last_ms: i64) -> SessionUsage {
         SessionUsage {
+            stats_models: Vec::new(),
             session_id: id.to_string(),
             client: client.to_string(),
             title: None,
@@ -1066,6 +1064,7 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
+                cache_hit_rate_incomplete: false,
             },
             cost,
             message_count: 4,
@@ -1094,6 +1093,7 @@ mod tests {
             cache_read: 45_678_901,
             cache_write: 2_345_678,
             reasoning: 0,
+            cache_hit_rate_incomplete: false,
         };
         s.message_count = 428;
         s.turn_count = 137;
@@ -1102,7 +1102,7 @@ mod tests {
 
     /// What `fat_session()` must render, in full, in every column that is
     /// admitted. Exhaustive so a new column cannot skip this assertion.
-    fn expected_value(c: SessionColumn) -> String {
+    fn expected_value(c: SessionColumn, cache_metric: CacheMetric) -> String {
         match c {
             SessionColumn::Session => "my-session".to_string(),
             SessionColumn::Client => "OpenCode".to_string(),
@@ -1113,7 +1113,10 @@ mod tests {
             SessionColumn::Output => "234K".to_string(),
             SessionColumn::CacheRead => "45.7M".to_string(),
             SessionColumn::CacheWrite => "2.3M".to_string(),
-            SessionColumn::CacheHit => "12.8x".to_string(),
+            SessionColumn::CacheHit => match cache_metric {
+                CacheMetric::Multiplier => "12.8x".to_string(),
+                CacheMetric::HitRate => "92.73%".to_string(),
+            },
             SessionColumn::Total => "49.5M".to_string(),
             SessionColumn::Cost => "$12.35".to_string(),
             SessionColumn::CostPerMillion => "$0.25".to_string(),
@@ -1268,7 +1271,7 @@ mod tests {
                     let header = header_line(&mut app, width);
                     for column in *group {
                         assert_eq!(
-                            header.contains(column.header(TuiLanguage::En)),
+                            header.contains(column.header(TuiLanguage::En, Default::default())),
                             want,
                             "{:?} at width {width} (turn={has_turn}) should be {}\n{header}",
                             column,
@@ -1357,70 +1360,37 @@ mod tests {
     /// test: today it fails from 80 to 154 with turn data, because ratatui clips
     /// cell content with no ellipsis and 234,567 tokens render as `234`.
     #[test]
-    fn admitted_columns_render_header_and_value_in_full() {
+    fn rendered_headers_and_values_match_admitted_columns() {
         for width in 80u16..=SWEEP_MAX {
             for has_turn in [true, false] {
-                let mut s = fat_session();
+                let mut session = fat_session();
                 if !has_turn {
-                    s.turn_count = 0;
+                    session.turn_count = 0;
                 }
-                let mut app = app_with(width, vec![s]);
-                let body = render_body(&mut app, width, 6);
-                let mut lines = body.lines().skip(1);
-                let header = lines.next().unwrap_or_default();
-                let row = lines.next().unwrap_or_default();
-                for column in expected_columns(width, has_turn) {
-                    assert!(
-                        header.contains(column.header(TuiLanguage::En)),
-                        "header {:?} squeezed at width {width} (turn={has_turn})\n{header}",
-                        column
-                    );
-                    // Turn renders an em-dash when the session has no turns.
-                    if column == SessionColumn::Turn && !has_turn {
-                        continue;
-                    }
-                    assert!(
-                        row.contains(&expected_value(column)),
-                        "value for {:?} truncated at width {width} (turn={has_turn}); \
-                         expected {:?}\n{header}\n{row}",
-                        column,
-                        expected_value(column)
-                    );
-                }
-            }
-        }
-    }
-
-    /// A column that is not admitted leaves nothing behind — no stub header and,
-    /// more importantly, no half of a number.
-    #[test]
-    fn unadmitted_columns_leave_no_trace() {
-        for width in 80u16..=SWEEP_MAX {
-            for has_turn in [true, false] {
-                let mut s = fat_session();
-                if !has_turn {
-                    s.turn_count = 0;
-                }
-                let mut app = app_with(width, vec![s]);
-                let body = render_body(&mut app, width, 6);
-                let mut lines = body.lines().skip(1);
-                let header = lines.next().unwrap_or_default();
-                let row = lines.next().unwrap_or_default();
+                let mut app = app_with(width, vec![session]);
                 let admitted = expected_columns(width, has_turn);
-                for column in ALL {
-                    if admitted.contains(&column) {
-                        continue;
+                for metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+                    app.settings.cache_metric = metric;
+                    let body = render_body(&mut app, width, 6);
+                    let mut lines = body.lines().skip(1);
+                    let header = lines.next().unwrap();
+                    let row = lines.next().unwrap();
+                    for column in ALL {
+                        let shown = admitted.contains(&column);
+                        assert_eq!(
+                            header.contains(column.header(TuiLanguage::En, metric)),
+                            shown,
+                            "{column:?} at width {width} (turn={has_turn}, {metric:?})\n{header}"
+                        );
+                        if shown && column == SessionColumn::Turn && !has_turn {
+                            continue;
+                        }
+                        let value = expected_value(column, metric);
+                        assert_eq!(
+                            row.contains(&value), shown,
+                            "{column:?} value {value:?} at width {width} (turn={has_turn}, {metric:?})\n{row}"
+                        );
                     }
-                    assert!(
-                        !header.contains(column.header(TuiLanguage::En)),
-                        "{:?} header showed at width {width} (turn={has_turn})\n{header}",
-                        column
-                    );
-                    assert!(
-                        !row.contains(&expected_value(column)),
-                        "{:?} value showed at width {width} (turn={has_turn})\n{row}",
-                        column
-                    );
                 }
             }
         }
@@ -1440,6 +1410,12 @@ mod tests {
     /// instead of only at whichever width admits the column.
     #[test]
     fn header_labels_fit_their_budget_in_every_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for has_turn in [true, false] {
                 let ctx = wide_ctx(has_turn);
@@ -1451,7 +1427,7 @@ mod tests {
                         &format!("sessions/wide(turn={has_turn})"),
                         &format!("{column:?}"),
                         lang,
-                        column.header(lang),
+                        column.header(lang, cache_metric),
                         column.natural(&ctx),
                         column.sort_field().is_some(),
                     );
@@ -1469,6 +1445,12 @@ mod tests {
     /// cannot cover: those layouts are percentage-based and have no `natural()`.
     #[test]
     fn rendered_headers_survive_every_language_at_every_width() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for width in 40u16..=SWEEP_MAX {
                 for has_turn in [true, false] {
@@ -1488,6 +1470,7 @@ mod tests {
                         }
                         let mut app = app_with(width, vec![s]);
                         app.settings.tui_language = lang;
+                        app.settings.cache_metric = cache_metric;
                         app.sort_field = field;
                         app.sort_direction = direction;
                         let header = header_line(&mut app, width);
@@ -1508,7 +1491,7 @@ mod tests {
                                 .iter()
                                 .map(|c| {
                                     let indicator = c.sort_field().map(arrow).unwrap_or("");
-                                    format!("{}{}", c.header(lang), indicator)
+                                    format!("{}{}", c.header(lang, cache_metric), indicator)
                                 })
                                 .collect()
                         } else {
@@ -1564,7 +1547,7 @@ mod tests {
                             assert!(
                                 header.contains(&format!(
                                     "{} {arrow}",
-                                    column.header(TuiLanguage::En)
+                                    column.header(TuiLanguage::En, Default::default())
                                 )),
                                 "{:?} {arrow} clipped at width {width} (turn={has_turn})\n{header}",
                                 field

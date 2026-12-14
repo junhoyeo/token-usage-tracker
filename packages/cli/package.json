@@ -1,6 +1,6 @@
 {
   "name": "@tokscale/cli",
-  "version": "4.24.0",
+  "version": "4.25.0",
   "description": "A high-performance CLI tool and visualization dashboard for tracking AI coding assistant token usage and costs across multiple platforms.",
   "license": "MIT",
   "type": "module",
@@ -29,15 +29,15 @@
   },
   "dependencies": {},
   "optionalDependencies": {
-    "@tokscale/cli-darwin-arm64": "4.24.0",
-    "@tokscale/cli-darwin-x64": "4.24.0",
-    "@tokscale/cli-linux-x64-gnu": "4.24.0",
-    "@tokscale/cli-linux-x64-musl": "4.24.0",
-    "@tokscale/cli-linux-arm64-gnu": "4.24.0",
-    "@tokscale/cli-linux-arm64-musl": "4.24.0",
-    "@tokscale/cli-win32-x64-msvc": "4.24.0",
-    "@tokscale/cli-win32-arm64-msvc": "4.24.0",
-    "@tokscale/cli-android-arm64": "4.24.0"
+    "@tokscale/cli-darwin-arm64": "4.25.0",
+    "@tokscale/cli-darwin-x64": "4.25.0",
+    "@tokscale/cli-linux-x64-gnu": "4.25.0",
+    "@tokscale/cli-linux-x64-musl": "4.25.0",
+    "@tokscale/cli-linux-arm64-gnu": "4.25.0",
+    "@tokscale/cli-linux-arm64-musl": "4.25.0",
+    "@tokscale/cli-win32-x64-msvc": "4.25.0",
+    "@tokscale/cli-win32-arm64-msvc": "4.25.0",
+    "@tokscale/cli-android-arm64": "4.25.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

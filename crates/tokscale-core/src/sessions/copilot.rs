@@ -178,7 +178,7 @@ struct CopilotUsageCandidate {
     duration_ms: Option<i64>,
     start_timestamp_ms: Option<i64>,
     end_timestamp_ms: Option<i64>,
-    inclusive_input_tokens: i64,
+    cache_hit_rate_incomplete: bool,
     tokens: TokenBreakdown,
     dedup_key: String,
     agent: Option<String>,
@@ -208,7 +208,7 @@ struct PendingUsageCandidate {
     duration_ms: Option<i64>,
     start_timestamp_ms: Option<i64>,
     end_timestamp_ms: Option<i64>,
-    inclusive_input_tokens: i64,
+    cache_hit_rate_incomplete: bool,
     tokens: TokenBreakdown,
     /// Position among successfully parsed records, the dedup-key fallback for
     /// a record with no stable identity of its own.
@@ -322,7 +322,7 @@ impl PendingUsageCandidate {
             duration_ms: self.duration_ms,
             start_timestamp_ms: self.start_timestamp_ms,
             end_timestamp_ms: self.end_timestamp_ms,
-            inclusive_input_tokens: self.inclusive_input_tokens,
+            cache_hit_rate_incomplete: self.cache_hit_rate_incomplete,
             tokens: self.tokens,
             dedup_key,
             agent,
@@ -360,19 +360,16 @@ impl CopilotUsageCandidate {
             message.set_workspace(Some(workspace.key), workspace.label);
         }
         message.copilot_context = Some(context);
+        message.cache_hit_rate_incomplete = self.cache_hit_rate_incomplete;
         message
     }
 
     fn merge_duplicate(&mut self, duplicate: Self) {
-        self.inclusive_input_tokens = self
-            .inclusive_input_tokens
-            .max(duplicate.inclusive_input_tokens);
-        self.tokens = normalize_input_tokens(
-            self.inclusive_input_tokens,
-            self.tokens.output.max(duplicate.tokens.output),
-            self.tokens.cache_read.max(duplicate.tokens.cache_read),
-            self.tokens.cache_write.max(duplicate.tokens.cache_write),
-            self.tokens.reasoning.max(duplicate.tokens.reasoning),
+        (self.tokens, self.cache_hit_rate_incomplete) = merge_snapshot_tokens(
+            &self.tokens,
+            self.cache_hit_rate_incomplete,
+            &duplicate.tokens,
+            duplicate.cache_hit_rate_incomplete,
         );
 
         let fallback_timestamp_ms = self.timestamp_ms.min(duplicate.timestamp_ms);
@@ -684,15 +681,21 @@ fn candidate_from_attributes(
     index: usize,
     fallback_timestamp: i64,
 ) -> Option<PendingUsageCandidate> {
-    let input = attr_i64_first(attributes, &["gen_ai.usage.input_tokens"]);
+    let reported_input = attributes
+        .get("gen_ai.usage.input_tokens")
+        .and_then(value_as_i64)
+        .filter(|value| *value >= 0);
+    let input = reported_input.unwrap_or(0);
     let output = attr_i64_first(attributes, &["gen_ai.usage.output_tokens"]);
-    let cache_read = attr_i64_first(
-        attributes,
-        &[
-            "gen_ai.usage.cache_read.input_tokens",
-            "gen_ai.usage.cache_read_input_tokens",
-        ],
-    );
+    let cache_read_keys = [
+        "gen_ai.usage.cache_read.input_tokens",
+        "gen_ai.usage.cache_read_input_tokens",
+    ];
+    let cache_read = attr_i64_first(attributes, &cache_read_keys);
+    let has_cache_read = cache_read > 0
+        || cache_read_keys
+            .iter()
+            .any(|key| attributes.get(*key).and_then(value_as_i64) == Some(0));
     let cache_write = attr_i64_first(
         attributes,
         &[
@@ -758,7 +761,9 @@ fn candidate_from_attributes(
         duration_ms,
         start_timestamp_ms,
         end_timestamp_ms,
-        inclusive_input_tokens: input.max(0),
+        cache_hit_rate_incomplete: reported_input.is_none()
+            || !has_cache_read
+            || cache_read > input,
         tokens,
         index,
         agent,
@@ -1265,6 +1270,32 @@ fn compare_messages(a: &UnifiedMessage, b: &UnifiedMessage) -> std::cmp::Orderin
         })
 }
 
+/// Duplicate exports carry cumulative counts. Keep their per-field maxima, but
+/// only report a rate if a complete snapshot supports the final input/read pair.
+fn merge_snapshot_tokens(
+    left: &TokenBreakdown,
+    left_incomplete: bool,
+    right: &TokenBreakdown,
+    right_incomplete: bool,
+) -> (TokenBreakdown, bool) {
+    // Reversing normalization gives max(reported input, reported reads). For
+    // over-reported reads this yields the same nonnegative uncached input.
+    let left_input = left.input.saturating_add(left.cache_read);
+    let right_input = right.input.saturating_add(right.cache_read);
+    let input = left_input.max(right_input);
+    let read = left.cache_read.max(right.cache_read);
+    let left_covers = !left_incomplete && (left_input, left.cache_read) == (input, read);
+    let right_covers = !right_incomplete && (right_input, right.cache_read) == (input, read);
+    let tokens = normalize_input_tokens(
+        input,
+        left.output.max(right.output),
+        read,
+        left.cache_write.max(right.cache_write),
+        left.reasoning.max(right.reasoning),
+    );
+    (tokens, !(left_covers || right_covers))
+}
+
 /// Merge cached or freshly parsed snapshots across OTEL files. A stable key
 /// uses explicit provenance to fill missing attribution while retaining
 /// conflicting populated attribution or timestamps instead of choosing one.
@@ -1297,27 +1328,11 @@ pub(crate) fn merge_copilot_messages(mut messages: Vec<UnifiedMessage>) -> Vec<U
         if let Some(index) = unique_match {
             let existing = &mut merged[index];
             enrich_context(existing, &message);
-            // normalize_input_tokens stores max(input - cache_read, 0).
-            // Adding cache_read recovers max(inclusive_input, cache_read).
-            // Taking both maxima and subtracting the merged cache_read is
-            // therefore equivalent to merging inclusive inputs first, even
-            // when a snapshot reports more cache reads than input tokens.
-            let inclusive_input = existing
-                .tokens
-                .input
-                .saturating_add(existing.tokens.cache_read)
-                .max(
-                    message
-                        .tokens
-                        .input
-                        .saturating_add(message.tokens.cache_read),
-                );
-            existing.tokens = normalize_input_tokens(
-                inclusive_input,
-                existing.tokens.output.max(message.tokens.output),
-                existing.tokens.cache_read.max(message.tokens.cache_read),
-                existing.tokens.cache_write.max(message.tokens.cache_write),
-                existing.tokens.reasoning.max(message.tokens.reasoning),
+            (existing.tokens, existing.cache_hit_rate_incomplete) = merge_snapshot_tokens(
+                &existing.tokens,
+                existing.cache_hit_rate_incomplete,
+                &message.tokens,
+                message.cache_hit_rate_incomplete,
             );
             existing.duration_ms = existing.duration_ms.max(message.duration_ms);
             merge_message_workspace(existing, &message);
@@ -1956,6 +1971,51 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_snapshot_hit_rate_requires_coverage_of_the_merged_counts() {
+        let span = |input, read: Option<i64>| {
+            let mut attrs = serde_json::json!({
+                "gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": input,
+                "gen_ai.usage.output_tokens": 1
+            });
+            if let Some(read) = read {
+                attrs["gen_ai.usage.cache_read.input_tokens"] = read.into();
+            }
+            serde_json::json!({
+                "type":"span", "traceId":"trace", "spanId":"span", "name":"chat",
+                "startTime":[1775934260i64,0], "attributes": attrs
+            })
+            .to_string()
+        };
+        for (a, b, incomplete) in [
+            (span(100, None), span(100, Some(40)), false),
+            (span(100, None), span(100, Some(0)), false),
+            (span(100, None), span(100, None), true),
+            (span(200, None), span(100, Some(40)), true),
+            (span(10, Some(150)), span(100, Some(40)), true),
+        ] {
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let both = create_test_file(&format!("{first}\n{second}"));
+                let same_file = parse_copilot_file(both.path());
+                let separate = [first, second]
+                    .into_iter()
+                    .flat_map(|row| {
+                        let file = create_test_file(row);
+                        parse_copilot_file(file.path())
+                    })
+                    .collect();
+                let cross_file = merge_copilot_messages(separate);
+                for rows in [same_file, cross_file] {
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(
+                        rows[0].cache_hit_rate_incomplete, incomplete,
+                        "{first}\n{second}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cross_file_copilot_normalized_merge_matches_inclusive_input_maxima() {
         // Include over-reported cache reads and the i64 boundary. Testing
         // normalized-input maxima alone would miss the late-cache regression.
@@ -2178,6 +2238,7 @@ mod tests {
         assert_eq!(messages[0].tokens.output, 20);
         assert_eq!(messages[0].tokens.cache_read, 200);
         assert_eq!(messages[0].tokens.cache_write, 50);
+        assert!(!messages[0].cache_hit_rate_incomplete);
     }
 
     #[test]
@@ -2217,6 +2278,7 @@ mod tests {
         assert_eq!(messages[0].tokens.input, 0);
         assert_eq!(messages[0].tokens.cache_read, 50);
         assert_eq!(messages[0].tokens.cache_write, 0);
+        assert!(messages[0].cache_hit_rate_incomplete);
     }
 
     #[test]
@@ -2956,7 +3018,7 @@ mod tests {
             duration_ms: Some(20),
             start_timestamp_ms: Some(100),
             end_timestamp_ms: Some(120),
-            inclusive_input_tokens: 40,
+            cache_hit_rate_incomplete: false,
             tokens: TokenBreakdown {
                 input: 10,
                 output: 2,
@@ -2987,7 +3049,7 @@ mod tests {
             duration_ms: Some(30),
             start_timestamp_ms: Some(90),
             end_timestamp_ms: Some(120),
-            inclusive_input_tokens: 60,
+            cache_hit_rate_incomplete: false,
             tokens: TokenBreakdown {
                 input: 20,
                 output: 1,

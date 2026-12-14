@@ -1,4 +1,4 @@
-use super::{cache, describe_error, fetch};
+use super::{cache, fetch};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -695,22 +695,20 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
     }
 
     let client = fetch::pricing_client()?;
-    let response = fetch::get_with_retry(&client, url, "LiteLLM").await?;
-    let mut data = response
-        .json::<PricingDataset>()
-        .await
-        .map_err(|error| describe_error(&error))?;
+    let body = fetch::get_with_retry(&client, url, "LiteLLM").await?;
+    let mut data = serde_json::from_slice::<PricingDataset>(&body)
+        .map_err(|error| format!("LiteLLM JSON parse failed: {error}"))?;
     data.retain(|_, pricing| pricing.has_any_usable_base_rate());
     if data.is_empty() {
         return Err("LiteLLM returned no usable pricing rows".to_string());
     }
     if use_disk_cache {
         if let Err(e) = cache::save_cache(CACHE_FILENAME, &data) {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "[tokscale] Warning: Failed to cache LiteLLM pricing at {}: {}",
                 cache::get_cache_path(CACHE_FILENAME).display(),
                 e
-            );
+            ));
         }
     }
     Ok(data)
@@ -718,6 +716,7 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
 
 #[cfg(test)]
 mod tests {
+    use super::super::describe_error;
     use super::*;
     use crate::paths::test_env::EnvGuard;
     use serial_test::serial;

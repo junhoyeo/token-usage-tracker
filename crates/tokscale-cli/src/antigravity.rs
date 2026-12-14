@@ -113,6 +113,114 @@ fn home_dir() -> Result<PathBuf> {
     crate::paths::home_dir().context("Could not determine home directory")
 }
 
+/// Conversation databases current Antigravity desktop, IDE extension, and CLI
+/// builds write under `<gemini home>/<app data dir>/conversations/`.
+///
+/// The scanner reads these SQLite files directly, so they need neither a
+/// running language server nor the RPC sync cache. `status` counts them only
+/// to explain where Antigravity usage already comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LocalConversationDir {
+    path: PathBuf,
+    count: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LocalConversationDatabases {
+    dirs: Vec<LocalConversationDir>,
+}
+
+impl LocalConversationDatabases {
+    fn total(&self) -> usize {
+        self.dirs.iter().map(|dir| dir.count).sum()
+    }
+}
+
+fn local_conversation_databases() -> LocalConversationDatabases {
+    match home_dir() {
+        Ok(home) => local_conversation_databases_in(&home, true),
+        Err(_) => LocalConversationDatabases::default(),
+    }
+}
+
+fn local_conversation_databases_in(home: &Path, use_env_roots: bool) -> LocalConversationDatabases {
+    // Report exactly the roots the scanner scans for the two Antigravity
+    // conversation-database clients: the registered client roots (which honor
+    // `GEMINI_CLI_HOME`/`T3CODE_HOME` the same way scans do) plus the scanner's
+    // built-in extra roots (default Insiders, env Gemini homes, T3 provider
+    // homes, and Orca session dirs). Deriving the list from the scanner keeps
+    // `status` from describing directories nothing reads.
+    let home_str = home.to_string_lossy().to_string();
+    let mut roots: Vec<PathBuf> = [
+        tokscale_core::ClientId::AntigravityCli,
+        tokscale_core::ClientId::AntigravityExtension,
+    ]
+    .into_iter()
+    .map(|client| {
+        PathBuf::from(
+            client
+                .data()
+                .resolve_path_with_env_strategy(&home_str, use_env_roots),
+        )
+    })
+    .collect();
+    let enabled = std::collections::HashSet::from([
+        tokscale_core::ClientId::AntigravityCli,
+        tokscale_core::ClientId::AntigravityExtension,
+    ]);
+    roots.extend(
+        tokscale_core::scanner::built_in_extra_scan_paths_for(&home_str, &enabled, use_env_roots)
+            .into_iter()
+            .map(|(_, path)| path),
+    );
+
+    let mut seen_roots = std::collections::HashSet::new();
+    let mut seen_files = std::collections::HashSet::new();
+    let mut dirs = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !seen_roots.insert(canonical_root) {
+            continue;
+        }
+        let mut count = 0usize;
+        // Same file filter the scanner applies, so `-wal`/`-shm` sidecars and
+        // older builds' encrypted `.pb` conversations are not counted. A file
+        // reachable through several roots is counted once; the first root in
+        // scanner order keeps it.
+        for path in tokscale_core::scanner::scan_directory(&root.to_string_lossy(), "*.db") {
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_files.insert(key) {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            dirs.push(LocalConversationDir { path: root, count });
+        }
+    }
+    // Presentation order is path-stable; the scanner order above only decides
+    // which root a shared file is attributed to.
+    dirs.sort_by(|left, right| left.path.cmp(&right.path));
+    LocalConversationDatabases { dirs }
+}
+
+fn antigravity_status_hint(
+    local_conversation_databases: usize,
+    cached_sessions: usize,
+    detected_connections: usize,
+) -> &'static str {
+    if local_conversation_databases > 0 && detected_connections == 0 {
+        "Local conversation databases are scanned automatically; no RPC sync is needed for them."
+    } else if local_conversation_databases == 0 && cached_sessions == 0 && detected_connections == 0
+    {
+        "No local conversation databases or cached sessions found; start Antigravity before running `tokscale antigravity sync`."
+    } else {
+        "Run `tokscale antigravity sync` to refresh the local cache before reporting."
+    }
+}
+
 fn antigravity_data_roots() -> Result<Vec<PathBuf>> {
     let gemini_dir = home_dir()?.join(".gemini");
     let mut roots = Vec::new();
@@ -229,6 +337,10 @@ struct AntigravityStatus {
     manifest_exists: bool,
     #[serde(rename = "detectedConnections")]
     detected_connections: usize,
+    #[serde(rename = "localConversationDatabases")]
+    local_conversation_databases: usize,
+    #[serde(rename = "localConversationDirs")]
+    local_conversation_dirs: Vec<LocalConversationDir>,
     #[serde(rename = "cachedSessions")]
     cached_sessions: usize,
     #[serde(rename = "lastSyncedAt")]
@@ -570,6 +682,7 @@ pub fn run_antigravity_status(json: bool) -> Result<()> {
     let sessions_dir = get_antigravity_sessions_dir()?;
     let manifest_path = get_antigravity_manifest_path()?;
     let connections = detect_antigravity_connections()?;
+    let local = local_conversation_databases();
     let manifest = load_antigravity_manifest()?;
 
     let status = AntigravityStatus {
@@ -579,6 +692,8 @@ pub fn run_antigravity_status(json: bool) -> Result<()> {
         sessions_dir_exists: sessions_dir.exists(),
         manifest_exists: manifest_path.exists(),
         detected_connections: connections.len(),
+        local_conversation_databases: local.total(),
+        local_conversation_dirs: local.dirs,
         cached_sessions: manifest.sessions.len(),
         last_synced_at: manifest.synced_at,
     };
@@ -617,8 +732,26 @@ pub fn run_antigravity_status(json: bool) -> Result<()> {
     }
     println!(
         "  {}",
-        "Run `tokscale antigravity sync` to refresh the local cache before reporting."
-            .bright_black()
+        format!(
+            "local conversation databases: {}",
+            status.local_conversation_databases
+        )
+        .bright_black()
+    );
+    for dir in &status.local_conversation_dirs {
+        println!(
+            "    {}",
+            format!("{}: {}", dir.path.display(), dir.count).bright_black()
+        );
+    }
+    println!(
+        "  {}",
+        antigravity_status_hint(
+            status.local_conversation_databases,
+            status.cached_sessions,
+            status.detected_connections,
+        )
+        .bright_black()
     );
     println!();
     Ok(())
@@ -1360,8 +1493,16 @@ fn detect_unix_process_candidates() -> Result<Vec<ProcessCandidate>> {
             continue;
         }
 
-        let Some(csrf_token) = extract_csrf_token(&command) else {
-            continue;
+        // Antigravity IDE 2.38+ hub language servers receive their CSRF token
+        // on stdin (`--read_host_bridge_token_from_stdin`) instead of argv, so
+        // argv extraction alone finds no token and the server is skipped.
+        // Fall back to the token recorded in the candidate's own environment.
+        let csrf_token = match extract_csrf_token(&command) {
+            Some(token) => token,
+            None => match process_env_csrf_token(pid) {
+                Some(token) => token,
+                None => continue,
+            },
         };
         let declared_port = extract_declared_port(&command);
 
@@ -1528,6 +1669,35 @@ fn extract_csrf_token(command: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Reads a CSRF token from a candidate process environment on Linux.
+///
+/// The hub language server keeps the token that answers its loopback RPC in
+/// `ANTIGRAVITY_SERVER_CSRF_TOKEN`; `agy`-spawned agent shells also carry
+/// `ANTIGRAVITY_CSRF_TOKEN`. The value is validated with the same rules as an
+/// argv token so unrelated environment content cannot pose as a candidate.
+#[cfg(target_os = "linux")]
+fn process_env_csrf_token(pid: u32) -> Option<String> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    for name in ["ANTIGRAVITY_SERVER_CSRF_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"] {
+        let prefix = format!("{name}=");
+        let token = environ
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_string));
+        if let Some(token) = token {
+            if token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_env_csrf_token(_pid: u32) -> Option<String> {
+    None
 }
 
 fn extract_declared_port(command: &str) -> Option<u16> {
@@ -2035,9 +2205,22 @@ fn run_windows_powershell(script: &str) -> Result<String> {
     }
 }
 
+/// Prevent Windows console windows from flashing when spawning helper
+/// processes (`powershell`, `netstat`, `curl.exe`) from a headless GUI host;
+/// `CREATE_NO_WINDOW` is not inherited by child processes.
+#[cfg(target_os = "windows")]
+fn hide_windows_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
 fn run_command_output(program: &str, args: &[&str]) -> Result<std::process::Output> {
-    let output = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    hide_windows_console(&mut cmd);
+    let output = cmd
         .output()
         .with_context(|| format!("Failed to run {} {}", program, args.join(" ")))?;
     Ok(output)
@@ -2492,11 +2675,13 @@ pub(crate) fn https_rpc_request(
         const MAX_CURL_STDERR_BYTES: usize = 64 * 1024;
 
         let max_time = format!("{:.3}", timeout.as_secs_f64().max(0.001));
-        let mut child = std::process::Command::new(&system32_curl)
-            .args(windows_curl_rpc_args_with_timeout(&url, &max_time))
+        let mut cmd = std::process::Command::new(&system32_curl);
+        cmd.args(windows_curl_rpc_args_with_timeout(&url, &max_time))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        hide_windows_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .with_context(|| "Failed to execute curl.exe for Windows RPC fallback")?;
 
@@ -3706,6 +3891,275 @@ mod tests {
     }
 
     #[test]
+    fn local_conversation_databases_count_only_db_files() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            local_conversation_databases_in(home.path(), false),
+            LocalConversationDatabases::default()
+        );
+
+        let stable = home.path().join(".gemini/antigravity/conversations");
+        let insiders = home
+            .path()
+            .join(".gemini/antigravity-insiders/conversations");
+        let cli = home.path().join(".gemini/antigravity-cli/conversations");
+        for dir in [&stable, &insiders, &cli] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for name in ["a.db", "a.db-wal", "a.db-shm", "old.pb"] {
+            fs::write(stable.join(name), b"x").unwrap();
+        }
+        fs::write(insiders.join("b.db"), b"x").unwrap();
+        fs::write(insiders.join("c.db"), b"x").unwrap();
+        fs::write(cli.join("d.db"), b"x").unwrap();
+
+        let local = local_conversation_databases_in(home.path(), false);
+        assert_eq!(local.total(), 4);
+        // Dirs are reported in path-sorted order (`PathBuf` component order).
+        assert_eq!(
+            local.dirs,
+            vec![
+                LocalConversationDir {
+                    path: stable,
+                    count: 1,
+                },
+                LocalConversationDir {
+                    path: cli,
+                    count: 1
+                },
+                LocalConversationDir {
+                    path: insiders,
+                    count: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn local_conversation_databases_respect_gemini_cli_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let env_gemini_home = temp.path().join("env-gemini");
+        let _guard = EnvVarGuard::set(
+            "GEMINI_CLI_HOME",
+            env_gemini_home.to_str().expect("temp paths are utf-8"),
+        );
+
+        let default_db = home.join(".gemini/antigravity/conversations/default.db");
+        let env_db = env_gemini_home.join("antigravity/conversations/env.db");
+        let env_cli_db = env_gemini_home.join("antigravity-cli/conversations/cli.db");
+        for db in [&default_db, &env_db, &env_cli_db] {
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            fs::write(db, b"x").unwrap();
+        }
+
+        let with_env = local_conversation_databases_in(&home, true);
+        assert_eq!(with_env.total(), 3);
+        assert!(with_env
+            .dirs
+            .iter()
+            .any(|dir| dir.path == default_db.parent().unwrap()));
+        assert!(with_env
+            .dirs
+            .iter()
+            .any(|dir| dir.path == env_db.parent().unwrap()));
+        assert!(with_env
+            .dirs
+            .iter()
+            .any(|dir| dir.path == env_cli_db.parent().unwrap()));
+
+        let without_env = local_conversation_databases_in(&home, false);
+        assert_eq!(without_env.total(), 1);
+        assert_eq!(
+            without_env.dirs[0].path,
+            default_db.parent().unwrap(),
+            "explicit-home scans must ignore GEMINI_CLI_HOME"
+        );
+    }
+
+    #[test]
+    #[serial]
+    #[cfg(unix)]
+    fn local_conversation_databases_dedupes_canonical_gemini_homes() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let default_gemini_home = home.join(".gemini");
+        let db = default_gemini_home.join("antigravity/conversations/a.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        fs::write(db, b"x").unwrap();
+
+        let env_alias = temp.path().join("env-gemini-alias");
+        std::os::unix::fs::symlink(&default_gemini_home, &env_alias).unwrap();
+        let _guard = EnvVarGuard::set(
+            "GEMINI_CLI_HOME",
+            env_alias.to_str().expect("temp paths are utf-8"),
+        );
+
+        let local = local_conversation_databases_in(&home, true);
+        assert_eq!(local.total(), 1);
+        assert_eq!(local.dirs.len(), 1);
+    }
+
+    #[test]
+    fn status_json_includes_local_conversation_database_inventory() {
+        let local_dir = LocalConversationDir {
+            path: PathBuf::from("gemini-home")
+                .join("antigravity")
+                .join("conversations"),
+            count: 2,
+        };
+        let local_path = local_dir.path.to_string_lossy().into_owned();
+        let status = AntigravityStatus {
+            cache_dir: "cache".to_string(),
+            manifest_path: "cache/manifest.json".to_string(),
+            cache_exists: true,
+            sessions_dir_exists: true,
+            manifest_exists: true,
+            detected_connections: 0,
+            local_conversation_databases: 2,
+            local_conversation_dirs: vec![local_dir],
+            cached_sessions: 0,
+            last_synced_at: None,
+        };
+
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["localConversationDatabases"], serde_json::json!(2));
+        assert_eq!(
+            json["localConversationDirs"][0]["path"],
+            serde_json::json!(local_path)
+        );
+        assert_eq!(
+            json["localConversationDirs"][0]["count"],
+            serde_json::json!(2)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn local_conversation_databases_env_replaces_cli_root_like_the_scanner() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let env_home = temp.path().join("env-gemini");
+
+        let default_stale_cli = home.join(".gemini/antigravity-cli/conversations/stale.db");
+        let default_ext = home.join(".gemini/antigravity/conversations/ext.db");
+        let default_insiders = home.join(".gemini/antigravity-insiders/conversations/ins.db");
+        let env_ext = env_home.join("antigravity/conversations/env-ext.db");
+        let env_insiders = env_home.join("antigravity-insiders/conversations/env-ins.db");
+        let env_cli = env_home.join("antigravity-cli/conversations/env-cli.db");
+        for db in [
+            &default_stale_cli,
+            &default_ext,
+            &default_insiders,
+            &env_ext,
+            &env_insiders,
+            &env_cli,
+        ] {
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            fs::write(db, b"x").unwrap();
+        }
+        let _guard = EnvVarGuard::set(
+            "GEMINI_CLI_HOME",
+            env_home.to_str().expect("temp paths are utf-8"),
+        );
+
+        let local = local_conversation_databases_in(&home, true);
+        let paths: Vec<PathBuf> = local.dirs.iter().map(|dir| dir.path.clone()).collect();
+        // `GEMINI_CLI_HOME` replaces the default home for the CLI client exactly
+        // like `PathRoot::EnvVar` does in the scanner: the stale default
+        // `antigravity-cli` root must not be reported as scanned.
+        assert!(
+            !paths.contains(&default_stale_cli.parent().unwrap().to_path_buf()),
+            "stale default antigravity-cli root must not be reported: {paths:?}"
+        );
+        assert_eq!(paths.len(), 5, "unexpected roots: {paths:?}");
+        for expected in [
+            default_ext.parent().unwrap(),
+            default_insiders.parent().unwrap(),
+            env_ext.parent().unwrap(),
+            env_insiders.parent().unwrap(),
+            env_cli.parent().unwrap(),
+        ] {
+            assert!(
+                paths.contains(&expected.to_path_buf()),
+                "missing scanner root {expected:?} in {paths:?}"
+            );
+        }
+        assert_eq!(local.total(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_conversation_databases_counts_files_shared_across_roots_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let stable_db = home.join(".gemini/antigravity/conversations/shared.db");
+        fs::create_dir_all(stable_db.parent().unwrap()).unwrap();
+        fs::write(&stable_db, b"x").unwrap();
+        let insiders_dir = home.join(".gemini/antigravity-insiders/conversations");
+        fs::create_dir_all(&insiders_dir).unwrap();
+        std::os::unix::fs::symlink(&stable_db, insiders_dir.join("alias.db")).unwrap();
+
+        let local = local_conversation_databases_in(home, false);
+        assert_eq!(
+            local.total(),
+            1,
+            "shared file counted per root: {:?}",
+            local.dirs
+        );
+        assert_eq!(local.dirs.len(), 1);
+        assert_eq!(local.dirs[0].path, stable_db.parent().unwrap());
+    }
+
+    #[test]
+    #[serial]
+    fn local_conversation_databases_uses_scanner_t3_and_orca_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let t3_home = tempfile::tempdir().unwrap();
+        let t3_db = t3_home
+            .path()
+            .join("userdata/providers/antigravity/profile-a/antigravity-acp/conversations/t3.db");
+        fs::create_dir_all(t3_db.parent().unwrap()).unwrap();
+        fs::write(&t3_db, b"x").unwrap();
+        let orca_db = home
+            .join("Library/Application Support/orca/agy-sessions/agent-1/conversations/orca.db");
+        fs::create_dir_all(orca_db.parent().unwrap()).unwrap();
+        fs::write(&orca_db, b"x").unwrap();
+        let _t3_guard = EnvVarGuard::set(
+            "T3CODE_HOME",
+            t3_home.path().to_str().expect("temp paths are utf-8"),
+        );
+
+        let local = local_conversation_databases_in(home, true);
+        let paths: Vec<PathBuf> = local.dirs.iter().map(|dir| dir.path.clone()).collect();
+        assert!(
+            paths.contains(&t3_db.parent().unwrap().to_path_buf()),
+            "T3CODE_HOME provider root missing from status roots: {paths:?}"
+        );
+        assert!(
+            paths.contains(&orca_db.parent().unwrap().to_path_buf()),
+            "Orca agy-sessions root missing from status roots: {paths:?}"
+        );
+        assert_eq!(local.total(), 2);
+    }
+
+    #[test]
+    fn status_hint_explains_direct_scan_when_local_databases_exist_without_rpc() {
+        let hint = antigravity_status_hint(3, 0, 0);
+        assert!(hint.contains("scanned automatically"));
+        assert!(!hint.contains("Run `tokscale antigravity sync`"));
+    }
+
+    #[test]
+    fn status_hint_guides_startup_when_no_local_data_exists() {
+        let hint = antigravity_status_hint(0, 0, 0);
+        assert!(hint.contains("No local conversation databases or cached sessions"));
+        assert!(hint.contains("start Antigravity"));
+    }
+
+    #[test]
     fn extract_flag_value_supports_space_and_equals() {
         assert_eq!(
             extract_flag_value("binary --csrf_token abcd-1234", "--csrf_token"),
@@ -3884,6 +4338,171 @@ mod tests {
             None,
             r"notepad.exe file.txt"
         ));
+    }
+
+    /// Spawns a `sleep` process carrying the given variables so
+    /// `process_env_csrf_token` has a real `/proc/<pid>/environ` to read.
+    /// The inherited harness environment is cleared first, so a developer
+    /// shell or CI runner that exports the Antigravity CSRF variables cannot
+    /// leak a real token into fixtures that assert on absence: the child
+    /// environment is exactly the fixture's pairs.
+    #[cfg(target_os = "linux")]
+    fn spawn_csrf_sleeper(envs: &[(&str, &str)]) -> KillOnDrop {
+        use std::process::Command;
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        cmd.env_clear();
+        for (name, value) in envs {
+            cmd.env(name, value);
+        }
+        KillOnDrop(cmd.spawn().expect("spawn sleeper"))
+    }
+
+    /// /proc/<pid>/environ can read back empty until the child's exec
+    /// settles after posix_spawn, so poll until a marker variable is
+    /// visible instead of asserting on the first instant.
+    #[cfg(target_os = "linux")]
+    fn wait_for_sleeper_environ(guard: &KillOnDrop) -> bool {
+        let needle = b"TOKSCALE_TEST_ENV_SETTLED=1";
+        for _ in 0..50 {
+            if let Ok(environ) = std::fs::read(format!("/proc/{}/environ", guard.0.id())) {
+                if environ
+                    .split(|byte| *byte == 0)
+                    .any(|entry| entry == needle)
+                {
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Regression: the fixture sleeper must run with exactly the environment
+    /// the fixture specifies. `Command` otherwise inherits the whole harness
+    /// environment, and a shell or CI runner that exports the Antigravity
+    /// CSRF variables would hand a real token to fixtures that assert on
+    /// absence. Exact equality (not mere absence of the two names) fails on
+    /// every machine if the environment clearing is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_csrf_sleeper_environment_is_exactly_the_fixture() {
+        let guard = spawn_csrf_sleeper(&[("TOKSCALE_TEST_ENV_SETTLED", "1")]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+        let environ = std::fs::read(format!("/proc/{}/environ", guard.0.id())).unwrap();
+        let mut entries: Vec<Vec<u8>> = environ
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.to_vec())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![b"TOKSCALE_TEST_ENV_SETTLED=1".to_vec()],
+            "fixture sleeper inherited environment entries"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_reads_server_token_from_environment() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_falls_back_to_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_prefers_server_token_over_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_rejects_short_and_non_hex_values() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            (
+                "ANTIGRAVITY_CSRF_TOKEN",
+                "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_skips_invalid_server_token_for_valid_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_ignores_unrelated_variables() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("OTHER_TOKEN", "48bae936-eab4-4b1d-afdb-3d20ca8ec785"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct KillOnDrop(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     #[test]

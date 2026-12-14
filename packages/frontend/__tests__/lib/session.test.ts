@@ -190,6 +190,33 @@ describe("browser sessions", () => {
     );
   });
 
+  it("includes displayNameCustom in cookie sessions when present on the user row", async () => {
+    mockState.cookieStore.get.mockReturnValue({ value: "plain_cookie_token" });
+    mockState.pushSelectResult([
+      {
+        user: {
+          id: "user-1",
+          username: "alice",
+          displayName: "Custom Alice",
+          displayNameCustom: true,
+          avatarUrl: null,
+          githubId: 42,
+        },
+      },
+    ]);
+
+    const session = await getSession();
+
+    expect(session).toEqual({
+      id: "user-1",
+      username: "alice",
+      displayName: "Custom Alice",
+      displayNameCustom: true,
+      avatarUrl: null,
+      githubId: 42,
+    });
+  });
+
   it("deletes sessions by hashing the plaintext cookie value", async () => {
     mockState.cookieStore.get.mockReturnValue({ value: "plain_cookie_token" });
 

@@ -442,7 +442,7 @@ define_clients!(
             fallback_relative: ".claude",
         },
         relative: "projects",
-        pattern: "*.jsonl",
+        pattern: "*.jsonl|*.jsonl.zst",
         headless: false,
         parse_local: true,
         submit_default: true
@@ -986,9 +986,8 @@ define_clients!(
     },
     // MiniMax Code exposes authoritative per-call usage through
     // `mcode exec --output-format stream-json`. Tokscale captures those
-    // streams under its own headless root instead of scanning MiniMax Code's
-    // shared Desktop/Runtime session store, where the originating surface is
-    // not distinguishable.
+    // streams by default. Shared Desktop/CLI history is opt-in through a
+    // v2/sessions extra root because it lacks a marker for the originating surface.
     Mcode = 47 => {
         id: "mcode",
         display: "MiniMax Code",
@@ -1004,14 +1003,15 @@ define_clients!(
     // aggregates per-request token usage into one snapshot per session under
     // `~/.fx/sessions/<sessionId>/usage-v2.json`; the sibling `session.json`
     // (`workspace_root`) and the shared `sessions/index.json` (session title)
-    // give the parser real workspace/session attribution.
+    // give the parser real workspace/session attribution. New fx stores
+    // cumulative usage in `v2/<sessionId>/log.jsonl` instead.
     Fx = 48 => {
         id: "fx",
         display: "Fx",
         logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-fx.png"),
         root: PathRoot::Home,
         relative: ".fx/sessions",
-        pattern: "usage-v2.json",
+        pattern: "fx-usage",
         headless: false,
         parse_local: true,
         submit_default: true
@@ -1243,6 +1243,39 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    // Devin Cloud sessions leave no token record on the user's machine.
+    // `tokscale devin-cloud sync` caches exact token rows from the Analytics
+    // API for teams whose billing strategy exposes them.
+    DevinCloud = 64 => {
+        id: "devin-cloud",
+        display: "Devin Cloud",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "devin-cloud-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        // Analytics can include the whole team; public submission is opt-in.
+        submit_default: false
+    },
+    // Factory's managed cloud does not expose raw model tokens. Enterprise
+    // organizations can sync BYOK token totals from Factory's Analytics API;
+    // managed-inference credits are deliberately not converted into tokens.
+    FactoryCloud = 65 => {
+        id: "factory-cloud",
+        display: "Factory Cloud",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "factory-cloud-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        // Excluded from default submissions: Factory Cloud rows are org-wide
+        // UTC day/model aggregates that overlap the same BYOK usage Droid
+        // already logs locally, so a default submit would double-count.
+        // Include explicitly with --client factory-cloud to submit them.
+        submit_default: false
     }
 );
 

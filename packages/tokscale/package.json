@@ -1,6 +1,6 @@
 {
   "name": "tokscale",
-  "version": "4.24.0",
+  "version": "4.25.0",
   "description": "Alias for @tokscale/cli — A high-performance CLI tool and visualization dashboard for tracking AI coding assistant token usage and costs across multiple platforms.",
   "type": "module",
   "main": "index.js",
@@ -29,7 +29,7 @@
     "cli"
   ],
   "dependencies": {
-    "@tokscale/cli": "4.24.0"
+    "@tokscale/cli": "4.25.0"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",

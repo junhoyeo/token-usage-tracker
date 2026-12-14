@@ -495,7 +495,7 @@ impl PricingService {
             Ok(data) => data,
             Err(error) => {
                 let cached = cached();
-                eprintln!(
+                crate::tui_signal::emit_or_defer_stderr(format!(
                     "[tokscale] Warning: {} pricing fetch failed ({}); {}",
                     label,
                     error,
@@ -504,7 +504,7 @@ impl PricingService {
                     } else {
                         "continuing with the remaining pricing sources"
                     }
-                );
+                ));
                 cached.unwrap_or_default()
             }
         }
@@ -2232,6 +2232,50 @@ mod tests {
 
         assert!(filtered.contains_key("hourly-only-model"));
         assert!(!filtered.contains_key("all-zero-model"));
+    }
+
+    // A pricing refresh can finish after the TUI enters its alternate screen.
+    // Route the warning through the shared stderr queue so it is printed on
+    // exit instead of scrolling the alternate screen and corrupting the frame.
+    #[test]
+    #[serial_test::serial]
+    fn degraded_pricing_warnings_defer_while_the_tui_is_active() {
+        let mut tui = crate::tui_signal::TuiActiveGuard::capture();
+        tui.set(false);
+        let _inherited = crate::tui_signal::take_deferred_stderr_for_test();
+        tui.set(true);
+
+        let cached = HashMap::from([("cached-model".to_string(), model_pricing(1e-6, 2e-6))]);
+        assert_eq!(
+            PricingService::degrade_source(
+                "LiteLLM",
+                Err("operation timed out".to_string()),
+                || Some(cached),
+            )
+            .len(),
+            1
+        );
+        assert!(PricingService::degrade_source(
+            "OpenRouter",
+            Err("unreachable".to_string()),
+            || None,
+        )
+        .is_empty());
+
+        let warnings: Vec<String> = crate::tui_signal::take_deferred_stderr_for_test()
+            .into_iter()
+            .filter(|message| message.contains("pricing fetch failed"))
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "[tokscale] Warning: LiteLLM pricing fetch failed (operation timed out); falling back to the cached copy",
+                "[tokscale] Warning: OpenRouter pricing fetch failed (unreachable); continuing with the remaining pricing sources",
+            ],
+            "the diagnostics must retain their existing text for non-TUI use"
+        );
+
+        tui.set(false);
     }
 
     // Regression: #1002. A LiteLLM fetch failure used to propagate out of

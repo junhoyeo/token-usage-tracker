@@ -1,0 +1,227 @@
+/** @vitest-environment jsdom */
+
+import React from "react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mockPush = vi.fn();
+const mockRouter = { push: mockPush };
+
+vi.mock("nextjs-toploader/app", () => ({
+  useRouter: () => mockRouter,
+}));
+
+vi.mock("@/components/layout/Navigation", () => ({
+  Navigation: () => <nav data-testid="nav" />,
+}));
+
+vi.mock("@/components/layout/Footer", () => ({
+  Footer: () => <footer data-testid="footer" />,
+}));
+
+vi.mock("@/lib/useSettings", () => ({
+  useSettings: () => ({
+    timezone: "auto",
+    setTimezone: vi.fn(),
+    mounted: true,
+  }),
+}));
+
+import SettingsClient from "@/app/settings/SettingsClient";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+beforeEach(() => {
+  mockPush.mockReset();
+});
+
+function mockSettingsFetch(options: {
+  initialUser?: {
+    id: string;
+    username: string;
+    displayName: string | null;
+    displayNameCustom: boolean;
+    avatarUrl: string | null;
+    email: string | null;
+  };
+  patchHandler?: (body: Record<string, unknown>) => Response;
+} = {}) {
+  const initialUser = options.initialUser ?? {
+    id: "user-1",
+    username: "miguel",
+    displayName: "GitHub Name",
+    displayNameCustom: false,
+    avatarUrl: null,
+    email: "miguel@example.com",
+  };
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+
+    if (url === "/api/auth/session") {
+      return new Response(JSON.stringify({ user: initialUser }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (url === "/api/settings/tokens") {
+      return new Response(JSON.stringify({ tokens: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (url.startsWith("/api/users/") && url.endsWith("/devices")) {
+      return new Response(JSON.stringify({ devices: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (url === "/api/settings/profile" && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+      if (options.patchHandler) {
+        return options.patchHandler(body);
+      }
+      const nextName = (body.displayName as string | null) ?? null;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          user: {
+            ...initialUser,
+            displayName: nextName,
+            displayNameCustom: nextName !== null,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url === "/api/settings/profile/sync" && init?.method === "POST") {
+      return new Response(
+        JSON.stringify({
+          user: {
+            ...initialUser,
+            displayName: "Synced From GitHub",
+            displayNameCustom: false,
+          },
+          previousUsername: initialUser.username,
+          usernameChanged: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+describe("SettingsClient profile display name editor", () => {
+  it("saves a custom display name and allows resetting back to GitHub", async () => {
+    const fetchMock = mockSettingsFetch();
+
+    render(<SettingsClient />);
+
+    const input = (await screen.findByLabelText("Display name")) as HTMLInputElement;
+    expect(input.value).toBe("GitHub Name");
+    expect(screen.queryByRole("button", { name: "Reset" })).toBeNull();
+
+    const saveButton = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    // Save is enabled for a GitHub-synced name so the user can lock it as custom.
+    expect(saveButton.disabled).toBe(false);
+
+    fireEvent.change(input, { target: { value: "  Custom Miguel  " } });
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe(
+        "Display name updated.",
+      );
+    });
+
+    expect(input.value).toBe("Custom Miguel");
+    expect(saveButton.disabled).toBe(true);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/settings/profile",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ displayName: "Custom Miguel" }),
+      }),
+    );
+    expect(screen.getByText("Custom Miguel")).toBeTruthy();
+
+    // Editing clears the stale success banner.
+    fireEvent.change(input, { target: { value: "Unsaved Draft" } });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(saveButton.disabled).toBe(false);
+
+    // Sync from GitHub preserves an unsaved dirty input.
+    fireEvent.click(screen.getByRole("button", { name: "Sync from GitHub" }));
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe(
+        "Profile is up to date with GitHub.",
+      );
+    });
+    expect(input.value).toBe("Unsaved Draft");
+
+    // Save again to verify Reset flow.
+    fireEvent.change(input, { target: { value: "Custom Miguel" } });
+    fireEvent.click(saveButton);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe(
+        "Display name updated.",
+      );
+    });
+
+    const resetButton = screen.getByRole("button", { name: "Reset" });
+    fireEvent.click(resetButton);
+
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain(
+        "Custom display name cleared.",
+      );
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/settings/profile",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ displayName: null }),
+      }),
+    );
+    expect(screen.queryByRole("button", { name: "Reset" })).toBeNull();
+    expect(input.value).toBe("");
+  });
+
+  it("blocks control characters on the client before submitting", async () => {
+    const fetchMock = mockSettingsFetch();
+
+    render(<SettingsClient />);
+
+    const input = await screen.findByLabelText("Display name");
+    fireEvent.change(input, { target: { value: "Bad\u0007Name" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(
+      "control characters",
+    );
+    const patchCalls = fetchMock.mock.calls.filter(
+      ([url, init]) => url === "/api/settings/profile" && init?.method === "PATCH",
+    );
+    expect(patchCalls).toHaveLength(0);
+  });
+});
