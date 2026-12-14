@@ -41,6 +41,7 @@ pub use sessionize::{
 pub use sessions::{CostSource, SharedStr, UnifiedMessage};
 
 use rayon::prelude::*;
+use sessions::factory_cloud::SubscriptionScope as FactorySubscriptionScope;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1023,6 +1024,46 @@ pub struct ReportOptions {
     pub scanner_settings: scanner::ScannerSettings,
 }
 
+/// CLI local reports scoped to the Droid session observed during preflight.
+/// `None` excludes subscription rows only; this request never uses the
+/// Factory cache's mutable identity sidecar as authority.
+#[doc(hidden)]
+pub struct ScopedLocalReport<'a> {
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'a>,
+}
+
+impl<'a> ScopedLocalReport<'a> {
+    pub fn new(options: ReportOptions, verified_factory_session: Option<&'a str>) -> Self {
+        Self {
+            options,
+            factory_subscription_scope: FactorySubscriptionScope::Verified(
+                verified_factory_session,
+            ),
+        }
+    }
+
+    pub async fn models(self) -> Result<ModelReportV2, String> {
+        get_model_report_v2_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn monthly(self) -> Result<MonthlyReportV2, String> {
+        get_monthly_report_v2_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn hourly(self) -> Result<HourlyReport, String> {
+        get_hourly_report_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn time_metrics(self) -> Result<TimeMetricsReport, String> {
+        get_time_metrics_report_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn graph(self) -> Result<GraphResultV2, String> {
+        generate_local_graph_report_v2_in_scope(self.options, self.factory_subscription_scope).await
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelUsage {
     pub client: String,
@@ -1388,8 +1429,8 @@ trait MessageSink {
         false
     }
 
-    fn factory_subscription_scope(&self) -> sessions::factory_cloud::SubscriptionScope<'_> {
-        sessions::factory_cloud::SubscriptionScope::LocalSidecar
+    fn factory_subscription_scope(&self) -> FactorySubscriptionScope<'_> {
+        FactorySubscriptionScope::LocalSidecar
     }
 
     fn accept_with_estimate_source(
@@ -1398,6 +1439,33 @@ trait MessageSink {
         _source: Option<EstimateSource>,
     ) {
         self.accept(message);
+    }
+}
+
+struct ScopedMessageSink<'a, S> {
+    sink: &'a mut S,
+    factory_subscription_scope: FactorySubscriptionScope<'a>,
+}
+
+impl<S: MessageSink> MessageSink for ScopedMessageSink<'_, S> {
+    fn factory_subscription_scope(&self) -> FactorySubscriptionScope<'_> {
+        self.factory_subscription_scope
+    }
+
+    fn uses_observed_zed_usage(&self) -> bool {
+        self.sink.uses_observed_zed_usage()
+    }
+
+    fn accept(&mut self, message: UnifiedMessage) {
+        self.sink.accept(message);
+    }
+
+    fn accept_with_estimate_source(
+        &mut self,
+        message: UnifiedMessage,
+        source: Option<EstimateSource>,
+    ) {
+        self.sink.accept_with_estimate_source(message, source);
     }
 }
 
@@ -1805,6 +1873,7 @@ fn parse_all_messages_with_pricing_with_cache_policy(
         use_env_roots,
         scanner_settings,
         cache_policy,
+        FactorySubscriptionScope::LocalSidecar,
     )
     .0
 }
@@ -1816,6 +1885,7 @@ fn parse_all_messages_with_coverage(
     use_env_roots: bool,
     scanner_settings: &scanner::ScannerSettings,
     cache_policy: SourceCachePolicy,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
 ) -> (Vec<UnifiedMessage>, Option<claude_desktop::Coverage>) {
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     let outcome = parse_all_messages_streaming(
@@ -1825,7 +1895,10 @@ fn parse_all_messages_with_coverage(
         use_env_roots,
         scanner_settings,
         cache_policy,
-        &mut messages,
+        &mut ScopedMessageSink {
+            sink: &mut messages,
+            factory_subscription_scope,
+        },
     );
     // This established collection boundary never exposes deferred ownership.
     // Persist defensively if a future internal caller supplies that policy.
@@ -6759,6 +6832,13 @@ pub async fn get_model_report(options: ReportOptions) -> Result<ModelReport, Str
 
 /// Generate model totals together with undated usage and Desktop coverage.
 pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2, String> {
+    get_model_report_v2_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_model_report_v2_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<ModelReportV2, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -6785,6 +6865,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
             options.use_env_roots,
             &options.scanner_settings,
             SourceCachePolicy::Persistent,
+            factory_subscription_scope,
         );
         for message in all_messages {
             sink.accept(message);
@@ -6797,6 +6878,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
             pricing.as_deref(),
             options.use_env_roots,
             &options.scanner_settings,
+            factory_subscription_scope,
             &mut sink,
         )
         .coverage
@@ -6889,6 +6971,13 @@ fn aggregate_monthly_usage_v2_entries(
 }
 
 pub async fn get_monthly_report_v2(options: ReportOptions) -> Result<MonthlyReportV2, String> {
+    get_monthly_report_v2_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_monthly_report_v2_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<MonthlyReportV2, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -6903,13 +6992,16 @@ pub async fn get_monthly_report_v2(options: ReportOptions) -> Result<MonthlyRepo
     });
 
     let pricing = load_pricing_for_local_parse().await;
-    let all_messages = parse_all_messages_with_pricing_with_env_strategy(
+    let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
         pricing.as_deref(),
         options.use_env_roots,
         &options.scanner_settings,
-    );
+        SourceCachePolicy::Persistent,
+        factory_subscription_scope,
+    )
+    .0;
 
     let filtered = filter_messages_for_report(all_messages, &options);
     let entries = aggregate_monthly_usage_v2_entries(filtered);
@@ -7018,6 +7110,13 @@ fn aggregate_hourly_usage_entries(
 /// Derives the hour slot from `UnifiedMessage.timestamp` (Unix ms).
 /// Falls back to date + "00:00" when timestamp is zero or missing.
 pub async fn get_hourly_report(options: ReportOptions) -> Result<HourlyReport, String> {
+    get_hourly_report_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_hourly_report_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<HourlyReport, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -7032,13 +7131,16 @@ pub async fn get_hourly_report(options: ReportOptions) -> Result<HourlyReport, S
     });
 
     let pricing = load_pricing_for_local_parse().await;
-    let all_messages = parse_all_messages_with_pricing_with_env_strategy(
+    let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
         pricing.as_deref(),
         options.use_env_roots,
         &options.scanner_settings,
-    );
+        SourceCachePolicy::Persistent,
+        factory_subscription_scope,
+    )
+    .0;
 
     let filtered = filter_messages_for_report(all_messages, &options);
 
@@ -7084,7 +7186,7 @@ async fn generate_graph_with_loaded_pricing(
     pricing: Option<&pricing::PricingService>,
     pricing_requirement: GraphPricingRequirement,
     date_filter_exempt_clients: Option<&BTreeSet<String>>,
-    verified_factory_session: Option<&str>,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
 ) -> Result<GraphResultV2, String> {
     let start = Instant::now();
     let captured_pricing = pricing.map(pricing::PricingService::with_cost_provenance_capture);
@@ -7114,7 +7216,6 @@ async fn generate_graph_with_loaded_pricing(
         pricing,
         pricing_requirement,
     );
-    sink.verified_factory_session = verified_factory_session;
     let parse_outcome = if matches!(pricing_requirement, GraphPricingRequirement::Lenient)
         && recovery::applicable(&home_dir)
     {
@@ -7129,6 +7230,7 @@ async fn generate_graph_with_loaded_pricing(
             pricing,
             options.use_env_roots,
             &options.scanner_settings,
+            factory_subscription_scope,
             &mut collector,
         );
         recovery::apply(
@@ -7149,6 +7251,7 @@ async fn generate_graph_with_loaded_pricing(
             pricing,
             options.use_env_roots,
             &options.scanner_settings,
+            factory_subscription_scope,
             &mut sink,
         )
     };
@@ -7189,7 +7292,6 @@ struct GraphSink<'a> {
     date_filter_exempt_clients: Option<&'a BTreeSet<String>>,
     pricing: Option<&'a pricing::PricingService>,
     requirement: GraphPricingRequirement,
-    verified_factory_session: Option<&'a str>,
     buffer: Vec<(UnifiedMessage, Option<EstimateSource>)>,
     daily: aggregator::DailyFoldV2,
     interner: sessionize::SpanInterner,
@@ -7214,7 +7316,6 @@ impl<'a> GraphSink<'a> {
             date_filter_exempt_clients,
             pricing,
             requirement,
-            verified_factory_session: None,
             buffer: Vec::new(),
             daily: aggregator::DailyFoldV2::default(),
             interner: sessionize::SpanInterner::default(),
@@ -7359,16 +7460,6 @@ impl<'a> GraphSink<'a> {
 }
 
 impl MessageSink for GraphSink<'_> {
-    fn factory_subscription_scope(&self) -> sessions::factory_cloud::SubscriptionScope<'_> {
-        use sessions::factory_cloud::SubscriptionScope;
-        match self.requirement {
-            GraphPricingRequirement::Submission => {
-                SubscriptionScope::Verified(self.verified_factory_session)
-            }
-            _ => SubscriptionScope::LocalSidecar,
-        }
-    }
-
     fn uses_observed_zed_usage(&self) -> bool {
         matches!(self.requirement, GraphPricingRequirement::Lenient)
     }
@@ -7434,6 +7525,7 @@ fn parse_all_messages_streaming_with_env_strategy<S: MessageSink>(
     pricing: Option<&pricing::PricingService>,
     use_env_roots: bool,
     scanner_settings: &scanner::ScannerSettings,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
     sink: &mut S,
 ) -> StreamingParseOutcome {
     parse_all_messages_streaming(
@@ -7443,7 +7535,10 @@ fn parse_all_messages_streaming_with_env_strategy<S: MessageSink>(
         use_env_roots,
         scanner_settings,
         SourceCachePolicy::Persistent,
-        sink,
+        &mut ScopedMessageSink {
+            sink,
+            factory_subscription_scope,
+        },
     )
 }
 
@@ -7623,6 +7718,13 @@ pub struct TimeMetricsReport {
 }
 
 pub async fn get_time_metrics_report(options: ReportOptions) -> Result<TimeMetricsReport, String> {
+    get_time_metrics_report_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_time_metrics_report_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<TimeMetricsReport, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -7636,13 +7738,16 @@ pub async fn get_time_metrics_report(options: ReportOptions) -> Result<TimeMetri
         clients
     });
 
-    let all_messages = parse_all_messages_with_pricing_with_env_strategy(
+    let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
         None,
         options.use_env_roots,
         &options.scanner_settings,
-    );
+        SourceCachePolicy::Persistent,
+        factory_subscription_scope,
+    )
+    .0;
 
     let filtered = filter_messages_for_report(all_messages, &options);
 
@@ -7663,7 +7768,7 @@ pub async fn generate_graph_v2(options: ReportOptions) -> Result<GraphResultV2, 
         Some(&pricing),
         GraphPricingRequirement::Lenient,
         None,
-        None,
+        FactorySubscriptionScope::LocalSidecar,
     )
     .await
 }
@@ -7697,7 +7802,7 @@ pub async fn generate_submission_graph_v2_with_factory_session(
         Some(&pricing),
         GraphPricingRequirement::Submission,
         Some(full_history_clients),
-        verified_factory_session,
+        FactorySubscriptionScope::Verified(verified_factory_session),
     )
     .await
 }
@@ -7706,13 +7811,20 @@ pub async fn generate_submission_graph_v2_with_factory_session(
 pub async fn generate_local_graph_report_v2(
     options: ReportOptions,
 ) -> Result<GraphResultV2, String> {
+    generate_local_graph_report_v2_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn generate_local_graph_report_v2_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<GraphResultV2, String> {
     let pricing = load_pricing_for_local_parse().await;
     generate_graph_with_loaded_pricing(
         options,
         pricing.as_deref(),
         GraphPricingRequirement::Lenient,
         None,
-        None,
+        factory_subscription_scope,
     )
     .await
 }
@@ -7736,7 +7848,7 @@ pub async fn generate_source_graph_report_v2(
         pricing.as_deref(),
         GraphPricingRequirement::LenientSourceOnly,
         None,
-        None,
+        FactorySubscriptionScope::LocalSidecar,
     )
     .await
 }
@@ -10455,12 +10567,13 @@ mod tests {
         parse_local_unified_messages, parse_local_unified_messages_deferred, parsed_to_unified,
         paths, prepare_submission_pricing, pricing, retain_for_requested_clients, scanner,
         select_best_covered_hermes_groups, select_local_parse_pricing, sessions, unified_to_parsed,
-        validate_priced_messages, ClientId, GraphPricingRequirement, GraphSink, GroupBy,
-        LocalParseOptions, MessageSink, MonthlyReportV2, MonthlyUsage, MonthlyUsageV2,
-        ReportOptions, SourceCachePolicy, TokenBreakdown, UnifiedMessage, UnpricedSubmissionUsage,
-        AMBIGUOUS_MODEL_PRICING_REASON, GRAPH_SINK_BATCH, INCOMPLETE_MODEL_PRICING_REASON,
-        MISSING_MODEL_PRICING_REASON, ROUTING_LABEL_UNPRICED_REASON, UNKNOWN_WORKSPACE_LABEL,
-        UNVERIFIED_MODEL_IDENTITY_REASON, UNVERIFIED_PROVIDER_IDENTITY_REASON,
+        validate_priced_messages, ClientId, FactorySubscriptionScope, GraphPricingRequirement,
+        GraphSink, GroupBy, LocalParseOptions, MessageSink, MonthlyReportV2, MonthlyUsage,
+        MonthlyUsageV2, ReportOptions, SourceCachePolicy, TokenBreakdown, UnifiedMessage,
+        UnpricedSubmissionUsage, AMBIGUOUS_MODEL_PRICING_REASON, GRAPH_SINK_BATCH,
+        INCOMPLETE_MODEL_PRICING_REASON, MISSING_MODEL_PRICING_REASON,
+        ROUTING_LABEL_UNPRICED_REASON, UNKNOWN_WORKSPACE_LABEL, UNVERIFIED_MODEL_IDENTITY_REASON,
+        UNVERIFIED_PROVIDER_IDENTITY_REASON,
     };
     // Kept as its own statement rather than folded into the list above: that list
     // is edited by nearly every PR that touches this file, and sharing it made
@@ -27044,7 +27157,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     None,
-                    None,
+                    FactorySubscriptionScope::Verified(None),
                 )
                 .await
                 .unwrap();
@@ -27064,7 +27177,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     None,
-                    None,
+                    FactorySubscriptionScope::Verified(None),
                 )
                 .await
                 .unwrap();
@@ -27852,7 +27965,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     Some(&clients),
-                    None,
+                    FactorySubscriptionScope::Verified(None),
                 )
             };
 
@@ -29028,7 +29141,7 @@ mod tests {
             )]),
             HashMap::new(),
         );
-        let submit = |verified_factory_session: Option<&str>| {
+        let scoped_graph = |requirement, verified_factory_session: Option<&str>| {
             let graph = runtime
                 .block_on(generate_graph_with_loaded_pricing(
                     ReportOptions {
@@ -29038,9 +29151,9 @@ mod tests {
                         ..Default::default()
                     },
                     Some(&pricing),
-                    GraphPricingRequirement::Submission,
+                    requirement,
                     None,
-                    verified_factory_session,
+                    FactorySubscriptionScope::Verified(verified_factory_session),
                 ))
                 .unwrap();
             let mut rows = graph
@@ -29052,6 +29165,8 @@ mod tests {
             rows.sort_unstable();
             rows
         };
+        let submit = |session| scoped_graph(GraphPricingRequirement::Submission, session);
+        let local_graph = |session| scoped_graph(GraphPricingRequirement::Lenient, session);
         let submitted_analytics = (
             ClientId::FactoryCloud.as_str().to_owned(),
             analytics.0.clone(),
@@ -29060,6 +29175,7 @@ mod tests {
         // Logout/unverifiable scope: a leftover active-identity still matches
         // the cache, but cannot authorize those rows for public submission.
         assert_eq!(submit(None), vec![submitted_analytics.clone()]);
+        assert_eq!(local_graph(None), vec![submitted_analytics.clone()]);
         // An org/account switch followed by a failed sync leaves both files
         // untouched. The in-memory identity, not that sidecar, wins.
         for other in ["user:test-user:org:org-2", "user:another-user:org:org-1"] {
@@ -29079,6 +29195,7 @@ mod tests {
         // The same verified session can read its cache even if a concurrent
         // report overwrote the sidecar or the operation could not update it.
         assert_eq!(submit(Some(original_session)), both);
+        assert_eq!(local_graph(Some(original_session)), both);
         write_active_session(original_session);
         write_credentials("synthetic-replacement-key");
         let after_key_switch = report();
@@ -29114,7 +29231,7 @@ mod tests {
                     Some(&pricing),
                     requirement,
                     None,
-                    None,
+                    FactorySubscriptionScope::LocalSidecar,
                 ))
                 .unwrap()
         };
@@ -29188,7 +29305,7 @@ mod tests {
                 None,
                 GraphPricingRequirement::Lenient,
                 None,
-                None,
+                FactorySubscriptionScope::LocalSidecar,
             ))
             .unwrap();
 
@@ -32510,7 +32627,7 @@ mod tests {
                     Some(&pricing),
                     requirement,
                     None,
-                    None,
+                    FactorySubscriptionScope::LocalSidecar,
                 ))
                 .unwrap();
             let mut totals = Totals::new();
@@ -32821,7 +32938,7 @@ mod tests {
                     Some(&pricing),
                     GraphPricingRequirement::Submission,
                     None,
-                    None,
+                    FactorySubscriptionScope::Verified(None),
                 ))
                 .unwrap();
             let mut days = BTreeMap::new();
@@ -33421,6 +33538,7 @@ mod tests {
                 options.use_env_roots,
                 &options.scanner_settings,
                 SourceCachePolicy::Persistent,
+                FactorySubscriptionScope::LocalSidecar,
             );
             let filtered = filter_messages_for_report(messages, options);
             let mut undated_tokens = TokenBreakdown::default();

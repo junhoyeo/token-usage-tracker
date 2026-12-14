@@ -2,7 +2,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -4059,6 +4059,56 @@ fn test_models_json_offline_without_pricing_cache_still_succeeds() {
         (total_cost - 0.10).abs() < 1e-9,
         "unexpected totalCost without pricing: {total_cost}"
     );
+}
+
+#[test]
+fn test_factory_cloud_local_reports_ignore_unverified_sidecar() {
+    let real_home = TempDir::new().unwrap();
+    let report_home = TempDir::new().unwrap();
+    let report_home_path = report_home.path().to_str().unwrap();
+    let cache = PathBuf::from(
+        tokscale_core::ClientId::FactoryCloud
+            .data()
+            .resolve_path_with_env_strategy(report_home_path, false),
+    );
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // --home intentionally skips Factory auth preflight. Its still-readable
+    // stale identity must not become a fallback in either CLI report path.
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(real_home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline", "--home", report_home_path])
+            .args(args)
+            .args(["--client", "factory-cloud", "--no-spinner"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let models = run(&["models", "--json"]);
+    assert_eq!(models["totalInput"], 12);
+    assert_eq!(models["totalOutput"], 3);
+    assert_eq!(models["entries"].as_array().unwrap().len(), 1);
+    let graph = run(&["graph"]);
+    assert_eq!(graph["summary"]["totalTokens"], 15);
+    let sources = graph["contributions"][0]["clients"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["client"], "factory-cloud");
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
 }
 
 #[test]

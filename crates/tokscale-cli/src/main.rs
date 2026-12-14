@@ -2126,14 +2126,16 @@ fn auto_sync_devin_cloud_for_local_report(
 fn auto_sync_factory_cloud_for_local_report(
     home_dir: &Option<String>,
     clients: &Option<Vec<String>>,
-) {
+) -> Option<String> {
     if home_dir.is_some() || !client_filter_includes_source(clients, "factory-cloud") {
-        return;
+        return None;
     }
-    if let Some(warning) = factory_cloud::auto_sync_for_local_report() {
+    let preflight = factory_cloud::auto_sync_for_local_report();
+    if let Some(warning) = preflight.warning {
         use colored::Colorize;
         eprintln!("{}", warning.yellow());
     }
+    preflight.subscription_identity
 }
 
 fn auto_sync_cursor_before_tui(
@@ -2142,7 +2144,7 @@ fn auto_sync_cursor_before_tui(
 ) -> Result<()> {
     auto_sync_capy_for_local_report(home_dir, clients);
     auto_sync_devin_cloud_for_local_report(home_dir, clients);
-    auto_sync_factory_cloud_for_local_report(home_dir, clients);
+    let _ = auto_sync_factory_cloud_for_local_report(home_dir, clients);
     let had_cursor_cache = has_cursor_usage_cache_for_report(home_dir);
     let explicit_cursor_filter = client_filter_explicitly_requests_cursor(clients);
     let cursor_sync_result = auto_sync_cursor_for_local_report(home_dir, clients);
@@ -2558,6 +2560,7 @@ struct LocalReportContext {
     spinner: Option<LightSpinner>,
     cursor_sync_result: Option<cursor::SyncCursorResult>,
     cursor_setup_warnings: Vec<String>,
+    factory_subscription_identity: Option<String>,
     use_env_roots: bool,
     start: std::time::Instant,
 }
@@ -2576,7 +2579,8 @@ impl LocalReportContext {
         let cursor_sync_result = auto_sync_cursor_for_local_report(&home_dir, &clients);
         auto_sync_capy_for_local_report(&home_dir, &clients);
         auto_sync_devin_cloud_for_local_report(&home_dir, &clients);
-        auto_sync_factory_cloud_for_local_report(&home_dir, &clients);
+        let factory_subscription_identity =
+            auto_sync_factory_cloud_for_local_report(&home_dir, &clients);
         let cursor_setup_warnings = setup_warnings_for_report(&home_dir, &clients);
         let use_env_roots = use_env_roots(&home_dir);
 
@@ -2593,6 +2597,7 @@ impl LocalReportContext {
             spinner,
             cursor_sync_result,
             cursor_setup_warnings,
+            factory_subscription_identity,
             use_env_roots,
             start: std::time::Instant::now(),
         }
@@ -2615,28 +2620,29 @@ impl LocalReportContext {
         }
     }
 
-    fn report_options(&self, group_by: tokscale_core::GroupBy) -> tokscale_core::ReportOptions {
-        self.report_options_with_rollup(group_by, tokscale_core::WorktreeRollup::default())
+    fn report(&self) -> tokscale_core::ScopedLocalReport<'_> {
+        self.model_grouped_report(Default::default(), Default::default())
     }
 
-    /// `report_options` for the one report that can fold worktrees. Kept separate
-    /// so the other callers are not made to pass a rollup they never vary.
-    fn report_options_with_rollup(
+    fn model_grouped_report(
         &self,
         group_by: tokscale_core::GroupBy,
         worktree_rollup: tokscale_core::WorktreeRollup,
-    ) -> tokscale_core::ReportOptions {
-        tokscale_core::ReportOptions {
-            home_dir: self.home_dir.clone(),
-            use_env_roots: self.use_env_roots,
-            clients: self.clients.clone(),
-            since: self.since.clone(),
-            until: self.until.clone(),
-            year: self.year.clone(),
-            group_by,
-            worktree_rollup,
-            scanner_settings: self.scanner_settings.clone(),
-        }
+    ) -> tokscale_core::ScopedLocalReport<'_> {
+        tokscale_core::ScopedLocalReport::new(
+            tokscale_core::ReportOptions {
+                home_dir: self.home_dir.clone(),
+                use_env_roots: self.use_env_roots,
+                clients: self.clients.clone(),
+                since: self.since.clone(),
+                until: self.until.clone(),
+                year: self.year.clone(),
+                group_by,
+                worktree_rollup,
+                scanner_settings: self.scanner_settings.clone(),
+            },
+            self.factory_subscription_identity.as_deref(),
+        )
     }
 }
 
@@ -2663,7 +2669,7 @@ fn run_models_report(
     hide_zero: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_model_report_v2, GroupBy};
+    use tokscale_core::GroupBy;
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -2673,12 +2679,11 @@ fn run_models_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async {
-            get_model_report_v2(
-                context.report_options_with_rollup(group_by.clone(), worktree_rollup),
-            )
-            .await
-        })
+        .block_on(
+            context
+                .model_grouped_report(group_by.clone(), worktree_rollup)
+                .models(),
+        )
         .map_err(|e| anyhow::anyhow!(e))?;
     let tokscale_core::ModelReportV2 {
         mut report,
@@ -3570,7 +3575,6 @@ fn run_monthly_report(
     hide_zero: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_monthly_report_v2, GroupBy};
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -3580,7 +3584,7 @@ fn run_monthly_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async { get_monthly_report_v2(context.report_options(GroupBy::default())).await })
+        .block_on(context.report().monthly())
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut report = report;
     let total_messages: i64 = report
@@ -3920,7 +3924,6 @@ fn run_hourly_report(
     hide_zero: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_hourly_report, GroupBy};
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -3930,7 +3933,7 @@ fn run_hourly_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async { get_hourly_report(context.report_options(GroupBy::default())).await })
+        .block_on(context.report().hourly())
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut report = report;
     if hide_zero {
@@ -6497,7 +6500,6 @@ fn run_time_metrics_report(
     no_spinner: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_time_metrics_report, GroupBy};
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -6507,9 +6509,7 @@ fn run_time_metrics_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async {
-            get_time_metrics_report(context.report_options(GroupBy::default())).await
-        })
+        .block_on(context.report().time_metrics())
         .map_err(|e| anyhow::anyhow!(e))?;
 
     context.stop_spinner();
@@ -6621,7 +6621,7 @@ fn run_sessions_report(
 ) -> Result<()> {
     use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
 
-    auto_sync_factory_cloud_for_local_report(home_dir, &clients);
+    let _ = auto_sync_factory_cloud_for_local_report(home_dir, &clients);
     let (since, until) = build_date_filter(date, home_dir);
     let sources = clients.unwrap_or_else(|| {
         ClientFilter::default_set()
@@ -6711,7 +6711,6 @@ fn run_graph_command(
     no_spinner: bool,
 ) -> Result<()> {
     use colored::Colorize;
-    use tokscale_core::{generate_local_graph_report_v2, GroupBy};
 
     let show_progress = output.is_some() && !no_spinner;
     let mut context = LocalReportContext::new(home_dir, clients, date, None);
@@ -6726,9 +6725,7 @@ fn run_graph_command(
     }
     let rt = tokio::runtime::Runtime::new()?;
     let graph_result = rt
-        .block_on(async {
-            generate_local_graph_report_v2(context.report_options(GroupBy::default())).await
-        })
+        .block_on(context.report().graph())
         .map_err(|e| anyhow::anyhow!(e))?;
     emit_cursor_sync_warning(
         context.cursor_sync_result.as_ref(),

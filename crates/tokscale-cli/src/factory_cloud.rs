@@ -818,31 +818,40 @@ pub fn sync_failure_warning(error: &str, had_cache: bool) -> String {
     }
 }
 
-pub fn auto_sync_for_local_report() -> Option<String> {
+pub(crate) struct LocalReportPreflight {
+    pub(crate) subscription_identity: Option<String>,
+    pub(crate) warning: Option<String>,
+}
+
+pub(crate) fn auto_sync_for_local_report() -> LocalReportPreflight {
     // Resolve local scope before offline, credential, freshness and cooldown
     // gates. Those gates cannot make a signed-out session's old rows current.
     let mut inputs = SyncInputs::load();
-    let subscription = inputs.verified_subscription_identity();
-    write_active_identity_sidecar(subscription.as_deref());
+    let mut preflight = LocalReportPreflight {
+        subscription_identity: inputs.verified_subscription_identity(),
+        warning: None,
+    };
+    let subscription = preflight.subscription_identity.as_deref();
+    write_active_identity_sidecar(subscription);
     if tokscale_core::network::is_offline() || !inputs.has_credentials() {
-        return None;
+        return preflight;
     }
-    let identity = inputs.cache_identity(subscription.as_deref());
+    let identity = inputs.cache_identity(subscription);
     if (inputs.user_auth.is_none() || subscription.is_some())
         && usage_cache_age().is_some_and(|age| age < AUTO_SYNC_FRESHNESS)
         && tokscale_core::sessions::factory_cloud::usage_cache_matches_scope(
             &usage_path(),
             &identity,
-            subscription.as_deref(),
+            subscription,
         )
     {
-        return None;
+        return preflight;
     }
     if recent_sync_failure(chrono::Utc::now(), &identity).is_some() {
         // A failure was recorded moments ago; reports proceed on cached data
         // instead of stalling on the failing endpoint. Explicit
         // `tokscale factory-cloud sync` still retries and clears the marker.
-        return None;
+        return preflight;
     }
     let result = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime.block_on(sync_factory_cloud_cache(false, &mut inputs)),
@@ -857,14 +866,15 @@ pub fn auto_sync_for_local_report() -> Option<String> {
             )),
         },
     };
-    if result.synced {
-        return None;
+    preflight.subscription_identity = inputs.verified_subscription_identity();
+    if !result.synced {
+        let error = result.error.as_deref().unwrap_or("unknown error");
+        preflight.warning = Some(sync_failure_warning(
+            error,
+            inputs.has_reportable_usage_cache(),
+        ));
     }
-    let error = result.error.as_deref().unwrap_or("unknown error");
-    Some(sync_failure_warning(
-        error,
-        inputs.has_reportable_usage_cache(),
-    ))
+    preflight
 }
 
 pub fn run_factory_cloud_login() -> Result<()> {
