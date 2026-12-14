@@ -486,7 +486,17 @@ fn load_current_auth_v2_with_key_resolver(
             continue;
         }
         let key = key_for(backend).ok()?;
-        let auth = decrypt_blob(&canonical, &key, backend).ok()?;
+        let mut auth = decrypt_blob(&canonical, &key, backend).ok()?;
+        // An explicit cleared org may represent a switch to personal scope.
+        // Do not silently replace it with the previous org from the token.
+        match auth.plaintext.get("active_organization_id") {
+            None => {}
+            Some(Value::String(org)) if !org.trim().is_empty() => {}
+            Some(Value::Null | Value::String(_)) if jwt_claims(&auth.access_token).2.is_none() => {
+                auth.organization_id = None;
+            }
+            Some(_) => return None,
+        }
         if auth.user_id.as_deref()?.trim().is_empty()
             || candidates
                 .first()
@@ -1136,6 +1146,43 @@ mod tests {
         let auth = load_current_auth_v2_with_key_resolver(home, key_for).unwrap();
         assert_eq!(auth.access_token, new_token);
         assert!(auth.token_matches_active_organization());
+    }
+
+    #[test]
+    fn load_current_auth_v2_does_not_replace_explicit_cleared_org_with_token_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = test_key();
+        let canonical = dir.path().join(AuthBackend::File.blob_name());
+        let org_token = fake_jwt(2_000_000_000, "current-user", "previous-org", "client");
+        let personal_token = format!("header.{}.sig", B64URL.encode(br#"{"sub":"current-user"}"#));
+        for (token, active_org, expected) in [
+            (&org_token, None, Some(Some("previous-org"))),
+            (&org_token, Some(Value::Null), None),
+            (&org_token, Some(Value::String(String::new())), None),
+            (&org_token, Some(Value::String(" ".to_string())), None),
+            (&org_token, Some(Value::Bool(false)), None),
+            (&personal_token, Some(Value::Null), Some(None)),
+            (
+                &personal_token,
+                Some(Value::String(" ".to_string())),
+                Some(None),
+            ),
+            (&personal_token, Some(Value::Bool(false)), None),
+        ] {
+            let mut plaintext = serde_json::json!({"access_token": token});
+            if let Some(active_org) = active_org {
+                plaintext["active_organization_id"] = active_org;
+            }
+            let blob = make_blob(&key, &serde_json::to_vec(&plaintext).unwrap(), [3; 16]);
+            std::fs::write(&canonical, blob).unwrap();
+
+            let current = load_current_auth_v2_with_key_resolver(dir.path(), |_| Ok(key));
+            assert_eq!(
+                current.as_ref().map(|auth| auth.organization_id.as_deref()),
+                expected
+            );
+            assert!(load_auth_v2_with_key_resolver(dir.path(), |_| Ok(key)).is_some());
+        }
     }
 
     #[test]
