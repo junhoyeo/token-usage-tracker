@@ -675,9 +675,9 @@ Devin Cloud and Factory Cloud are excluded from default submissions. A Devin ser
 
 ### Cursor IDE Commands
 
-Cursor IDE support uses Cursor's usage-events API. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
+Cursor IDE support uses Cursor's account usage and billing APIs. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
 
-When the Cursor desktop app is installed and signed in, reports, submit, and wrapped can import `cursorAuth/accessToken` from `state.vscdb` when no Cursor login is saved yet. Wrapped only does this when Cursor is included in the requested clients. Reports skip syncing while the usage cache is fresh. Whenever a sync runs, including explicit `tokscale cursor sync`, it refreshes the desktop token when available and can switch the active account to that desktop login. A saved login remains usable when no desktop session is available. Usage rows still come only from Cursor's usage-events API, not from local `~/.cursor` transcripts.
+When the Cursor desktop app is installed and signed in, reports, submit, and wrapped can import `cursorAuth/accessToken` from `state.vscdb` when no Cursor login is saved yet. Wrapped only does this when Cursor is included in the requested clients. Reports skip syncing while the usage cache is fresh. Whenever a sync runs, including explicit `tokscale cursor sync`, it refreshes the desktop token when available and can switch the active account to that desktop login. A saved login remains usable when no desktop session is available.
 
 Setup (desktop auto-login):
 
@@ -714,6 +714,9 @@ tokscale cursor sync --json
 # Give a slow or very large account more time (overall budget in seconds)
 tokscale cursor sync --timeout 600
 
+# Start Billing V2 or backfill it from a UTC date (YYYY-MM-DD)
+tokscale cursor sync --billing-since 2025-01-01
+
 # Switch active account (controls which account syncs to cursor-cache/usage.json)
 tokscale cursor switch work
 
@@ -748,7 +751,19 @@ When you log out, Tokscale moves cached usage to `cursor-cache/archive/` so it i
 }
 ```
 
-When an account has a JSON cache, Cursor sync fetches new usage plus the hour before that account's newest cached event. This bounded overlap refreshes recent billing corrections without downloading the full history on every report. Corrections older than this one-hour window remain as cached; older cached events are preserved, and a first sync without a usable cache still fetches the full history. Each account uses its own cache to determine the window. Only rows accepted by the report parser with positive timestamps no more than five minutes ahead of the sync's start time can set that window or stop pagination; other raw rows are preserved without advancing sync progress. A timed-out delta leaves the cache unchanged so the next sync cannot skip an incomplete interval.
+Ordinary sync uses the legacy usage endpoint for accounts that have not started Billing V2. Run `tokscale cursor sync --billing-since YYYY-MM-DD` to start Billing V2 or backfill from the given UTC date. Like other sync options, this command visits all saved accounts. Once an account cache has a `cursorBillingV2` section, subsequent syncs (including submit) continue Billing V2 for that account. The initial attempt checks recent usage as well as any older windows needed to reach the requested date. Each request window is at most seven days.
+
+Billing items are deduplicated by Billing V2 item ID. Legacy usage-events and Billing V2 share no stable request ID. A legacy row is replaced only when its timestamp, model, and four token counters uniquely match one V2 row. Tokscale retains the original legacy row in `cursorBillingV2.matchedLegacyEvents`. Ambiguous or unmatched overlaps remain in `cursorBillingV2.pendingEvents`, excluded from reports to avoid double-counting. Pending overlaps can remain unresolved if matching data never arrives.
+
+For V2-only rows, cost reports use Cursor's stated contracted USD charge when available, including zero. This is a billed charge, not a separate metered token price. Missing or non-USD amounts can fall back to local estimation. For an unchanged proven legacy match, a reported legacy metered cost takes precedence over the V2 charge.
+
+A fresh JSON cache also attempts to fetch older legacy history. Sibling `usage*.csv` files keep upstream scan/archive behavior: after a successful JSON write, the matching `usage*.csv` sibling is archived so reports do not double-count. Automatic CSV-to-ledger migration remains out of scope for this change. For accounts that stay on the legacy endpoint, the first sync still requests the full legacy history.
+
+After the first sync, each account fetches new usage plus the hour before the newest cached billing event to pick up recent corrections. History coverage (`cursorBillingV2.history`) is tracked separately from the incremental watermark. Only fully paginated windows advance it, including inspected empty windows. `tokscale cursor sync --billing-since YYYY-MM-DD` walks older windows from that date at UTC midnight. If a later window fails, previously completed windows in the same run remain saved.
+
+Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pendingBackfill`. A healthy sync clears older operational warnings and reports any still-unchecked portion of the stored range. Fully checking that range clears the pending status. Run the explicit sync again to resume unfinished older windows. Background sync keeps its short default budget.
+
+Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, a V2 request fails, or V2 returns no rows or only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
 
 ### Antigravity Commands
 

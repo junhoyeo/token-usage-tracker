@@ -180,6 +180,10 @@ impl CursorUsageEvent {
             .filter(|id| !id.is_empty())
     }
 
+    fn metered_cents(&self) -> Option<f64> {
+        finite_non_negative_cents(self.token_usage.as_ref()?.total_cents)
+    }
+
     fn usable_timestamp(&self) -> Option<i64> {
         self.normalized_model()?;
         let timestamp = self.timestamp.as_ref().map(parse_ms_timestamp).unwrap_or(0);
@@ -195,6 +199,11 @@ pub fn parse_cursor_usage_event_timestamp(value: &serde_json::Value) -> Option<i
     CursorUsageEvent::deserialize(value)
         .ok()?
         .usable_timestamp()
+}
+
+/// Return only a legacy row's metered token cost, not its wallet charge.
+pub fn parse_cursor_usage_event_metered_cents(value: &serde_json::Value) -> Option<f64> {
+    CursorUsageEvent::deserialize(value).ok()?.metered_cents()
 }
 
 /// The per-event token breakdown. `cacheWriteTokens` is absent on many events.
@@ -520,7 +529,8 @@ fn try_parse_cursor_events_json(path: &Path) -> Option<Vec<UnifiedMessage>> {
         // rows keep Cursor's own number instead of falling through to local
         // pricing, which refuses the router labels `auto`/`agent_review` (#1062)
         // and would drop them into the unpriced bucket at $0.00.
-        let metered_cents = finite_non_negative_cents(token_usage.total_cents)
+        let metered_cents = event
+            .metered_cents()
             .or_else(|| finite_non_negative_cents(event.charged_cents));
         let cost = metered_cents.map(|cents| cents / 100.0);
 
