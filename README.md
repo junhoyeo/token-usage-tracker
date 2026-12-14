@@ -714,7 +714,7 @@ tokscale cursor sync --json
 # Give a slow or very large account more time (overall budget in seconds)
 tokscale cursor sync --timeout 600
 
-# Backfill older Billing V2 windows from a UTC midnight date (YYYY-MM-DD)
+# Start Billing V2 or backfill it from a UTC date (YYYY-MM-DD)
 tokscale cursor sync --billing-since 2025-01-01
 
 # Switch active account (controls which account syncs to cursor-cache/usage.json)
@@ -751,7 +751,11 @@ When you log out, Tokscale moves cached usage to `cursor-cache/archive/` so it i
 }
 ```
 
-Cursor sync checks itemized Billing V2 usage first, including when the legacy endpoint can still return older events. The first Billing V2 sync covers the most recent seven days, and every request window (incremental or `--billing-since` backfill) is at most seven days. Billing items are deduplicated by Billing V2 item ID. Legacy usage-events and Billing V2 share no stable request id, so a legacy row is replaced only when timestamp, model, and all four token counters uniquely identify one legacy row and one billing row; matched legacy rows keep their original payload under `cursorBillingV2.matchedLegacyEvents` for provenance. Overlapping unmatched billing rows stay in `cursorBillingV2.pendingEvents` (not the reportable ledger) until they can be confirmed, so uncertain overlap is visible as pending rather than silently dropped or double-counted. Pending status and the matched-legacy time span stay sticky across reloads so confirmed endpoint matches cannot shrink the overlap window and promote a middle pending row into the report.
+Ordinary sync uses the legacy usage endpoint for accounts that have not started Billing V2. Run `tokscale cursor sync --billing-since YYYY-MM-DD` to start Billing V2 or backfill from the given UTC date. Like other sync options, this command visits all saved accounts. Once an account cache has a `cursorBillingV2` section, subsequent syncs (including submit) continue Billing V2 for that account. The initial attempt checks recent usage as well as any older windows needed to reach the requested date. Each request window is at most seven days.
+
+Billing items are deduplicated by Billing V2 item ID. Legacy usage-events and Billing V2 share no stable request ID. A legacy row is replaced only when its timestamp, model, and four token counters uniquely match one V2 row. Tokscale retains the original legacy row in `cursorBillingV2.matchedLegacyEvents`. Ambiguous or unmatched overlaps remain in `cursorBillingV2.pendingEvents`, excluded from reports to avoid double-counting. Pending overlaps can remain unresolved if matching data never arrives.
+
+For V2-only rows, cost reports use Cursor's stated contracted USD charge when available, including zero. This is a billed charge, not a separate metered token price. Missing or non-USD amounts can fall back to local estimation. For an unchanged proven legacy match, a reported legacy metered cost takes precedence over the V2 charge.
 
 A fresh JSON cache also attempts to fetch older legacy history. Sibling `usage*.csv` files keep upstream scan/archive behavior: after a successful JSON write, the matching `usage*.csv` sibling is archived so reports do not double-count. Automatic CSV-to-ledger migration remains out of scope for this change. For accounts that stay on the legacy endpoint, the first sync still requests the full legacy history.
 
@@ -759,7 +763,7 @@ After the first sync, each account fetches new usage plus the hour before the ne
 
 Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pendingBackfill`. A healthy sync clears older operational warnings and reports any still-unchecked portion of the stored range. Fully checking that range clears the pending status. Run the explicit sync again to resume unfinished older windows. Background sync keeps its short default budget.
 
-Before a Billing V2 ledger exists, Tokscale accepts legacy updates when V2 is unavailable, empty, or fails. An inspected empty window records coverage without establishing a ledger. Once a V2 ledger exists, a failure before any window completes leaves the existing cache and coverage unchanged.
+Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, empty, or has only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
 
 ### Antigravity Commands
 

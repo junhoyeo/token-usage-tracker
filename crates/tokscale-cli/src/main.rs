@@ -587,7 +587,7 @@ enum CursorSubcommand {
         #[arg(
             long = "billing-since",
             value_name = "YYYY-MM-DD",
-            help = "Explicitly backfill Cursor Billing V2 history from this UTC date; coverage is tracked separately from the incremental watermark"
+            help = "Start or backfill Cursor Billing V2 from this UTC date; coverage is tracked separately from the incremental watermark"
         )]
         billing_since: Option<String>,
     },

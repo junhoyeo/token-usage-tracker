@@ -2704,6 +2704,19 @@ fn deadline_after(start: Instant, budget: Duration) -> Instant {
         .unwrap_or(start)
 }
 
+async fn fetch_cursor_usage_for_sync(
+    fetch: CursorUsageFetch,
+    timeout: Option<Duration>,
+    is_custom: bool,
+) -> Result<String> {
+    let existing = fetch.existing_cache.as_deref();
+    if billing::should_sync(fetch.billing_since, existing) {
+        billing::sync_account(fetch, timeout, is_custom).await
+    } else {
+        fetch_cursor_usage_events_json(&fetch.session_token, timeout, is_custom, existing).await
+    }
+}
+
 pub async fn sync_cursor_cache(explicit: bool) -> SyncCursorResult {
     sync_cursor_cache_with_explicit_timeout(explicit, None, None).await
 }
@@ -2748,7 +2761,7 @@ pub async fn sync_cursor_cache_with_explicit_timeout(
         setting_budget_for(explicit, explicit_timeout, configured_sync_timeout_secs);
     let (timeout, is_custom) = sync_timeout_override(explicit, explicit_timeout, configured_secs);
     sync_cursor_cache_with_fetcher(billing_since, move |fetch| {
-        billing::sync_account(fetch, timeout, is_custom)
+        fetch_cursor_usage_for_sync(fetch, timeout, is_custom)
     })
     .await
 }
@@ -2827,7 +2840,7 @@ where
     let configured_secs = setting_budget_for_submit(explicit_timeout, load_setting);
     let (timeout, is_custom) = sync_timeout_override_for_submit(explicit_timeout, configured_secs);
     sync_cursor_cache_for_submit_with_fetcher_in_home(home, move |fetch| {
-        billing::sync_account(fetch, timeout, is_custom)
+        fetch_cursor_usage_for_sync(fetch, timeout, is_custom)
     })
     .await
 }

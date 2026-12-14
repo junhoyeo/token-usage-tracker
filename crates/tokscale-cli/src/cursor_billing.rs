@@ -102,20 +102,24 @@ struct BillingMeta {
     pending_backfill: Option<PendingBackfill>,
 }
 
-/// True once Billing V2 has committed reportable ledger rows (confirmed, pending,
-/// or matched-away legacy provenance). Coverage-only empty windows do not count:
-/// an inspected empty first window must not freeze legacy updates when later V2
-/// requests fail.
-fn billing_v2_ledger_present(cached: &[Value], meta: &BillingMeta) -> bool {
+// Pending overlap and coverage alone do not replace a reportable legacy ledger.
+fn billing_v2_ledger_present(cached: &[Value]) -> bool {
     cached.iter().any(is_billing_event)
-        || !meta.pending.is_empty()
-        || !meta.matched_legacy.is_empty()
 }
 
-/// True once any Billing V2 state is durable: ledger rows and/or inspected
-/// history coverage. Used to keep an empty re-probe from wiping caches.
+// Progress can be durable even when no V2 event is reportable yet.
 fn billing_v2_committed(cached: &[Value], meta: &BillingMeta) -> bool {
-    billing_v2_ledger_present(cached, meta) || meta.history.checked_from_ms.is_some()
+    billing_v2_ledger_present(cached)
+        || !meta.pending.is_empty()
+        || !meta.matched_legacy.is_empty()
+        || meta.history.checked_from_ms.is_some()
+}
+
+pub(super) fn should_sync(billing_since: Option<DateTime<Utc>>, existing: Option<&str>) -> bool {
+    billing_since.is_some()
+        || existing
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(|cache| cache[CACHE_KEY].is_object())
 }
 
 /// Parsed `--billing-since YYYY-MM-DD` (UTC midnight).
@@ -157,8 +161,9 @@ pub(super) async fn sync_account(
     };
     let mut cached = cached_usage_events(existing);
     let mut meta = read_billing_meta(existing);
-    let ledger_established = billing_v2_ledger_present(&cached, &meta);
-    let coverage_established = billing_v2_committed(&cached, &meta);
+    let ledger_established = billing_v2_ledger_present(&cached);
+    let pending_only = !ledger_established && !meta.pending.is_empty();
+    let has_v2_progress = billing_v2_committed(&cached, &meta);
     #[cfg(test)]
     let end = SYNC_END_OVERRIDE
         .with(|cell| *cell.borrow())
@@ -215,8 +220,8 @@ pub(super) async fn sync_account(
         }
     };
 
-    if billing.events.events.is_empty() && billing.completed_windows.is_empty() {
-        return if coverage_established {
+    if !pending_only && billing.events.events.is_empty() && billing.completed_windows.is_empty() {
+        return if has_v2_progress {
             // No new windows committed: drop stale operational text, but keep a
             // structured unfinished manual backfill hint when history still gaps.
             let existing = existing.context("Missing Cursor Billing V2 cache")?;
@@ -235,14 +240,13 @@ pub(super) async fn sync_account(
         };
     }
 
-    // While no V2 ledger exists, keep refreshing legacy after successful empty
-    // coverage windows. Guarding only on cached.is_empty() froze growing legacy
-    // once the first seed was present. When this walk already returned V2 items
-    // and the cache already holds legacy rows, reuse them for matching without
-    // another legacy round-trip. A failed or unparseable legacy response must
-    // not discard completed V2 rows/coverage or existing legacy rows.
+    // Refresh legacy while V2 is empty or all of its existing rows are pending.
+    // For a first V2 attempt that returned items, reuse the legacy seed if present.
+    // A failed legacy refresh must not discard completed V2 work or cached rows.
     let mut legacy_warning = None;
-    if !ledger_established && (billing.events.events.is_empty() || cached.is_empty()) {
+    if !ledger_established
+        && (pending_only || billing.events.events.is_empty() || cached.is_empty())
+    {
         match legacy_fetch().await {
             Ok(legacy) => match parse_usage_events_array(&legacy) {
                 Some(events) => cached = events,
@@ -1404,6 +1408,25 @@ mod tests {
         let url = format!("http://{addr}/api/dashboard/v2/query-billing-items");
         let guard = EndpointOverride::set(url.clone());
         (url, requests, guard)
+    }
+
+    #[test]
+    fn billing_v2_requires_an_explicit_date_or_per_account_cache_metadata() -> Result<()> {
+        let legacy_cache = r#"{"usageEventsDisplay":[]}"#;
+        let billing_cache = r#"{"usageEventsDisplay":[],"cursorBillingV2":{}}"#;
+        assert!(should_sync(Some(parse_billing_since("2026-01-01")?), None));
+        assert!(should_sync(None, Some(billing_cache)));
+        for cache in [
+            None,
+            Some(legacy_cache),
+            Some("not-json"),
+            Some(r#"{"cursorBillingV2":null}"#),
+            Some(r#"{"cursorBillingV2":[]}"#),
+            Some(r#"{"cursorBillingV2":true}"#),
+        ] {
+            assert!(!should_sync(None, cache));
+        }
+        Ok(())
     }
 
     #[test]
@@ -2759,10 +2782,7 @@ mod tests {
                 ..BillingMeta::default()
             },
         )?;
-        assert!(billing_v2_ledger_present(
-            &cached_usage_events(Some(&seed)),
-            &read_billing_meta(Some(&seed))
-        ));
+        assert!(billing_v2_ledger_present(&cached_usage_events(Some(&seed))));
 
         // Sentinel surfaces only if sync_account incorrectly takes the legacy
         // fallback path; the HTTP 500 Err path must never call legacy_fetch.
@@ -3106,7 +3126,7 @@ mod tests {
             "empty inspected window must record coverage"
         );
         assert!(
-            !billing_v2_ledger_present(&cached_usage_events(Some(&first)), &first_meta),
+            !billing_v2_ledger_present(&cached_usage_events(Some(&first))),
             "coverage-only must not count as a V2 ledger"
         );
         assert_eq!(cached_usage_events(Some(&first)).len(), 1);
@@ -3132,6 +3152,54 @@ mod tests {
         );
         assert!(rows.iter().any(|row| row["usageEventId"] == "legacy-2"));
         assert!(sync_warning_from_cache(&second).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_only_billing_keeps_refreshing_legacy_without_losing_overlap() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let overlap = event("overlap", "user_test", AT - 8_000, 99);
+        let mut legacy = vec![
+            legacy_row("legacy-old", AT - 10_000, "auto", 1),
+            legacy_row("legacy-new", AT - 5_000, "auto", 2),
+        ];
+        let mut billing = BillingEvents::default();
+        collect_event(&mut billing, &overlap, Some("user_test"), AT - 10_000, AT)?;
+        let mut cache = merge_billing(legacy.clone(), billing, BillingMeta::default())?;
+        let pending = read_billing_meta(Some(&cache)).pending;
+        assert_eq!(pending.len(), 1);
+        let report_rows = cached_usage_events(Some(&cache));
+        assert!(!billing_v2_ledger_present(&report_rows));
+        let (_url, requests, _guard) = serve_billing_pages(vec![
+            (200, billing_page(vec![overlap], false, None)),
+            (500, b"unavailable".to_vec()),
+        ]);
+
+        for (id, at) in [("legacy-3", AT - 3_000), ("legacy-4", AT - 1_000)] {
+            legacy.push(legacy_row(id, at, "auto", 3));
+            LEGACY_JSON_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = Some(json!({ "usageEventsDisplay": legacy }).to_string());
+            });
+            SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = DateTime::from_timestamp_millis(AT));
+            let refreshed = runtime.block_on(sync_account(
+                CursorUsageFetch {
+                    session_token: "user_test::token".to_owned(),
+                    existing_cache: Some(cache),
+                    billing_since: None,
+                },
+                Some(Duration::from_secs(5)),
+                true,
+            ));
+            LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+            SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+            cache = refreshed?;
+            let rows = cached_usage_events(Some(&cache));
+            assert_eq!(rows.len(), legacy.len());
+            assert!(rows.iter().any(|row| row["usageEventId"] == id));
+            assert!(!billing_v2_ledger_present(&rows));
+            assert_eq!(read_billing_meta(Some(&cache)).pending, pending);
+        }
+        assert_eq!(requests.lock().unwrap().len(), 2);
         Ok(())
     }
 
@@ -3171,11 +3239,9 @@ mod tests {
         ))?;
         let first_meta = read_billing_meta(Some(&first));
         assert!(first_meta.history.checked_from_ms.is_some());
-        assert!(!billing_v2_ledger_present(
-            &cached_usage_events(Some(&first)),
-            &first_meta
-        ));
-        assert_eq!(cached_usage_events(Some(&first)).len(), 1);
+        let first_rows = cached_usage_events(Some(&first));
+        assert!(!billing_v2_ledger_present(&first_rows));
+        assert_eq!(first_rows.len(), 1);
 
         LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(legacy2.clone()));
         let second = runtime.block_on(sync_account(
