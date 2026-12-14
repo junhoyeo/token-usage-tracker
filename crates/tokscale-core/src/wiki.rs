@@ -107,6 +107,11 @@ impl WikiDb {
                 .map_err(|e| WikiError::Sqlite(e.to_string()))?;
         }
 
+        // Subscription daily IDs do not carry an account. Older versions may
+        // have persisted one; keep it on disk, but never report or summarize it.
+        conn.execute_batch("CREATE TEMP VIEW reportable_wiki_entries AS SELECT * FROM wiki_entries WHERE NOT (client = 'factory-cloud' AND session_id GLOB 'factory-cloud-subscription-*')")
+            .map_err(|e| WikiError::Sqlite(e.to_string()))?;
+
         Ok(Self { conn })
     }
 
@@ -160,7 +165,7 @@ impl WikiDb {
     pub fn get_existing_session_ids(&self) -> Result<HashSet<String>, WikiError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT session_id FROM wiki_entries")
+            .prepare("SELECT session_id FROM reportable_wiki_entries")
             .map_err(|e| WikiError::Sqlite(e.to_string()))?;
 
         let ids = stmt
@@ -176,7 +181,7 @@ impl WikiDb {
     pub fn get_unsummarized_session_ids(&self) -> Result<Vec<String>, WikiError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT session_id FROM wiki_entries WHERE title IS NULL")
+            .prepare("SELECT session_id FROM reportable_wiki_entries WHERE title IS NULL")
             .map_err(|e| WikiError::Sqlite(e.to_string()))?;
 
         let ids = stmt
@@ -238,19 +243,19 @@ impl WikiDb {
     ) -> Result<Vec<String>, WikiError> {
         let (sql, params_vec) = match (since, until) {
             (Some(s), Some(u)) => (
-                "SELECT session_id FROM wiki_entries WHERE title IS NULL AND created_at >= ?1 AND created_at < ?2".to_string(),
+                "SELECT session_id FROM reportable_wiki_entries WHERE title IS NULL AND created_at >= ?1 AND created_at < ?2".to_string(),
                 vec![s, u],
             ),
             (Some(s), None) => (
-                "SELECT session_id FROM wiki_entries WHERE title IS NULL AND created_at >= ?1".to_string(),
+                "SELECT session_id FROM reportable_wiki_entries WHERE title IS NULL AND created_at >= ?1".to_string(),
                 vec![s],
             ),
             (None, Some(u)) => (
-                "SELECT session_id FROM wiki_entries WHERE title IS NULL AND created_at < ?1".to_string(),
+                "SELECT session_id FROM reportable_wiki_entries WHERE title IS NULL AND created_at < ?1".to_string(),
                 vec![u],
             ),
             (None, None) => (
-                "SELECT session_id FROM wiki_entries WHERE title IS NULL".to_string(),
+                "SELECT session_id FROM reportable_wiki_entries WHERE title IS NULL".to_string(),
                 vec![],
             ),
         };
@@ -273,6 +278,11 @@ impl WikiDb {
 
     /// Insert or update a wiki entry (upsert).
     pub fn upsert_entry(&self, entry: &WikiEntry) -> Result<(), WikiError> {
+        if entry.client == crate::sessions::factory_cloud::CLIENT_ID
+            && entry.session_id.starts_with("factory-cloud-subscription-")
+        {
+            return Ok(());
+        }
         let models_json =
             serde_json::to_string(&entry.models_used).unwrap_or_else(|_| "[]".to_string());
 
@@ -389,7 +399,7 @@ impl WikiDb {
         workspace: Option<&str>,
         client: Option<&str>,
     ) -> Result<Vec<WikiEntry>, WikiError> {
-        let mut sql = String::from("SELECT * FROM wiki_entries WHERE 1=1");
+        let mut sql = String::from("SELECT * FROM reportable_wiki_entries WHERE 1=1");
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
         if let Some(s) = since {
@@ -458,7 +468,7 @@ impl WikiDb {
     pub fn get_entry(&self, session_id: &str) -> Result<Option<WikiEntry>, WikiError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT * FROM wiki_entries WHERE session_id = ?1")
+            .prepare("SELECT * FROM reportable_wiki_entries WHERE session_id = ?1")
             .map_err(|e| WikiError::Sqlite(e.to_string()))?;
 
         let entry = stmt
@@ -499,7 +509,9 @@ impl WikiDb {
     pub fn count(&self) -> Result<usize, WikiError> {
         let count: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM wiki_entries", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM reportable_wiki_entries", [], |row| {
+                row.get(0)
+            })
             .map_err(|e| WikiError::Sqlite(e.to_string()))?;
         Ok(count as usize)
     }
@@ -509,7 +521,7 @@ impl WikiDb {
         let count: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM wiki_entries WHERE title IS NOT NULL",
+                "SELECT COUNT(*) FROM reportable_wiki_entries WHERE title IS NOT NULL",
                 [],
                 |row| row.get(0),
             )
@@ -536,6 +548,39 @@ mod tests {
 
     fn guard() -> EnvGuard {
         EnvGuard::capture(&["TOKSCALE_CONFIG_DIR"])
+    }
+
+    #[test]
+    fn wiki_hides_preexisting_factory_subscription_rows_without_removing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WikiDb::open(&dir.path().join("wiki.db")).unwrap();
+        let subscription = "factory-cloud-subscription-2026-11-01";
+        let analytics = "factory-cloud-2026-11-01-example-model";
+        for id in [subscription, analytics] {
+            db.conn.execute("INSERT INTO wiki_entries(session_id, client, created_at, last_active) VALUES (?1, 'factory-cloud', 1, 1)", [id]).unwrap();
+        }
+
+        let rows = db
+            .query_entries(None, None, None, Some("factory-cloud"))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, analytics);
+        assert_eq!(
+            db.get_unsummarized_session_ids_in_range(Some(0), Some(2))
+                .unwrap(),
+            [analytics]
+        );
+        assert!(db.get_entry(subscription).unwrap().is_none());
+        let mut entry = rows.into_iter().next().unwrap();
+        entry.session_id = "factory-cloud-subscription-2026-11-02".to_string();
+        db.upsert_entry(&entry).unwrap();
+        assert_eq!(
+            db.conn
+                .query_row("SELECT COUNT(*) FROM wiki_entries", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
 
     /// `tokscale report` is the one command that opens a SQLite database, and
