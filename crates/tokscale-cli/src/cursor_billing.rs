@@ -27,7 +27,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokscale_core::sessions::cursor::{
-    parse_cursor_usage_event_identity, parse_cursor_usage_event_timestamp as event_timestamp,
+    parse_cursor_usage_event_identity, parse_cursor_usage_event_metered_cents,
+    parse_cursor_usage_event_timestamp as event_timestamp,
 };
 
 const ENDPOINT: &str = "https://cursor.com/api/dashboard/v2/query-billing-items";
@@ -37,6 +38,7 @@ const WINDOW: DateDuration = DateDuration::days(7);
 const BILLING_EVENT_PREFIX: &str = "billing-v2:";
 const MATCH_CONFIRMED: &str = "confirmed";
 const MATCH_PENDING: &str = "pending";
+const LEGACY_METERED_COST: &str = "billingMeteredCostFromLegacy";
 
 #[cfg(test)]
 thread_local! {
@@ -159,7 +161,7 @@ pub(super) async fn sync_account(
     let coverage_established = billing_v2_committed(&cached, &meta);
     #[cfg(test)]
     let end = SYNC_END_OVERRIDE
-        .with(|cell| cell.borrow().clone())
+        .with(|cell| *cell.borrow())
         .unwrap_or_else(Utc::now);
     #[cfg(not(test))]
     let end = Utc::now();
@@ -853,33 +855,34 @@ fn collect_event(
         tokens.insert(field.to_owned(), json!(count));
     }
     let price = &row["pricing"];
-    let cost_cents = (price["currency"] == "USD")
-        .then(|| {
-            price["contracted"]
-                .as_str()?
-                .parse::<f64>()
-                .ok()
-                .map(|usd| usd * 100.0)
-        })
-        .flatten()
-        .filter(|cost| cost.is_finite() && *cost > 0.0);
-    if !produces_tokens && cost_cents.is_none() {
+    let charged_cents = if price["currency"] == "USD" {
+        let amount = &price["contracted"];
+        amount
+            .as_f64()
+            .or_else(|| amount.as_str()?.parse::<f64>().ok())
+            .map(|usd| usd * 100.0)
+            .filter(|cents| cents.is_finite() && *cents >= 0.0)
+    } else {
+        None
+    };
+    if !produces_tokens && !charged_cents.is_some_and(|cents| cents > 0.0) {
         return Ok(());
-    }
-    if let Some(cents) = cost_cents {
-        tokens.insert("totalCents".to_owned(), json!(cents));
     }
     let model = row["displayExtras"]["model"]
         .as_str()
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .unwrap_or("unknown");
-    let event = json!({
+    let mut event = json!({
         "usageEventId": format!("{BILLING_EVENT_PREFIX}{id}"),
         "timestamp": timestamp.to_string(),
         "model": model,
         "tokenUsage": tokens,
     });
+    // The contracted amount is a charge fallback, not a metered token cost.
+    if let Some(cents) = charged_cents {
+        event["chargedCents"] = json!(cents);
+    }
     if let Some(previous) = billing.events.get(id) {
         ensure!(
             previous == &event,
@@ -945,6 +948,14 @@ fn merge_billing(
             continue;
         };
         if let Some(prior) = prior_resolved.get(&id) {
+            // Carry the proven legacy meter only while the V2 usage it priced is unchanged.
+            if prior[LEGACY_METERED_COST] == true
+                && event_fingerprint(prior).is_some_and(|fp| event_fingerprint(row) == Some(fp))
+            {
+                if let Some(cents) = parse_cursor_usage_event_metered_cents(prior) {
+                    set_legacy_metered_cost(row, cents);
+                }
+            }
             if let Some(object) = row.as_object_mut() {
                 if let Some(matched) = prior.get("matchedLegacyUsageEventId").cloned() {
                     object.insert("matchedLegacyUsageEventId".to_owned(), matched);
@@ -1017,7 +1028,7 @@ fn reconcile_cross_source(
     }
 
     let mut matched_legacy_idxs = HashSet::new();
-    let mut billing_to_legacy_idx = HashMap::new();
+    let mut legacy_match_by_billing_idx = HashMap::new();
     for (fp, legacy_idxs) in &legacy_fps {
         if legacy_idxs.len() != 1 {
             continue;
@@ -1028,17 +1039,19 @@ fn reconcile_cross_source(
         if billing_idxs.len() != 1 {
             continue;
         }
-        matched_legacy_idxs.insert(legacy_idxs[0]);
-        billing_to_legacy_idx.insert(billing_idxs[0], legacy_idxs[0]);
+        let legacy_idx = legacy_idxs[0];
+        let matched = &legacy[legacy_idx];
+        matched_legacy_idxs.insert(legacy_idx);
+        legacy_match_by_billing_idx.insert(
+            billing_idxs[0],
+            (
+                matched["usageEventId"].as_str().map(str::to_owned),
+                parse_cursor_usage_event_metered_cents(matched),
+            ),
+        );
     }
 
     let mut newly_matched_legacy = Vec::new();
-    let mut legacy_id_by_billing_idx = HashMap::new();
-    for (billing_idx, legacy_idx) in &billing_to_legacy_idx {
-        if let Some(id) = legacy[*legacy_idx]["usageEventId"].as_str() {
-            legacy_id_by_billing_idx.insert(*billing_idx, id.to_owned());
-        }
-    }
     let legacy_kept: Vec<_> = legacy
         .drain(..)
         .enumerate()
@@ -1054,11 +1067,14 @@ fn reconcile_cross_source(
 
     let mut pending = Vec::new();
     for (index, mut row) in unresolved_billing.into_iter().enumerate() {
-        if billing_to_legacy_idx.contains_key(&index) {
-            if let Some(legacy_id) = legacy_id_by_billing_idx.get(&index) {
+        if let Some((legacy_id, metered_cents)) = legacy_match_by_billing_idx.get(&index) {
+            if let Some(legacy_id) = legacy_id {
                 if let Some(object) = row.as_object_mut() {
                     object.insert("matchedLegacyUsageEventId".to_owned(), json!(legacy_id));
                 }
+            }
+            if let Some(cents) = metered_cents {
+                set_legacy_metered_cost(&mut row, *cents);
             }
             set_match_status(&mut row, MATCH_CONFIRMED);
             confirmed.push(row);
@@ -1083,6 +1099,13 @@ fn reconcile_cross_source(
         }
     }
     (legacy_kept, confirmed, pending, newly_matched_legacy)
+}
+
+fn set_legacy_metered_cost(row: &mut Value, cents: f64) {
+    if let Some(tokens) = row.get_mut("tokenUsage").and_then(Value::as_object_mut) {
+        tokens.insert("totalCents".to_owned(), json!(cents));
+        row[LEGACY_METERED_COST] = json!(true);
+    }
 }
 
 fn billing_row_is_pending(row: &Value) -> bool {
@@ -1381,6 +1404,85 @@ mod tests {
         let url = format!("http://{addr}/api/dashboard/v2/query-billing-items");
         let guard = EndpointOverride::set(url.clone());
         (url, requests, guard)
+    }
+
+    #[test]
+    fn billing_v2_only_explicit_usd_amounts_set_reported_cost() -> Result<()> {
+        use tokscale_core::sessions::{cursor::parse_cursor_events_json, CostSource};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("usage.json");
+        for (price, expected) in [
+            (json!({"currency": "USD", "contracted": "0.00"}), Some(0.0)),
+            (json!({"currency": "USD", "contracted": 0}), Some(0.0)),
+            (json!({"currency": "USD", "contracted": "0.42"}), Some(0.42)),
+            (json!({"currency": "EUR", "contracted": "0"}), None),
+            (json!({"contracted": "0"}), None),
+            (json!({"currency": "USD"}), None),
+            (json!({"currency": "USD", "contracted": "NaN"}), None),
+            (json!({"currency": "USD", "contracted": "-0.42"}), None),
+        ] {
+            let mut item = event("priced", "session", AT, 7);
+            item["pricing"] = price;
+            let mut billing = BillingEvents::default();
+            collect_event(&mut billing, &item, Some("session"), AT, AT)?;
+            let row = &billing.events["priced"];
+            assert!(row["tokenUsage"].get("totalCents").is_none());
+            assert_eq!(row.get("chargedCents").is_some(), expected.is_some());
+
+            let cache = merge_billing(Vec::new(), billing, BillingMeta::default())?;
+            std::fs::write(&path, cache)?;
+            let messages = parse_cursor_events_json(&path);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].tokens.input, 7);
+            assert!((messages[0].cost - expected.unwrap_or(0.0)).abs() < 1e-9);
+            assert_eq!(
+                messages[0].cost_source,
+                if expected.is_some() {
+                    CostSource::ProviderReported
+                } else {
+                    CostSource::Unknown
+                }
+            );
+        }
+
+        let mut item = event("no-meter", "session", AT, 0);
+        item["usage"] = json!({});
+        let mut billing = BillingEvents::default();
+        collect_event(&mut billing, &item, Some("session"), AT, AT)?;
+        assert!(billing.events.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn billing_v2_keeps_the_meter_for_an_unchanged_proven_legacy_match() -> Result<()> {
+        let mut legacy = legacy_row("legacy-match", AT, "auto", 7);
+        legacy["tokenUsage"]["totalCents"] = json!("6.25");
+        let mut cache = json!({"usageEventsDisplay": [legacy]}).to_string();
+
+        for (input, charge, expected_meter) in
+            [(7, 0, Some(6.25)), (7, 1, Some(6.25)), (8, 2, None)]
+        {
+            let mut item = event("a", "session", AT, input);
+            item["pricing"]["contracted"] = json!(f64::from(charge) / 100.0);
+            let mut billing = BillingEvents::default();
+            collect_event(&mut billing, &item, Some("session"), AT, AT)?;
+            cache = merge_billing(
+                cached_usage_events(Some(&cache)),
+                billing,
+                read_billing_meta(Some(&cache)),
+            )?;
+            let rows = cached_usage_events(Some(&cache));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["usageEventId"], "billing-v2:a");
+            assert_eq!(rows[0]["matchedLegacyUsageEventId"], "legacy-match");
+            assert_eq!(rows[0]["chargedCents"].as_f64(), Some(f64::from(charge)));
+            assert_eq!(rows[0]["tokenUsage"]["totalCents"].as_f64(), expected_meter);
+            let provenance = read_billing_meta(Some(&cache)).matched_legacy;
+            assert_eq!(provenance.len(), 1);
+            assert_eq!(provenance[0]["tokenUsage"]["totalCents"], "6.25");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1721,7 +1823,9 @@ mod tests {
             output += usage["outputTokens"].as_i64().unwrap_or(0);
             cache_read += usage["cacheReadTokens"].as_i64().unwrap_or(0);
             cache_write += usage["cacheWriteTokens"].as_i64().unwrap_or(0);
-            cents += usage["totalCents"].as_f64().unwrap_or(0.0);
+            cents += parse_cursor_usage_event_metered_cents(row)
+                .or_else(|| row["chargedCents"].as_f64())
+                .unwrap_or(0.0);
         }
         (input, output, cache_read, cache_write, cents)
     }
@@ -2861,7 +2965,7 @@ mod tests {
         // the two leftover legacy rows → still pending (stable) only if we keep
         // it out of the report. The bug was merging pending into display.
         let naive_report_with_pending_in_display = {
-            let mut rows = vec![early.clone(), late.clone(), pending_mid.clone()];
+            let mut rows = [early.clone(), late.clone(), pending_mid];
             rows.sort_by_key(|row| std::cmp::Reverse(event_timestamp(row)));
             rows.len()
         };
