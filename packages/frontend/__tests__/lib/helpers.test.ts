@@ -106,6 +106,100 @@ describe("mergeClientBreakdownsWithRegressionGuard", () => {
     expect(result.warnings[0]).toContain("cursor");
   });
 
+  describe("Factory Cloud lane coverage", () => {
+    const client = "factory-cloud";
+    const subscription = "factory-subscription";
+    const analytics = "claude-opus-4-6";
+    const nextAnalytics = "claude-opus-4-7";
+
+    function factoryDay(analyticsModel: string, analyticsTokens: number, subscriptionTokens: number) {
+      const day = makeClient(analyticsTokens + subscriptionTokens, 0, 0);
+      if (analyticsTokens > 0) {
+        day.models[analyticsModel] = makeClient(analyticsTokens, 1, 1).models["model-0"];
+        day.models[analyticsModel].cost = 2;
+        day.cost = 2;
+        day.messages++;
+      }
+      if (subscriptionTokens > 0) {
+        day.models[subscription] = makeClient(subscriptionTokens, 1, 1).models["model-0"];
+        day.messages++;
+      }
+      return day;
+    }
+
+    it.each([
+      ["analytics only", factoryDay(nextAnalytics, 120, 0)],
+      ["subscription only", factoryDay(analytics, 0, 100)],
+    ] as const)("preserves the prior cell when the resubmit has %s", (_lane, incoming) => {
+      const prior = {
+        ...factoryDay(analytics, 60, 40),
+        provenance: { schemaVersion: 1, messageCount: 2, modelCount: 2, costIsComplete: false },
+      };
+      const { merged, warnings } = mergeClientBreakdownsWithRegressionGuard(
+        { [client]: prior, codex: makeClient(80, 1, 1) },
+        { [client]: incoming, codex: makeClient(200, 2, 1) },
+        new Set([client, "codex"])
+      );
+
+      expect(merged[client]).toEqual(prior);
+      expect(merged.codex.tokens).toBe(200);
+      expect(warnings).toHaveLength(1);
+    });
+
+    it.each([
+      [subscription, factoryDay(nextAnalytics, 120, 0)],
+      [analytics, factoryDay(analytics, 0, 120)],
+    ] as const)("preserves legacy Factory usage stored as %s", (modelId, incoming) => {
+      // The submit route normalizes a stored singleton to an empty `models`
+      // map but leaves its top-level `modelId` intact.
+      const prior = { ...makeClient(80, 1, 0), modelId };
+      const { merged, warnings } = mergeClientBreakdownsWithRegressionGuard(
+        { [client]: prior, codex: prior },
+        { [client]: incoming, codex: incoming },
+        new Set([client, "codex"])
+      );
+
+      expect(merged[client]).toEqual(prior);
+      expect(merged.codex.models).toEqual(incoming.models);
+      expect(merged.codex.tokens).toBe(incoming.tokens);
+      expect(warnings).toHaveLength(1);
+    });
+
+    it.each([
+      ["an unknown label", { ...makeClient(80, 1, 0), modelId: "unknown" }],
+      ["a blank label", { ...makeClient(80, 1, 0), modelId: " " }],
+      ["no usage", { ...makeClient(0, 0, 0), modelId: analytics }],
+      ["a populated model map", { ...factoryDay(analytics, 0, 40), modelId: analytics }],
+    ] as const)("does not infer a legacy lane from %s", (_reason, prior) => {
+      const incoming = factoryDay(analytics, 0, 120);
+      const { merged, warnings } = mergeClientBreakdownsWithRegressionGuard(
+        { [client]: prior },
+        { [client]: incoming },
+        new Set([client])
+      );
+
+      expect(merged[client].models).toEqual(incoming.models);
+      expect(merged[client].tokens).toBe(incoming.tokens);
+      expect(warnings).toEqual([]);
+    });
+
+    it.each([
+      ["both lanes remain, with a renamed analytics model", factoryDay(analytics, 60, 40), factoryDay(nextAnalytics, 85, 35)],
+      ["only analytics was ever present and its model changed", factoryDay(analytics, 60, 0), factoryDay(nextAnalytics, 120, 0)],
+      ["only subscription was ever present", factoryDay(analytics, 0, 40), factoryDay(analytics, 0, 120)],
+    ] as const)("replaces the prior cell when %s", (_scenario, prior, incoming) => {
+      const { merged, warnings } = mergeClientBreakdownsWithRegressionGuard(
+        { [client]: prior },
+        { [client]: incoming },
+        new Set([client])
+      );
+
+      expect(merged[client].models).toEqual(incoming.models);
+      expect(merged[client].tokens).toBe(incoming.tokens);
+      expect(warnings).toEqual([]);
+    });
+  });
+
   describe("foldedClientFloors parameter (alias-fold double-count healing)", () => {
     it("lets a lower incoming value at or above the floor replace a folded client", () => {
       // Simulates the healed state normalizeClientBreakdownAliases would produce:
