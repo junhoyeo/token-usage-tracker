@@ -171,11 +171,24 @@ export function mergeClientBreakdowns(
   return merged;
 }
 
+function factoryCloudLane(modelId: string) {
+  return modelId === "factory-subscription" ? "subscription" : "analytics";
+}
+
 function factoryCloudLanes(breakdown: ClientBreakdownData) {
-  const lanes = new Set<"subscription" | "analytics">();
-  for (const [modelId, model] of Object.entries(breakdown.models ?? {})) {
+  const lanes = new Set<ReturnType<typeof factoryCloudLane>>();
+  const models = Object.entries(breakdown.models ?? {});
+  for (const [modelId, model] of models) {
     if (model.tokens > 0) {
-      lanes.add(modelId === "factory-subscription" ? "subscription" : "analytics");
+      lanes.add(factoryCloudLane(modelId));
+    }
+  }
+  // Older cells can name their only model outside the nested map. An unnamed
+  // aggregate does not establish which lane was stored.
+  if (models.length === 0 && breakdown.tokens > 0) {
+    const modelId = breakdown.modelId?.trim();
+    if (modelId && modelId.toLowerCase() !== "unknown") {
+      lanes.add(factoryCloudLane(modelId));
     }
   }
   return lanes;
