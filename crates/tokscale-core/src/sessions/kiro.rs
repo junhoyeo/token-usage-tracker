@@ -1984,9 +1984,14 @@ impl KiroDbConversation {
         };
 
         // The snapshot can repeat requests already counted in history. Use it
-        // only for a missing reading on a history row with both IDs matching.
+        // only for a missing reading on a history row with both IDs matching
+        // and unambiguous on each side.
         let mut snapshot = HashMap::new();
+        let mut snapshot_message_counts = HashMap::new();
         for request in requests {
+            if let Some(id) = request.get("message_id").and_then(kiro_db_id) {
+                *snapshot_message_counts.entry(id).or_insert(0) += 1;
+            }
             if let Some(id) = request.get("request_id").and_then(kiro_db_id) {
                 snapshot
                     .entry(id)
@@ -2001,10 +2006,19 @@ impl KiroDbConversation {
         // Discard repeated request IDs on either side, even if only one of
         // the duplicate entries contains a percentage or matching message ID.
         let mut matches = HashMap::new();
+        let mut history_message_counts = HashMap::new();
         for (index, turn) in history.iter().enumerate() {
             let Some(meta) = turn.request_metadata.as_ref() else {
                 continue;
             };
+            if let Some(id) = meta
+                .message_id
+                .as_ref()
+                .and_then(kiro_db_id)
+                .filter(|id| snapshot_message_counts.contains_key(id))
+            {
+                *history_message_counts.entry(id).or_insert(0) += 1;
+            }
             let Some(id) = meta.request_id.as_ref().and_then(kiro_db_id) else {
                 continue;
             };
@@ -2023,6 +2037,8 @@ impl KiroDbConversation {
                 let message_id = meta.message_id.as_ref().and_then(kiro_db_id)?;
                 if meta.context_usage_percentage.is_some()
                     || request.get("message_id").and_then(kiro_db_id) != Some(message_id)
+                    || snapshot_message_counts.get(message_id) != Some(&1)
+                    || history_message_counts.get(message_id) != Some(&1)
                 {
                     return None;
                 }
@@ -4397,6 +4413,55 @@ not valid json at all
                 .sum();
             assert_eq!(messages.len(), expected_rows, "{case}");
             assert_eq!(prompt_tokens, expected_prompt_tokens, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_kiro_sqlite_snapshot_rejects_duplicate_message_ids() {
+        use serde_json::json;
+
+        let history = json!([
+            { "request_metadata": { "request_id": "r1", "message_id": "m1",
+                "context_usage_percentage": 75, "response_size": 40 } },
+            { "request_metadata": { "request_id": "r2", "message_id": "m1",
+                "response_size": 40 } }
+        ]);
+        let requests = json!([
+            { "request_id": "r1", "message_id": "m1", "context_usage_percentage": 75 },
+            { "request_id": "r2", "message_id": "m1", "context_usage_percentage": 75 }
+        ]);
+        for (case, history, requests, expected) in [
+            (
+                "both sides",
+                history.clone(),
+                requests.clone(),
+                vec![750, 0],
+            ),
+            (
+                "history only",
+                history.clone(),
+                json!([requests[1]]),
+                vec![750, 0],
+            ),
+            (
+                "snapshot only",
+                json!([history[1]]),
+                requests.clone(),
+                vec![0],
+            ),
+        ] {
+            let conversation = json!({
+                "model_info": { "context_window_tokens": 1000 },
+                "history": history,
+                "user_turn_metadata": { "requests": requests }
+            });
+            let messages =
+                parse_kiro_sqlite_rows(&[("/tmp", "duplicate", &conversation.to_string())]);
+            let prompt_tokens: Vec<_> = messages
+                .iter()
+                .map(|message| message.tokens.input + message.tokens.cache_read)
+                .collect();
+            assert_eq!(prompt_tokens, expected, "{case}");
         }
     }
 
