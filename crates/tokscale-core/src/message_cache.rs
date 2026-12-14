@@ -8983,6 +8983,7 @@ mod tests {
                     Some(&pricing),
                     requirement,
                     None,
+                    None,
                 ))
                 .unwrap()
         };
@@ -9155,6 +9156,7 @@ mod tests {
                 },
                 None,
                 crate::GraphPricingRequirement::LenientSourceOnly,
+                None,
                 None,
             ))
             .unwrap();
