@@ -75,11 +75,10 @@ pub struct AuthV2 {
     blob_path: PathBuf,
     key: [u8; 32],
     plaintext: Value,
-    /// Contents of the canonical destination blob when this session was
-    /// loaded. `None` means it did not exist; the plaintext itself may have
-    /// been recovered from the sidecar recovery copy. Write-back compares the
-    /// destination against this snapshot so a concurrent Droid rotation wins.
-    source_bytes: Option<Vec<u8>>,
+    /// Bytes of the verified canonical destination, even when the token is
+    /// from a recovery copy. Write-back compares against this snapshot so a
+    /// concurrent Droid rotation or logout wins.
+    source_bytes: Vec<u8>,
 }
 
 /// Tokens, the encryption key and the decrypted plaintext are secret; only
@@ -113,11 +112,29 @@ impl AuthV2 {
         }
     }
 
-    pub(crate) fn token_matches_active_organization(&self) -> bool {
+    fn checked_active_scope(&self) -> Option<(&str, Option<&str>)> {
+        let user = self.user_id.as_deref().filter(|id| !id.trim().is_empty())?;
+        // An explicit cleared org can mean a switch to personal scope. Do not
+        // replace it with the previous org from the token.
+        let org = match self.plaintext.get("active_organization_id") {
+            None => self.organization_id.as_deref(),
+            Some(Value::String(org)) if !org.trim().is_empty() => Some(org.as_str()),
+            Some(Value::Null | Value::String(_)) if jwt_claims(&self.access_token).2.is_none() => {
+                None
+            }
+            Some(_) => return None,
+        };
+        Some((user, org))
+    }
+
+    fn concordant_scope(&self) -> Option<(&str, Option<&str>)> {
+        let scope = self.checked_active_scope()?;
         let (_, user, org, _) = jwt_claims(&self.access_token);
-        user.as_deref().is_some_and(|id| !id.trim().is_empty())
-            && user == self.user_id
-            && org == self.organization_id
+        (user.as_deref() == Some(scope.0) && org.as_deref() == scope.1).then_some(scope)
+    }
+
+    pub(crate) fn token_matches_active_organization(&self) -> bool {
+        self.concordant_scope().is_some()
     }
 
     fn has_same_scope(&self, other: &Self) -> bool {
@@ -341,7 +358,7 @@ fn auth_from_plaintext(
     backend: AuthBackend,
     blob_path: PathBuf,
     key: [u8; 32],
-    source_bytes: Option<Vec<u8>>,
+    source_bytes: Vec<u8>,
 ) -> AuthV2 {
     let access_token = plaintext
         .get("access_token")
@@ -387,7 +404,7 @@ fn decrypt_blob(path: &Path, key: &[u8; 32], backend: AuthBackend) -> Result<Aut
         backend,
         path.to_path_buf(),
         *key,
-        Some(content.into_bytes()),
+        content.into_bytes(),
     ))
 }
 
@@ -421,11 +438,9 @@ fn pick_freshest(candidates: Vec<AuthV2>) -> Option<AuthV2> {
     best
 }
 
-/// Load every decryptable auth.v2 backend and return the one holding the
-/// freshest session. Besides each backend's canonical blob, a leftover
-/// recovery copy (`<blob>.tokscale-recovery`, written when an earlier
-/// write-back could not be installed) is considered with the same key and the
-/// same freshness comparison.
+/// Load the freshest decryptable auth.v2 session. A recovery copy may supply
+/// newer tokens only for the verified user and organization of its canonical
+/// blob; it cannot establish a login on its own.
 pub fn load_auth_v2(factory_home: &Path) -> Option<AuthV2> {
     load_auth_v2_with_key_resolver(factory_home, |backend| backend_key(factory_home, backend))
 }
@@ -437,31 +452,29 @@ fn load_auth_v2_with_key_resolver(
     let mut candidates = Vec::new();
     for backend in [AuthBackend::LoginKeychain, AuthBackend::File] {
         let canonical = factory_home.join(backend.blob_name());
-        let recovery = recovery_path(&canonical);
-        if !canonical.exists() && !recovery.exists() {
+        if !canonical.exists() {
             continue;
         }
-        let key = match key_for(backend) {
-            Ok(key) => key,
-            Err(_) => continue,
+        let Ok(key) = key_for(backend) else {
+            continue;
         };
-        let canonical_bytes = std::fs::read(&canonical).ok();
-        for path in [&canonical, &recovery] {
-            if !path.exists() {
-                continue;
+        let Ok(auth) = decrypt_blob(&canonical, &key, backend) else {
+            continue;
+        };
+        let recovered = auth.concordant_scope().and_then(|scope| {
+            let mut recovered = decrypt_blob(&recovery_path(&canonical), &key, backend).ok()?;
+            if recovered.concordant_scope() != Some(scope) {
+                return None;
             }
-            if let Ok(mut auth) = decrypt_blob(path, &key, backend) {
-                if path == &recovery {
-                    // A recovery copy is only a safety net, not the install
-                    // destination. Keep the canonical path and its load-time
-                    // snapshot so a refresh repairs Droid's real blob instead
-                    // of rotating the sidecar and leaving Droid expired.
-                    auth.blob_path = canonical.clone();
-                    auth.source_bytes = canonical_bytes.clone();
-                }
-                candidates.push(auth);
-            }
-        }
+            // Compare the exact bytes that established scope before replacing
+            // the canonical file. Never install into a missing destination.
+            recovered.blob_path = canonical;
+            recovered.organization_id = scope.1.map(str::to_owned);
+            recovered.source_bytes = auth.source_bytes.clone();
+            Some(recovered)
+        });
+        candidates.push(auth);
+        candidates.extend(recovered);
     }
     pick_freshest(candidates)
 }
@@ -487,20 +500,10 @@ fn load_current_auth_v2_with_key_resolver(
         }
         let key = key_for(backend).ok()?;
         let mut auth = decrypt_blob(&canonical, &key, backend).ok()?;
-        // An explicit cleared org may represent a switch to personal scope.
-        // Do not silently replace it with the previous org from the token.
-        match auth.plaintext.get("active_organization_id") {
-            None => {}
-            Some(Value::String(org)) if !org.trim().is_empty() => {}
-            Some(Value::Null | Value::String(_)) if jwt_claims(&auth.access_token).2.is_none() => {
-                auth.organization_id = None;
-            }
-            Some(_) => return None,
-        }
-        if auth.user_id.as_deref()?.trim().is_empty()
-            || candidates
-                .first()
-                .is_some_and(|other| !auth.has_same_scope(other))
+        auth.organization_id = auth.checked_active_scope()?.1.map(str::to_owned);
+        if candidates
+            .first()
+            .is_some_and(|other| !auth.has_same_scope(other))
         {
             return None;
         }
@@ -578,13 +581,21 @@ fn write_back(auth: &AuthV2, new_access: &str, new_refresh: &str) -> Result<bool
     let serialized = serde_json::to_vec(&updated).context("serializing updated auth.v2")?;
     let encoded = encrypt(&auth.key, &serialized)?;
 
-    // Compare before writing: if Droid rotated the blob itself since we
-    // loaded it, overwriting would clobber its newer session with our stale
-    // plaintext. The refreshed tokens still work for this run, so skipping
-    // is not an error.
+    let recovery = recovery_path(&auth.blob_path);
+    let recovery_snapshot = auth.concordant_scope().and_then(|scope| {
+        if !recovery.is_file() {
+            return None;
+        }
+        let copy = decrypt_blob(&recovery, &auth.key, auth.backend).ok()?;
+        (copy.concordant_scope() == Some(scope)).then_some((scope, copy.source_bytes))
+    });
+
+    // Compare before writing: Droid may have rotated the blob or signed out
+    // since it was loaded. Do not overwrite a different session or recreate
+    // a missing one.
     let current_bytes = match std::fs::read(&auth.blob_path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
             write_recovery_blob(&auth.blob_path, &encoded);
             return Err(err).context("re-reading blob before write");
@@ -601,18 +612,11 @@ fn write_back(auth: &AuthV2, new_access: &str, new_refresh: &str) -> Result<bool
     }
 
     let verified = decrypt_blob(&auth.blob_path, &auth.key, auth.backend)
-        .map(|check| check.access_token == new_access)
-        .unwrap_or(false);
-    if !verified {
+        .ok()
+        .filter(|check| check.access_token == new_access);
+    let Some(verified) = verified else {
         write_recovery_blob(&auth.blob_path, &encoded);
-        let restore_result = match &current_bytes {
-            Some(bytes) => std::fs::write(&auth.blob_path, bytes),
-            None => match std::fs::remove_file(&auth.blob_path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err),
-            },
-        };
+        let restore_result = std::fs::write(&auth.blob_path, &current_bytes);
         return match restore_result {
             Ok(()) => Err(anyhow!(
                 "auth.v2 write-back verification failed; original blob restored"
@@ -621,10 +625,17 @@ fn write_back(auth: &AuthV2, new_access: &str, new_refresh: &str) -> Result<bool
                 "auth.v2 write-back verification failed and restoring the original blob failed as well ({restore_err}); the blob on disk is the unverified write"
             )),
         };
+    };
+
+    // The installed refresh supersedes only the verified, unchanged recovery
+    // copy for this session. Leave unreadable or other-scope copies untouched.
+    if let Some((scope, bytes)) = recovery_snapshot {
+        if verified.concordant_scope() == Some(scope)
+            && std::fs::read(&recovery).is_ok_and(|current| current == bytes)
+        {
+            let _ = std::fs::remove_file(recovery);
+        }
     }
-    // The rotated pair landed in the real blob; any recovery copy leftover
-    // from an earlier failed write-back is obsolete.
-    let _ = std::fs::remove_file(recovery_path(&auth.blob_path));
     Ok(true)
 }
 
@@ -959,7 +970,7 @@ mod tests {
             blob_path: PathBuf::new(),
             key,
             plaintext: Value::Null,
-            source_bytes: None,
+            source_bytes: Vec::new(),
         };
         assert!(!auth.needs_refresh(exp - EXPIRY_MARGIN_SECS - 1));
         assert!(auth.needs_refresh(exp - EXPIRY_MARGIN_SECS));
@@ -1265,7 +1276,7 @@ mod tests {
             blob_path: PathBuf::from("/tmp/auth.v2.file"),
             key: test_key(),
             plaintext: serde_json::json!({"access_token": "secret-access-token"}),
-            source_bytes: Some(b"secret-blob-bytes".to_vec()),
+            source_bytes: b"secret-blob-bytes".to_vec(),
         };
         let rendered = format!("{:?}", auth);
         for secret in [
@@ -1291,7 +1302,7 @@ mod tests {
             blob_path: PathBuf::new(),
             key: [0u8; 32],
             plaintext: Value::Null,
-            source_bytes: None,
+            source_bytes: Vec::new(),
         }
     }
 
@@ -1385,109 +1396,104 @@ mod tests {
     }
 
     #[test]
-    fn load_auth_v2_prefers_fresher_recovery_over_canonical() {
-        let dir = std::env::temp_dir().join(format!("tokscale-test-rec-l-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn write_back_from_same_scope_recovery_replaces_stale_canonical_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
         let key = test_key();
-        let stale = fake_jwt(1_000_000_000, "user_abc", "org", "client");
-        let fresh = fake_jwt(2_000_000_000, "user_abc", "org", "client");
-        write_backend(&dir, AuthBackend::File, &key, &stale, "rt-stale");
-        // A recovery copy leftover from a failed write-back, encrypted with
-        // the same backend key and holding the fresher session.
-        let pt = plaintext_json(&fresh, "rt-fresh");
-        let blob = make_blob(&key, &pt, [9u8; 16]);
-        let recovery = recovery_path(&dir.join(AuthBackend::File.blob_name()));
-        std::fs::write(&recovery, blob).unwrap();
-        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
+        let stale = fake_jwt(1_000_000_000, "user_abc", "ext-org-123", "client");
+        let fresh = fake_jwt(2_000_000_000, "user_abc", "ext-org-123", "client");
+        write_backend(home, AuthBackend::File, &key, &stale, "rt-stale");
+        let canonical = home.join(AuthBackend::File.blob_name());
+        let recovery = recovery_path(&canonical);
+        let recovery_blob = make_blob(&key, &plaintext_json(&fresh, "rt-fresh"), [9; 16]);
+        std::fs::write(&recovery, &recovery_blob).unwrap();
+        let canonical_before = std::fs::read(&canonical).unwrap();
 
-        let auth = load_auth_v2(&dir).expect("loads");
+        let auth = load_auth_v2_with_key_resolver(home, |_| Ok(key)).expect("loads");
         assert_eq!(auth.access_token, fresh);
-        assert_eq!(auth.backend, AuthBackend::File);
-        assert_eq!(auth.blob_path, dir.join(AuthBackend::File.blob_name()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_back_from_recovery_replaces_stale_canonical_blob() {
-        let dir = std::env::temp_dir().join(format!("tokscale-test-rec-wb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let key = test_key();
-        let stale = fake_jwt(1_000_000_000, "user_abc", "org", "client");
-        let fresh = fake_jwt(2_000_000_000, "user_abc", "org", "client");
-        write_backend(&dir, AuthBackend::File, &key, &stale, "rt-stale");
-        let canonical = dir.join(AuthBackend::File.blob_name());
-        let recovery = recovery_path(&canonical);
-        let pt = plaintext_json(&fresh, "rt-fresh");
-        std::fs::write(&recovery, make_blob(&key, &pt, [9u8; 16])).unwrap();
-        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
-        let auth = load_auth_v2(&dir).expect("loads");
-
-        let rotated = fake_jwt(3_000_000_000, "user_abc", "org", "client");
-        let written = write_back(&auth, &rotated, "rt-rotated").expect("write back");
-        assert!(written);
-
-        let canonical_auth = decrypt_blob(&canonical, &key, AuthBackend::File).expect("canonical");
-        assert_eq!(canonical_auth.access_token, rotated);
-        assert_eq!(canonical_auth.refresh_token.as_deref(), Some("rt-rotated"));
-        assert!(
-            !recovery.exists(),
-            "canonical write clears the recovery copy"
-        );
-        assert!(
-            !recovery_path(&recovery).exists(),
-            "write-back must not create a nested recovery copy"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_back_from_recovery_creates_missing_canonical_blob() {
-        let dir =
-            std::env::temp_dir().join(format!("tokscale-test-rec-missing-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let key = test_key();
-        let fresh = fake_jwt(2_000_000_000, "user_abc", "org", "client");
-        let canonical = dir.join(AuthBackend::File.blob_name());
-        let recovery = recovery_path(&canonical);
-        let pt = plaintext_json(&fresh, "rt-fresh");
-        std::fs::write(&recovery, make_blob(&key, &pt, [9u8; 16])).unwrap();
-        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
-        let auth = load_auth_v2(&dir).expect("loads");
         assert_eq!(auth.blob_path, canonical);
+        assert_eq!(auth.source_bytes, canonical_before);
 
-        let rotated = fake_jwt(3_000_000_000, "user_abc", "org", "client");
-        let written = write_back(&auth, &rotated, "rt-rotated").expect("write back");
-        assert!(written);
-        assert!(canonical.exists(), "missing canonical blob is repaired");
-        assert!(
-            !recovery.exists(),
-            "canonical write clears the recovery copy"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        let rotated = fake_jwt(3_000_000_000, "user_abc", "ext-org-123", "client");
+        assert!(write_back(&auth, &rotated, "rt-rotated").expect("write back"));
+        let on_disk = load_auth_v2_with_key_resolver(home, |_| Ok(key)).expect("re-reads");
+        assert_eq!(on_disk.access_token, rotated);
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("rt-rotated"));
+        assert!(!recovery.exists());
+        assert!(!recovery_path(&recovery).exists());
+
+        // Sign-out after selection also wins; never use a captured recovery
+        // token to create the canonical destination anew.
+        std::fs::write(&canonical, canonical_before).unwrap();
+        std::fs::write(&recovery, &recovery_blob).unwrap();
+        let auth = load_auth_v2_with_key_resolver(home, |_| Ok(key)).expect("loads recovery");
+        std::fs::remove_file(&canonical).unwrap();
+        assert!(!write_back(&auth, &rotated, "rt-rotated").expect("skip logged-out write"));
+        assert!(!canonical.exists());
+        assert_eq!(std::fs::read_to_string(&recovery).unwrap(), recovery_blob);
     }
 
     #[test]
-    fn successful_write_back_removes_recovery_file() {
-        let dir = std::env::temp_dir().join(format!("tokscale-test-rec-c-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn load_auth_v2_ignores_recovery_when_canonical_is_missing_or_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
         let key = test_key();
-        let old = fake_jwt(1_000_000_000, "user_abc", "org", "client");
-        write_backend(&dir, AuthBackend::File, &key, &old, "rt-old");
-        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
-        // Leftover from an earlier failed write-back; content irrelevant.
-        let recovery = recovery_path(&dir.join(AuthBackend::File.blob_name()));
-        std::fs::write(&recovery, "stale-recovery").unwrap();
-        let auth = load_auth_v2(&dir).expect("loads");
+        let canonical = home.join(AuthBackend::File.blob_name());
+        let recovery = recovery_path(&canonical);
+        let token = fake_jwt(2_000_000_000, "user_abc", "ext-org-123", "client");
+        let recovery_blob = make_blob(&key, &plaintext_json(&token, "rt-fresh"), [9; 16]);
+        std::fs::write(&recovery, &recovery_blob).unwrap();
 
-        let new = fake_jwt(2_000_000_000, "user_abc", "org", "client");
-        let written = write_back(&auth, &new, "rt-new").expect("write back");
-        assert!(written);
-        assert!(
-            !recovery.exists(),
-            "successful write-back clears the recovery copy"
+        assert!(load_auth_v2_with_key_resolver(home, |_| {
+            panic!("a logged-out backend must not invoke key lookup")
+        })
+        .is_none());
+        assert!(!canonical.exists());
+
+        std::fs::write(&canonical, "invalid-canonical").unwrap();
+        assert!(load_auth_v2_with_key_resolver(home, |_| Ok(key)).is_none());
+        assert_eq!(std::fs::read_to_string(&recovery).unwrap(), recovery_blob);
+    }
+
+    #[test]
+    fn load_auth_v2_ignores_recovery_for_a_different_user_or_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let key = test_key();
+        let canonical = home.join(AuthBackend::File.blob_name());
+        let recovery = recovery_path(&canonical);
+        let token = fake_jwt(1_000_000_000, "user_abc", "ext-org-123", "client");
+        write_backend(home, AuthBackend::File, &key, &token, "rt-canonical");
+
+        for (user, jwt_org, active_org) in [
+            ("other-user", "ext-org-123", "ext-org-123"),
+            ("user_abc", "other-org", "other-org"),
+            ("user_abc", "other-org", "ext-org-123"),
+        ] {
+            let newer = fake_jwt(2_000_000_000, user, jwt_org, "client");
+            let plaintext = serde_json::json!({
+                "access_token": newer,
+                "refresh_token": "rt-recovery",
+                "active_organization_id": active_org,
+            });
+            let blob = make_blob(&key, &serde_json::to_vec(&plaintext).unwrap(), [9; 16]);
+            std::fs::write(&recovery, &blob).unwrap();
+            let auth = load_auth_v2_with_key_resolver(home, |_| Ok(key)).expect("loads canonical");
+            assert_eq!(auth.access_token, token);
+            let rotated = fake_jwt(3_000_000_000, "user_abc", "ext-org-123", "client");
+            assert!(write_back(&auth, &rotated, "rt-new").expect("write back"));
+            assert_eq!(std::fs::read_to_string(&recovery).unwrap(), blob);
+            write_backend(home, AuthBackend::File, &key, &token, "rt-canonical");
+        }
+
+        std::fs::write(&recovery, "unreadable-recovery").unwrap();
+        let auth = load_auth_v2_with_key_resolver(home, |_| Ok(key)).expect("loads canonical");
+        let rotated = fake_jwt(3_000_000_000, "user_abc", "ext-org-123", "client");
+        assert!(write_back(&auth, &rotated, "rt-new").expect("write back"));
+        assert_eq!(
+            std::fs::read_to_string(&recovery).unwrap(),
+            "unreadable-recovery"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
