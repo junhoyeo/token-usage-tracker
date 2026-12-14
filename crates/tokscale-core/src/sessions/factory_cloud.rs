@@ -254,7 +254,7 @@ pub fn cache_identity_is_eligible(
 
 /// Last Droid user/org identity recorded by a CLI report. This sidecar is a
 /// local compatibility hint, not authority to publish subscription usage.
-fn active_identity_sidecar(cache_dir: &Path) -> Option<String> {
+pub fn active_identity_sidecar(cache_dir: &Path) -> Option<String> {
     let content = std::fs::read_to_string(cache_dir.join("active-identity")).ok()?;
     Some(content.trim().to_string())
 }
@@ -415,12 +415,13 @@ pub(crate) fn parse_factory_cloud_file_with_scope(
     if analytics_admitted {
         messages.extend(cache.items.iter().filter_map(row_to_message));
     }
-    if subscription_admitted {
+    if let Some(owner) = provenance.filter(|_| subscription_admitted) {
+        let scope = subscription_owner_hash(owner);
         messages.extend(
             cache
                 .subscription_items
                 .iter()
-                .filter_map(subscription_row_to_message),
+                .filter_map(|row| subscription_row_to_message(row, &scope)),
         );
     }
     messages
@@ -479,7 +480,27 @@ fn row_to_message(row: &FactoryCloudUsageRow) -> Option<UnifiedMessage> {
 /// cost lookup must never re-price them.
 pub const SUBSCRIPTION_MODEL: &str = "factory-subscription";
 
-fn subscription_row_to_message(row: &FactoryCloudSubscriptionRow) -> Option<UnifiedMessage> {
+pub fn subscription_owner_hash(identity: &str) -> String {
+    format!("{:x}", Sha256::digest(identity.as_bytes()))
+}
+
+/// The owner attached by the parser, not a later read of the mutable sidecar.
+pub fn subscription_owner(message: &UnifiedMessage) -> Option<&str> {
+    if message.client.as_str() != CLIENT_ID {
+        return None;
+    }
+    message
+        .dedup_key
+        .as_deref()?
+        .strip_prefix("factory-cloud:subscription:")?
+        .split_once(':')
+        .map(|(owner, _)| owner)
+}
+
+fn subscription_row_to_message(
+    row: &FactoryCloudSubscriptionRow,
+    owner: &str,
+) -> Option<UnifiedMessage> {
     let tokens = row.billable_tokens?;
     if tokens <= 0 {
         return None;
@@ -509,9 +530,7 @@ fn subscription_row_to_message(row: &FactoryCloudSubscriptionRow) -> Option<Unif
         breakdown,
         0.0,
     );
-    let interval_key = serde_json::to_string(&("subscription", date))
-        .expect("Factory Cloud subscription dedup tuple is serializable");
-    message.dedup_key = Some(format!("factory-cloud:{interval_key}"));
+    message.dedup_key = Some(format!("factory-cloud:subscription:{owner}:{date}"));
     Some(message)
 }
 

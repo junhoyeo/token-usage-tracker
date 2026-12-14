@@ -696,6 +696,7 @@ impl TryFrom<CachedUsageData> for UsageData {
         let monthly = aggregate_monthly_from_daily(&daily);
 
         Ok(Self {
+            factory_subscription_owner: None,
             models: u.models.into_iter().map(|m| m.into()).collect(),
             agents: normalize_cached_agents(u.agents),
             daily,
@@ -834,7 +835,12 @@ fn factory_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Opti
         .contains(&ClientFilter::FactoryCloud)
         .then(|| {
             let usage = crate::factory_cloud::get_factory_cloud_cache_dir().join("usage.json");
-            tokscale_core::sessions::factory_cloud::report_scope_identity(&usage)
+            // Older snapshots may have been relabeled after scanning. This
+            // namespace contains only aggregates without subscription rows.
+            format!(
+                "analytics-only:{}",
+                sessions::factory_cloud::report_scope_identity(&usage)
+            )
         })
 }
 
@@ -1027,6 +1033,11 @@ pub fn save_cached_data(
     group_by: &GroupBy,
     report_scope: &CacheReportScope,
 ) {
+    // The raw Factory cache retains owner evidence; the aggregated TUI cache
+    // does not. Never restamp an in-flight subscription snapshot at save time.
+    if data.factory_subscription_owner.is_some() {
+        return;
+    }
     let Some(cache_path) = cache_file() else {
         return;
     };
@@ -1589,6 +1600,51 @@ mod tests {
                 None => env::remove_var("DEVIN_API_KEY"),
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn factory_subscription_snapshot_is_not_cached_or_published_after_a_switch() {
+        use sessions::factory_cloud::{parse_factory_cloud_file, subscription_owner_hash};
+
+        let tmp = TempDir::new().unwrap();
+        let _env = CacheEnv::redirect(tmp.path());
+        let dir = crate::factory_cloud::get_factory_cloud_cache_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let usage = dir.join("usage.json");
+        fs::write(&usage, r#"{"identity":"user:first","items":[],"subscriptionItems":[{"date":"2026-11-01","billable_tokens":8}]}"#).unwrap();
+        fs::write(dir.join("active-identity"), "user:first").unwrap();
+        let mut rows = parse_factory_cloud_file(&usage);
+        assert_eq!(rows.len(), 1);
+        let owner = super::super::data::retain_current_factory_subscription(&mut rows, || {
+            Some("user:first".into())
+        });
+        assert_eq!(owner, Some(subscription_owner_hash("user:first")));
+        let data = UsageData {
+            total_tokens: 8,
+            factory_subscription_owner: owner,
+            ..Default::default()
+        };
+        let enabled = make_filters(&[ClientFilter::FactoryCloud], false);
+        let scope = CacheReportScope::default();
+        assert!(super::super::factory_subscription_still_current(&data));
+
+        fs::write(dir.join("active-identity"), "user:second").unwrap();
+        assert!(!super::super::factory_subscription_still_current(&data));
+        let active = super::super::data::retain_current_factory_subscription(&mut rows, || {
+            Some("user:second".into())
+        });
+        assert!(active.is_none() && rows.is_empty());
+        save_cached_data(&data, &enabled, &GroupBy::Model, &scope);
+        assert!(matches!(
+            load_cache(&enabled, &GroupBy::Model, &scope),
+            CacheResult::Miss
+        ));
+        save_cached_data(&UsageData::default(), &enabled, &GroupBy::Model, &scope);
+        assert!(matches!(
+            load_cache(&enabled, &GroupBy::Model, &scope),
+            CacheResult::Fresh(_)
+        ));
     }
 
     #[test]

@@ -189,6 +189,19 @@ impl BackgroundLoadState {
     }
 }
 
+fn factory_subscription_still_current(data: &UsageData) -> bool {
+    use tokscale_core::sessions::factory_cloud::{
+        active_identity_sidecar, subscription_owner_hash,
+    };
+    data.factory_subscription_owner
+        .as_ref()
+        .is_none_or(|owner| {
+            active_identity_sidecar(&crate::factory_cloud::get_factory_cloud_cache_dir())
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| &subscription_owner_hash(&id) == owner)
+        })
+}
+
 fn drain_background_events(
     app: &mut App,
     state: &mut BackgroundLoadState,
@@ -199,6 +212,13 @@ fn drain_background_events(
             Ok(BackgroundLoadEvent::Data(result)) => {
                 app.set_background_loading(false);
                 match result {
+                    Ok(data) if !factory_subscription_still_current(&data) => {
+                        // Another report can change the active session after the
+                        // worker scanned. Never paint that snapshot for its successor.
+                        app.update_data(UsageData::default());
+                        app.needs_reload = true;
+                        state.data_ready = false;
+                    }
                     Ok(data) => {
                         app.update_data(*data);
                         app.source_cache_persisting = true;
