@@ -2487,7 +2487,9 @@ fn parser_version(client: ClientId) -> u32 {
         // v8->v9: unified inference durations are now measured and anchored
         // at request start, while overlap selection retains the source clock.
         // v9->v10: turn updates cap inclusive cache and reasoning subsets.
-        ClientId::Grok => 10,
+        // v10->v11: unified.jsonl metadata lookup now also reads sibling
+        // agent-host/sessions/<id>/{meta.json,grok-session-model}.
+        ClientId::Grok => 11,
         // Droid's cumulative session totals now anchor on the settings file's
         // mtime (floored at providerLockTimestamp) instead of the lock
         // timestamp alone, so a long-running session stops reporting every
@@ -9181,7 +9183,7 @@ mod tests {
         // A closed Grok log keeps its fingerprint forever, so only the version
         // bump discards v8 rows (shipped in 4.20.0) that carry no inference
         // duration and still sit on the completion clock.
-        assert_eq!(parser_version(ClientId::Grok), 10);
+        assert_eq!(parser_version(ClientId::Grok), 11);
     }
 
     #[test]
@@ -12013,6 +12015,48 @@ mod tests {
         .unwrap();
         let changed_tree = SourceFingerprint::from_grok_path(&unified_path).unwrap();
         assert_ne!(changed_summary, changed_tree);
+
+        let agent_host_dir = dir.path().join(".grok/agent-host/sessions/session-3");
+        std::fs::create_dir_all(&agent_host_dir).unwrap();
+        std::fs::write(
+            agent_host_dir.join("meta.json"),
+            br#"{"workspacePaths":["/tmp/agent-host"]}"#,
+        )
+        .unwrap();
+        let changed_agent_host = SourceFingerprint::from_grok_path(&unified_path).unwrap();
+        assert_ne!(changed_tree, changed_agent_host);
+    }
+
+    #[test]
+    fn test_grok_agent_host_usage_fingerprint_tracks_meta_and_model_sidecars() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join(".grok/agent-host/sessions/session-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let usage_path = session_dir.join("usage.json");
+        std::fs::write(
+            &usage_path,
+            br#"{"sessionId":"session-1","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+
+        let base = SourceFingerprint::from_grok_path(&usage_path).unwrap();
+
+        std::fs::write(
+            session_dir.join("meta.json"),
+            br#"{"workspacePaths":["/tmp/project-a"]}"#,
+        )
+        .unwrap();
+        let Some(FingerprintStatus::Changed(with_meta)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base))
+        else {
+            panic!("meta.json creation must invalidate usage.json cache entry");
+        };
+
+        std::fs::write(session_dir.join("grok-session-model"), b"grok-4.7\n").unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_meta)),
+            Some(FingerprintStatus::Changed(_))
+        ));
     }
 
     #[test]

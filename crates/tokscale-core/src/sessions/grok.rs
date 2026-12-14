@@ -1,14 +1,17 @@
 //! Grok Build session parser.
 //!
 //! Grok Build writes JSON-RPC session updates under
-//! `~/.grok/sessions/<urlencoded-workspace>/<session-id>/updates.jsonl`.
+//! `~/.grok/sessions/<urlencoded-workspace>/<session-id>/updates.jsonl`,
+//! agent-host session usage snapshots under
+//! `~/.grok/agent-host/sessions/<session-id>/usage.json` (with sibling
+//! `meta.json`), and per-inference token breakdowns to
+//! `~/.grok/logs/unified.jsonl`.
 //! Session rollups also land in sibling `signals.json` (including
 //! `totalTokensBeforeCompaction` and `contextTokensUsed`). Legacy update logs
 //! expose cumulative `totalTokens` counters without a stable input/output
 //! split, so this parser records per-turn positive total-token deltas as input
 //! tokens and reconciles any remaining `signals.json` total so compacted
-//! sessions are not under-counted. Recent Grok Build releases additionally
-//! write per-inference token breakdowns to `~/.grok/logs/unified.jsonl`.
+//! sessions are not under-counted.
 
 use super::utils::{
     back_anchor_timestamp, extract_i64, extract_string, file_modified_timestamp_ms, lossy_lines,
@@ -25,6 +28,7 @@ const CLIENT_ID: &str = "grok";
 const PROVIDER_ID: &str = "xai";
 const UNKNOWN_MODEL: &str = "grok-unknown";
 const UNIFIED_LOG_DEDUP_PREFIX: &str = "grok-unified:";
+const AGENT_HOST_USAGE_DEDUP_PREFIX: &str = "grok-agent-host:";
 
 type UnifiedGeneration = u64;
 type UnifiedProcessKey = (i64, UnifiedGeneration);
@@ -188,6 +192,10 @@ impl GrokUsage {
             }
         }
         let usage = get_path(value, &["params", "update", "usage"])?;
+        Self::from_usage_object(usage, get_path(value, &["params", "update"]))
+    }
+
+    fn from_usage_object(usage: &Value, container: Option<&Value>) -> Option<Self> {
         let raw_input = usage_value(usage, &["inputTokens", "input_tokens", "promptTokens"]);
         let raw_output = usage_value(
             usage,
@@ -219,7 +227,7 @@ impl GrokUsage {
             .or_else(|| usage.get("total_tokens"))
             .and_then(|value| extract_i64(Some(value)))
             .map(|value| value.max(0));
-        let cost_usd_ticks = extract_cost_usd_ticks(usage, get_path(value, &["params", "update"]));
+        let cost_usd_ticks = extract_cost_usd_ticks(usage, container);
         let model_calls = extract_model_calls(usage);
 
         // Grok's `inputTokens` includes the `cachedReadTokens` subset, and its
@@ -994,28 +1002,366 @@ fn collect_unified_child_evidence(
     evidence
 }
 
-/// Dispatch between Grok's legacy per-session updates and its newer unified
-/// log without accepting unrelated JSONL files under the Grok home directory.
+/// Parse a Grok Build agent-host `usage.json` snapshot under
+/// `~/.grok/agent-host/sessions/<session-id>/usage.json`, reading sibling
+/// `meta.json` and `grok-session-model` for workspace and fallback metadata.
+pub fn parse_grok_agent_host_usage_file(path: &Path) -> Vec<UnifiedMessage> {
+    if path.file_name().and_then(|name| name.to_str()) != Some("usage.json") {
+        return Vec::new();
+    }
+    let Some(value) =
+        read_file_or_none(path).and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(root) = value.as_object() else {
+        return Vec::new();
+    };
+    let turns = root.get("turns").and_then(Value::as_array);
+    let session_obj = root.get("session").filter(|v| v.is_object());
+    if turns.is_none() && session_obj.is_none() {
+        return Vec::new();
+    }
+
+    let metadata = read_agent_host_metadata(path, &value, session_obj);
+    let session_model = session_obj
+        .and_then(|session| agent_host_fallback_model(session, None))
+        .or_else(|| metadata.model_id.clone());
+
+    let mut messages = Vec::new();
+    if let Some(turns) = turns {
+        for (index, turn) in turns.iter().enumerate().filter(|(_, t)| t.is_object()) {
+            let timestamp = first_field(turn, &["endedAt", "ended_at", "startedAt", "started_at"])
+                .and_then(parse_timestamp_value)
+                .unwrap_or(metadata.timestamp);
+            let turn_key = first_non_empty_str(turn, &["turnId", "turn_id"])
+                .or_else(|| {
+                    first_field(turn, &["turnNumber", "turn_number"])
+                        .and_then(|v| extract_i64(Some(v)))
+                        .filter(|n| *n >= 0)
+                        .map(|n| format!("turn-{n}"))
+                })
+                .unwrap_or_else(|| format!("turn-{}", index + 1));
+
+            for (model_id, usage) in agent_host_model_rows(turn, session_model.as_deref()) {
+                let key = format!(
+                    "{AGENT_HOST_USAGE_DEDUP_PREFIX}{}:turn:{turn_key}:{model_id}",
+                    metadata.session_id
+                );
+                messages.push(agent_host_message(
+                    &metadata, model_id, timestamp, usage, key,
+                ));
+            }
+        }
+    }
+
+    if let Some(session) = session_obj {
+        if messages.is_empty() {
+            for (model_id, usage) in agent_host_model_rows(session, metadata.model_id.as_deref()) {
+                let key = format!(
+                    "{AGENT_HOST_USAGE_DEDUP_PREFIX}{}:session:{model_id}",
+                    metadata.session_id
+                );
+                messages.push(agent_host_message(
+                    &metadata,
+                    model_id,
+                    metadata.timestamp,
+                    usage,
+                    key,
+                ));
+            }
+        } else if let Some(session_usage) = GrokUsage::from_usage_object(session, None) {
+            append_agent_host_session_gap(&metadata, session, &session_usage, &mut messages);
+        }
+    }
+
+    messages
+}
+
+fn append_agent_host_session_gap(
+    metadata: &GrokMetadata,
+    session: &Value,
+    session_usage: &GrokUsage,
+    messages: &mut Vec<UnifiedMessage>,
+) {
+    let mut covered = TokenBreakdown::default();
+    let mut covered_calls = 0i64;
+    for msg in messages.iter() {
+        add_token_breakdown(&mut covered, &msg.tokens);
+        covered_calls = covered_calls.saturating_add(i64::from(msg.message_count.max(0)));
+    }
+    let gap_total = session_usage.tokens.total().saturating_sub(covered.total());
+    if gap_total <= 0 {
+        return;
+    }
+
+    let s = &session_usage.tokens;
+    let gap_tokens = if s.input >= covered.input
+        && s.output >= covered.output
+        && s.cache_read >= covered.cache_read
+        && s.cache_write >= covered.cache_write
+        && s.reasoning >= covered.reasoning
+    {
+        TokenBreakdown {
+            input: s.input - covered.input,
+            output: s.output - covered.output,
+            cache_read: s.cache_read - covered.cache_read,
+            cache_write: s.cache_write - covered.cache_write,
+            cache_write_1h: 0,
+            reasoning: s.reasoning - covered.reasoning,
+        }
+    } else {
+        TokenBreakdown {
+            input: gap_total,
+            ..Default::default()
+        }
+    };
+    let timestamp = messages
+        .iter()
+        .map(|msg| msg.timestamp)
+        .max()
+        .unwrap_or(metadata.timestamp);
+    let model_id = agent_host_fallback_model(session, metadata.model_id.as_deref())
+        .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
+    let gap_usage = GrokUsage {
+        tokens: gap_tokens,
+        model_calls: session_usage
+            .model_calls
+            .saturating_sub(covered_calls)
+            .max(1),
+        cost_usd_ticks: None,
+    };
+    messages.push(agent_host_message(
+        metadata,
+        model_id,
+        timestamp,
+        gap_usage,
+        format!(
+            "{AGENT_HOST_USAGE_DEDUP_PREFIX}{}:session-gap",
+            metadata.session_id
+        ),
+    ));
+}
+
+fn agent_host_message(
+    metadata: &GrokMetadata,
+    model_id: String,
+    timestamp: i64,
+    usage: GrokUsage,
+    dedup_key: String,
+) -> UnifiedMessage {
+    let mut message =
+        message_from_tokens(metadata, model_id, timestamp, usage.tokens, dedup_key, true);
+    if usage.model_calls > 0 {
+        message.message_count = usage.model_calls.clamp(1, i64::from(i32::MAX)) as i32;
+    }
+    if let Some(ticks) = usage.cost_usd_ticks {
+        message.cost = (ticks as f64) * 1e-10;
+        message.mark_provider_reported_cost();
+    }
+    message
+}
+
+fn first_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| value.get(*key))
+}
+
+fn first_non_empty_str(value: &Value, keys: &[&str]) -> Option<String> {
+    first_field(value, keys)
+        .and_then(|v| extract_string(Some(v)))
+        .and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()))
+}
+
+fn agent_host_fallback_model(container: &Value, default_model: Option<&str>) -> Option<String> {
+    first_non_empty_str(
+        container,
+        &["primaryModelId", "primary_model_id", "modelId", "model_id"],
+    )
+    .or_else(|| {
+        let models = container.get("modelUsage")?.as_object()?;
+        (models.len() == 1)
+            .then(|| models.keys().next())
+            .flatten()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .map(ToOwned::to_owned)
+    })
+    .or_else(|| {
+        default_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn agent_host_model_rows(
+    container: &Value,
+    default_model: Option<&str>,
+) -> Vec<(String, GrokUsage)> {
+    let aggregate = GrokUsage::from_usage_object(container, None);
+    let untrustworthy_cost = usage_has_untrustworthy_cost(container);
+
+    if let Some(model_usage) = container.get("modelUsage").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = model_usage.keys().collect();
+        keys.sort_unstable();
+        let mut rows = Vec::new();
+        let mut accounted = 0i64;
+        for key in keys {
+            let Some(mut usage) = model_usage
+                .get(key)
+                .and_then(|entry| GrokUsage::from_usage_object(entry, None))
+            else {
+                continue;
+            };
+            if untrustworthy_cost {
+                usage.cost_usd_ticks = None;
+            }
+            accounted = accounted.saturating_add(usage.tokens.total());
+            let model_id = match key.trim() {
+                "" => UNKNOWN_MODEL.to_string(),
+                trimmed => trimmed.to_string(),
+            };
+            rows.push((model_id, usage));
+        }
+
+        if !rows.is_empty()
+            && aggregate
+                .as_ref()
+                .is_none_or(|agg| accounted == agg.tokens.total())
+        {
+            if rows.len() == 1 && rows[0].1.cost_usd_ticks.is_none() && !untrustworthy_cost {
+                rows[0].1.cost_usd_ticks = aggregate.as_ref().and_then(|agg| agg.cost_usd_ticks);
+            }
+            return rows;
+        }
+    }
+
+    aggregate
+        .map(|usage| {
+            let model_id = agent_host_fallback_model(container, default_model)
+                .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
+            vec![(model_id, usage)]
+        })
+        .unwrap_or_default()
+}
+
+fn read_agent_host_metadata(
+    usage_path: &Path,
+    usage: &Value,
+    session_obj: Option<&Value>,
+) -> GrokMetadata {
+    let session_dir = usage_path.parent();
+    let mut metadata = GrokMetadata {
+        session_id: first_non_empty_str(usage, &["sessionId", "session_id"])
+            .or_else(|| {
+                session_dir
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "unknown".to_string()),
+        model_id: None,
+        timestamp: file_modified_timestamp_ms(usage_path),
+        workspace_key: None,
+        workspace_label: None,
+    };
+
+    if let Some(dir) = session_dir {
+        read_agent_host_dir_metadata(dir, &mut metadata);
+    }
+    if let Some(ts) = first_field(usage, &["updatedAt", "updated_at"])
+        .or_else(|| session_obj.and_then(|s| first_field(s, &["updatedAt", "updated_at"])))
+        .and_then(parse_timestamp_value)
+    {
+        metadata.timestamp = ts;
+    }
+
+    metadata
+}
+
+fn read_agent_host_dir_metadata(session_dir: &Path, metadata: &mut GrokMetadata) {
+    if let Some(value) = read_file_or_none(&session_dir.join("meta.json"))
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+    {
+        if metadata.session_id == "unknown" {
+            if let Some(id) = first_non_empty_str(&value, &["sessionId", "session_id"]) {
+                metadata.session_id = id;
+            }
+        }
+        if metadata.workspace_key.is_none() {
+            let workspace_raw = value
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|paths| {
+                    paths.iter().find_map(|entry| {
+                        extract_string(Some(entry))
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().to_string())
+                    })
+                })
+                .or_else(|| first_non_empty_str(&value, &["workspacePath", "workspace"]));
+            if let Some(key) = workspace_raw.and_then(|raw| normalize_workspace_key(&raw)) {
+                metadata.workspace_label = workspace_label_from_key(&key);
+                metadata.workspace_key = Some(key);
+            }
+        }
+        if let Some(ts) = first_field(
+            &value,
+            &["updatedAtMs", "createdAtMs", "updatedAt", "createdAt"],
+        )
+        .and_then(parse_timestamp_value)
+        {
+            metadata.timestamp = ts;
+        }
+    }
+
+    if metadata.model_id.is_none() {
+        if let Some(data) = read_file_or_none(&session_dir.join("grok-session-model")) {
+            let trimmed = String::from_utf8_lossy(&data).trim().to_string();
+            if !trimmed.is_empty() {
+                metadata.model_id = Some(trimmed);
+            }
+        }
+    }
+}
+
+/// Dispatch between Grok's legacy per-session updates, agent-host usage
+/// snapshots, and unified log without accepting unrelated files under the
+/// Grok home directory.
 pub fn parse_grok_file(path: &Path) -> Vec<UnifiedMessage> {
     match path.file_name().and_then(|name| name.to_str()) {
         Some("updates.jsonl") => parse_grok_updates_file(path),
         Some("unified.jsonl") => parse_grok_unified_log_file(path),
+        Some("usage.json") => parse_grok_agent_host_usage_file(path),
         _ => Vec::new(),
     }
 }
 
 /// Return the files and directories that can affect metadata attached to a
-/// unified-log message. The unified parser reads every session under the Grok
-/// home, so the root, workspace/session directories, and metadata siblings all
-/// participate in its source fingerprint. Legacy update files only need their
-/// own sibling metadata.
+/// Grok parse result. The unified parser reads every session under the Grok
+/// home (both legacy `sessions/` and `agent-host/sessions/`), so the root,
+/// session directories, and metadata siblings all participate in its source
+/// fingerprint. Agent-host `usage.json` and legacy `updates.jsonl` files only
+/// need their own sibling metadata.
 pub(crate) fn grok_related_paths(path: &Path) -> Vec<(String, PathBuf)> {
-    if path.file_name().and_then(|name| name.to_str()) != Some("unified.jsonl") {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        return ["signals.json", "summary.json", "events.jsonl"]
-            .into_iter()
-            .map(|name| (name.to_string(), parent.join(name)))
-            .collect();
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("usage.json") => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            return ["meta.json", "grok-session-model"]
+                .into_iter()
+                .map(|name| (name.to_string(), parent.join(name)))
+                .collect();
+        }
+        Some("unified.jsonl") => {}
+        _ => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            return ["signals.json", "summary.json", "events.jsonl"]
+                .into_iter()
+                .map(|name| (name.to_string(), parent.join(name)))
+                .collect();
+        }
     }
 
     let Some(grok_home) = path.parent().and_then(Path::parent) else {
@@ -1024,32 +1370,50 @@ pub(crate) fn grok_related_paths(path: &Path) -> Vec<(String, PathBuf)> {
     let sessions_root = grok_home.join("sessions");
     let mut related = vec![("sessions-directory".to_string(), sessions_root.clone())];
 
-    let Some((_, workspaces)) = unified_session_tree(path) else {
-        return related;
-    };
-    for (workspace_dir, session_dirs) in workspaces {
-        let workspace_suffix = cache_path_suffix(grok_home, &workspace_dir);
-        related.push((
-            format!("sessions-workspace:{workspace_suffix}"),
-            workspace_dir.clone(),
-        ));
-        for session_dir in session_dirs {
-            let session_suffix = cache_path_suffix(grok_home, &session_dir);
+    if let Some((_, workspaces)) = unified_session_tree(path) {
+        for (workspace_dir, session_dirs) in workspaces {
+            let workspace_suffix = cache_path_suffix(grok_home, &workspace_dir);
             related.push((
-                format!("sessions-session:{session_suffix}"),
-                session_dir.clone(),
+                format!("sessions-workspace:{workspace_suffix}"),
+                workspace_dir.clone(),
             ));
-            for file_name in [
-                "updates.jsonl",
-                "summary.json",
-                "events.jsonl",
-                "signals.json",
-            ] {
+            for session_dir in session_dirs {
+                let session_suffix = cache_path_suffix(grok_home, &session_dir);
                 related.push((
-                    format!("sessions-file:{session_suffix}/{file_name}"),
-                    session_dir.join(file_name),
+                    format!("sessions-session:{session_suffix}"),
+                    session_dir.clone(),
                 ));
+                for file_name in [
+                    "updates.jsonl",
+                    "summary.json",
+                    "events.jsonl",
+                    "signals.json",
+                ] {
+                    related.push((
+                        format!("sessions-file:{session_suffix}/{file_name}"),
+                        session_dir.join(file_name),
+                    ));
+                }
             }
+        }
+    }
+
+    let agent_host_root = grok_home.join("agent-host").join("sessions");
+    related.push((
+        "agent-host-sessions-directory".to_string(),
+        agent_host_root.clone(),
+    ));
+    for session_dir in agent_host_session_dirs(grok_home) {
+        let session_suffix = cache_path_suffix(grok_home, &session_dir);
+        related.push((
+            format!("agent-host-session:{session_suffix}"),
+            session_dir.clone(),
+        ));
+        for file_name in ["meta.json", "grok-session-model"] {
+            related.push((
+                format!("agent-host-file:{session_suffix}/{file_name}"),
+                session_dir.join(file_name),
+            ));
         }
     }
 
@@ -1147,9 +1511,10 @@ fn unified_turn_coverage(
 }
 
 /// Claims an unconsumed unified turn from `candidates`. With `written_at`, a
-/// turn qualifies only if it started at or before that time (a usage record is
-/// written when its turn completes), and the latest such turn wins, so identical
-/// token signatures in one session resolve to the nearest preceding turn.
+/// turn qualifies only if it started at or before that time (a usage record or
+/// agent-host turn is written when its turn completes), and the latest such
+/// turn wins, so identical token signatures in one session resolve to the
+/// nearest preceding turn.
 fn claim_unified_turn(
     candidates: Option<&Vec<Vec<usize>>>,
     messages: &[UnifiedMessage],
@@ -1178,7 +1543,25 @@ fn claim_unified_row(candidates: Option<&Vec<usize>>, consumed: &mut [bool]) -> 
     Some(row)
 }
 
-/// Moves a covered legacy row's provider-reported cost onto the unified rows
+/// Claims the first unconsumed unified row from `candidates` whose token
+/// breakdown and model are compatible with an agent-host single-call unit.
+fn claim_compatible_unified_row(
+    candidates: Option<&Vec<usize>>,
+    messages: &[UnifiedMessage],
+    consumed: &mut [bool],
+    tokens: &TokenBreakdown,
+    model_id: Option<&str>,
+) -> Option<usize> {
+    let row = *candidates?.iter().find(|&&row| {
+        !consumed[row]
+            && messages[row].tokens == *tokens
+            && model_id.is_none_or(|model| models_compatible(model, &messages[row].model_id))
+    })?;
+    consumed[row] = true;
+    Some(row)
+}
+
+/// Moves a covered lower-priority row's provider-reported cost onto the rows
 /// that replace it. The turn total stays exactly what Grok reported; it is
 /// split by each row's list-price estimate when every row has one (so a
 /// long-context call keeps its larger share), otherwise by token count.
@@ -1215,30 +1598,224 @@ fn transfer_reported_cost(messages: &mut [UnifiedMessage], rows: &[usize], repor
     }
 }
 
-/// Uses the richer, per-inference unified log for sessions it covers. Legacy
-/// updates remain a fallback for sessions absent from that log, avoiding an
-/// additive merge of two representations of the same activity.
+struct AgentHostUnit {
+    rows: Vec<usize>,
+    tokens: TokenBreakdown,
+    calls: usize,
+    timestamp: i64,
+}
+
+fn build_agent_host_units(messages: &[UnifiedMessage]) -> Vec<AgentHostUnit> {
+    let mut units: Vec<AgentHostUnit> = Vec::new();
+    let mut turn_groups: HashMap<(crate::sessions::SharedStr, String), usize> = HashMap::new();
+
+    for (index, message) in messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| is_agent_host_usage_message(message))
+    {
+        let calls = message.message_count.max(0) as usize;
+        if let Some(turn_key) = agent_host_turn_key(message) {
+            let group_key = (message.session_id.clone(), turn_key.to_string());
+            if let Some(&unit_idx) = turn_groups.get(&group_key) {
+                let unit = &mut units[unit_idx];
+                unit.rows.push(index);
+                add_token_breakdown(&mut unit.tokens, &message.tokens);
+                unit.calls = unit.calls.saturating_add(calls);
+                unit.timestamp = unit.timestamp.max(message.timestamp);
+            } else {
+                let unit_idx = units.len();
+                units.push(AgentHostUnit {
+                    rows: vec![index],
+                    tokens: message.tokens.clone(),
+                    calls,
+                    timestamp: message.timestamp,
+                });
+                turn_groups.insert(group_key, unit_idx);
+            }
+        } else {
+            units.push(AgentHostUnit {
+                rows: vec![index],
+                tokens: message.tokens.clone(),
+                calls,
+                timestamp: message.timestamp,
+            });
+        }
+    }
+
+    units
+}
+
+fn agent_host_unit_model<'a>(
+    messages: &'a [UnifiedMessage],
+    unit: &AgentHostUnit,
+) -> Option<&'a str> {
+    (unit.rows.len() == 1).then(|| messages[unit.rows[0]].model_id.as_str())
+}
+
+fn agent_host_unit_reported_cost(messages: &[UnifiedMessage], unit: &AgentHostUnit) -> Option<f64> {
+    (!unit.rows.is_empty()
+        && unit
+            .rows
+            .iter()
+            .all(|&row| messages[row].has_authoritative_cost()))
+    .then(|| unit.rows.iter().map(|&row| messages[row].cost).sum())
+}
+
+fn deduplicate_legacy_against_agent_host(
+    messages: &mut [UnifiedMessage],
+    ah_units: &[AgentHostUnit],
+    keep: &mut [bool],
+) {
+    let mut ah_by_aggregate: HashMap<GrokAggregateCoverageKey, Vec<usize>> = HashMap::new();
+    let mut ah_by_activity: HashMap<(crate::sessions::SharedStr, i64, i64), Vec<usize>> =
+        HashMap::new();
+    let mut ah_fallback_timestamps: HashMap<(crate::sessions::SharedStr, i64), usize> =
+        HashMap::new();
+
+    for (unit_idx, unit) in ah_units.iter().enumerate() {
+        let session_id = &messages[unit.rows[0]].session_id;
+        let agg = aggregate_coverage_key(session_id, &unit.tokens, unit.calls);
+        ah_by_aggregate.entry(agg).or_default().push(unit_idx);
+        if unit.rows.len() == 1 {
+            ah_by_activity
+                .entry((session_id.clone(), unit.timestamp, unit.tokens.total()))
+                .or_default()
+                .push(unit_idx);
+        }
+        for &row in &unit.rows {
+            *ah_fallback_timestamps
+                .entry((messages[row].session_id.clone(), messages[row].timestamp))
+                .or_insert(0usize) += 1;
+        }
+    }
+
+    let mut ah_consumed = vec![false; ah_units.len()];
+    let mut transfers: Vec<(usize, f64)> = Vec::new();
+
+    // Match structured legacy usage records and multi-call aggregates against
+    // agent-host units by full token signature and call count rather than exact
+    // timestamp, pairing closest timestamps first so identical signatures resolve
+    // deterministically and order-invariantly.
+    let mut candidate_pairs: Vec<(u64, i64, usize, usize)> = Vec::new();
+    for (legacy_idx, msg) in messages.iter().enumerate() {
+        if !keep[legacy_idx] || is_unified_log_message(msg) || is_agent_host_usage_message(msg) {
+            continue;
+        }
+        if msg.message_count <= 1 && !is_legacy_usage_message(msg) {
+            continue;
+        }
+        let agg = aggregate_coverage_key(
+            &msg.session_id,
+            &msg.tokens,
+            msg.message_count.max(0) as usize,
+        );
+        let Some(unit_indices) = ah_by_aggregate.get(&agg) else {
+            continue;
+        };
+        for &unit_idx in unit_indices {
+            let unit = &ah_units[unit_idx];
+            if agent_host_unit_model(messages, unit)
+                .is_none_or(|model| models_compatible(model, &msg.model_id))
+            {
+                candidate_pairs.push((
+                    unit.timestamp.abs_diff(msg.timestamp),
+                    unit.timestamp,
+                    unit_idx,
+                    legacy_idx,
+                ));
+            }
+        }
+    }
+    candidate_pairs.sort_unstable();
+
+    for (_, _, unit_idx, legacy_idx) in candidate_pairs {
+        if !keep[legacy_idx] || ah_consumed[unit_idx] {
+            continue;
+        }
+        keep[legacy_idx] = false;
+        ah_consumed[unit_idx] = true;
+        if messages[legacy_idx].has_authoritative_cost() {
+            transfers.push((unit_idx, messages[legacy_idx].cost));
+        }
+    }
+
+    // Counter fallback rows lack a per-bucket token breakdown and keep exact
+    // timestamp matching against agent-host activity.
+    for (legacy_idx, msg) in messages.iter().enumerate() {
+        if !keep[legacy_idx]
+            || is_unified_log_message(msg)
+            || is_agent_host_usage_message(msg)
+            || is_legacy_usage_message(msg)
+        {
+            continue;
+        }
+        let key = (msg.session_id.clone(), msg.timestamp, msg.tokens.total());
+        if let Some(&unit_idx) = ah_by_activity.get(&key).and_then(|indices| {
+            indices.iter().find(|&&unit_idx| {
+                !ah_consumed[unit_idx]
+                    && agent_host_unit_model(messages, &ah_units[unit_idx])
+                        .is_none_or(|model| models_compatible(model, &msg.model_id))
+            })
+        }) {
+            ah_consumed[unit_idx] = true;
+            keep[legacy_idx] = false;
+            if msg.has_authoritative_cost() {
+                transfers.push((unit_idx, msg.cost));
+            }
+            continue;
+        }
+        if is_legacy_fallback_message(msg)
+            && consume_count(
+                &mut ah_fallback_timestamps,
+                &(msg.session_id.clone(), msg.timestamp),
+            )
+        {
+            keep[legacy_idx] = false;
+        }
+    }
+
+    for (unit_idx, reported) in transfers {
+        transfer_reported_cost(messages, &ah_units[unit_idx].rows, reported);
+    }
+}
+
+/// Uses the richer, per-inference unified log for sessions it covers, and
+/// deduplicates legacy `updates.jsonl` rows against agent-host `usage.json`
+/// rows when both represent the same turn. Uncovered activity from every
+/// source is retained so partially migrated or partially unified sessions
+/// never lose history.
 pub fn prefer_unified_log_messages(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
     prefer_unified_log_messages_with_estimates(messages, |_| {})
 }
 
 /// Like [`prefer_unified_log_messages`], and calls `estimate` on each unified
-/// row after its model is attributed, so a covered legacy row's
-/// provider-reported cost can be split by list-price estimates. Rows left at
-/// zero cost split it by token count instead.
+/// row (and unpriced agent-host row) after its model is attributed, so a
+/// covered lower-priority row's provider-reported cost can be split by
+/// list-price estimates. Rows left at zero cost split it by token count
+/// instead.
 pub fn prefer_unified_log_messages_with_estimates(
     mut messages: Vec<UnifiedMessage>,
     mut estimate: impl FnMut(&mut UnifiedMessage),
 ) -> Vec<UnifiedMessage> {
-    let unified_sessions: HashSet<crate::sessions::SharedStr> = messages
+    let has_unified = messages.iter().any(is_unified_log_message);
+    let has_agent_host = messages.iter().any(is_agent_host_usage_message);
+    let has_legacy = messages
         .iter()
-        .filter(|message| is_unified_log_message(message))
-        .map(|message| message.session_id.clone())
-        .collect();
+        .any(|message| !is_unified_log_message(message) && !is_agent_host_usage_message(message));
 
-    if unified_sessions.is_empty() {
+    if !has_unified && !(has_agent_host && has_legacy) {
         return messages;
     }
+
+    // Group agent-host turn rows before model attribution can replace
+    // `UNKNOWN_MODEL` on a row whose dedup key still ends with the original
+    // model suffix.
+    let ah_units = if has_agent_host {
+        build_agent_host_units(&messages)
+    } else {
+        Vec::new()
+    };
 
     let mut legacy_models = HashMap::new();
     let mut legacy_workspaces = HashMap::new();
@@ -1281,7 +1858,7 @@ pub fn prefer_unified_log_messages_with_estimates(
 
     for message in messages
         .iter_mut()
-        .filter(|message| is_unified_log_message(message))
+        .filter(|message| is_unified_log_message(message) || is_agent_host_usage_message(message))
     {
         if message.model_id == UNKNOWN_MODEL && !message.model_attribution_conflicted {
             if let Some(Some(model_id)) = legacy_models.get(&message.session_id) {
@@ -1295,16 +1872,32 @@ pub fn prefer_unified_log_messages_with_estimates(
                 message.set_workspace(workspace_key.clone(), workspace_label.clone());
             }
         }
-        estimate(message);
+        if is_unified_log_message(message) || !message.has_authoritative_cost() {
+            estimate(message);
+        }
+    }
+
+    let mut keep = vec![true; messages.len()];
+    if has_agent_host && has_legacy {
+        deduplicate_legacy_against_agent_host(&mut messages, &ah_units, &mut keep);
+    }
+
+    if !has_unified {
+        return messages
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(message, keep)| keep.then_some(message))
+            .collect();
     }
 
     // Exact per-row matches cover legacy single-call activity. For a legacy
-    // multi-call turn, a complete unified turn covers it only when every token
-    // bucket and the call count add back to the same aggregate. Retain every
-    // unmatched legacy row so a partially migrated session cannot lose history.
-    // A unified row backs at most one legacy usage or activity row, whichever
-    // match finds it. Counter fallback rows overlap that activity by design
-    // and keep their own timestamp coverage.
+    // usage record, agent-host turn, or multi-call aggregate, a complete
+    // unified turn covers it only when every token bucket and the call count
+    // add back to the same aggregate. Retain every unmatched row so a
+    // partially unified session leaves legacy and agent-host remainders intact.
+    // A unified row backs at most one non-unified turn or activity row,
+    // whichever match finds it. Counter fallback rows overlap that activity by
+    // design and keep their own timestamp coverage.
     let covered_turn_aggregates = unified_turn_coverage(&messages);
     let mut consumed = vec![false; messages.len()];
     let mut covered_activity: HashMap<_, Vec<usize>> = HashMap::new();
@@ -1314,8 +1907,9 @@ pub fn prefer_unified_log_messages_with_estimates(
         .enumerate()
         .filter(|(_, message)| is_unified_log_message(message))
     {
-        // Legacy rows retain their completion clock. Reconstruct the unified
-        // source clock so start anchoring does not change overlap selection.
+        // Legacy and agent-host rows retain their completion clock. Reconstruct
+        // the unified source clock so start anchoring does not change overlap
+        // selection.
         let source_timestamp = message
             .timestamp
             .saturating_add(message.duration_ms.unwrap_or(0));
@@ -1332,10 +1926,54 @@ pub fn prefer_unified_log_messages_with_estimates(
             .or_insert(0usize) += 1;
     }
 
-    let mut keep = vec![true; messages.len()];
+    let ah_unit_by_first_row: HashMap<usize, usize> = ah_units
+        .iter()
+        .enumerate()
+        .map(|(unit_idx, unit)| (unit.rows[0], unit_idx))
+        .collect();
+
     let mut transfers = Vec::new();
     for (index, message) in messages.iter().enumerate() {
-        if is_unified_log_message(message) {
+        if !keep[index] || is_unified_log_message(message) {
+            continue;
+        }
+
+        if is_agent_host_usage_message(message) {
+            let Some(&unit_idx) = ah_unit_by_first_row.get(&index) else {
+                continue;
+            };
+            let unit = &ah_units[unit_idx];
+            let aggregate_key =
+                aggregate_coverage_key(&message.session_id, &unit.tokens, unit.calls);
+            let mut covering_rows = claim_unified_turn(
+                covered_turn_aggregates.get(&aggregate_key),
+                &messages,
+                &mut consumed,
+                Some(unit.timestamp),
+            );
+            if covering_rows.is_none() && unit.rows.len() == 1 && unit.calls == 1 {
+                let key = (
+                    message.session_id.clone(),
+                    unit.timestamp,
+                    unit.tokens.total(),
+                );
+                covering_rows = claim_compatible_unified_row(
+                    covered_activity.get(&key),
+                    &messages,
+                    &mut consumed,
+                    &unit.tokens,
+                    agent_host_unit_model(&messages, unit),
+                )
+                .map(|row| vec![row]);
+            }
+            if let Some(rows) = covering_rows {
+                for &row in &unit.rows {
+                    keep[row] = false;
+                }
+                if let Some(reported) = agent_host_unit_reported_cost(&messages, unit) {
+                    transfers.push((rows, reported));
+                }
+            }
             continue;
         }
 
@@ -1372,16 +2010,10 @@ pub fn prefer_unified_log_messages_with_estimates(
         }
         let covered = covering_rows.is_some()
             || (is_legacy_fallback_message(message)
-                && covered_fallback_timestamps
-                    .get_mut(&(message.session_id.clone(), message.timestamp))
-                    .is_some_and(|count| {
-                        if *count == 0 {
-                            false
-                        } else {
-                            *count -= 1;
-                            true
-                        }
-                    }));
+                && consume_count(
+                    &mut covered_fallback_timestamps,
+                    &(message.session_id.clone(), message.timestamp),
+                ));
         if covered {
             keep[index] = false;
             if let Some(rows) = covering_rows.filter(|_| message.has_authoritative_cost()) {
@@ -1401,6 +2033,32 @@ pub fn prefer_unified_log_messages_with_estimates(
         .collect()
 }
 
+fn consume_count<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize>, key: &K) -> bool {
+    counts.get_mut(key).is_some_and(|count| {
+        if *count == 0 {
+            false
+        } else {
+            *count -= 1;
+            true
+        }
+    })
+}
+
+fn agent_host_turn_key(message: &UnifiedMessage) -> Option<&str> {
+    message
+        .dedup_key
+        .as_deref()?
+        .strip_prefix(AGENT_HOST_USAGE_DEDUP_PREFIX)?
+        .strip_prefix(message.session_id.as_str())?
+        .strip_prefix(":turn:")?
+        .strip_suffix(message.model_id.as_str())?
+        .strip_suffix(':')
+}
+
+fn models_compatible(left: &str, right: &str) -> bool {
+    left == right || left == UNKNOWN_MODEL || right == UNKNOWN_MODEL
+}
+
 fn is_unified_log_message(message: &UnifiedMessage) -> bool {
     message
         .dedup_key
@@ -1416,11 +2074,21 @@ fn is_legacy_usage_message(message: &UnifiedMessage) -> bool {
     })
 }
 
+fn is_agent_host_usage_message(message: &UnifiedMessage) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with(AGENT_HOST_USAGE_DEDUP_PREFIX))
+}
+
 fn is_legacy_fallback_message(message: &UnifiedMessage) -> bool {
     let Some(key) = message.dedup_key.as_deref() else {
         return false;
     };
-    key.starts_with("grok:") && !key.contains(":usage:") && !key.ends_with(":signals")
+    key.starts_with("grok:")
+        && !key.contains(":usage:")
+        && !key.contains(":prompt:")
+        && !key.ends_with(":signals")
 }
 
 fn unified_log_process_start_pid(value: &Value) -> Option<i64> {
@@ -1563,7 +2231,42 @@ fn read_unified_session_metadata(path: &Path) -> HashMap<String, GrokMetadata> {
         }
     }
 
+    if let Some(grok_home) = path.parent().and_then(Path::parent) {
+        for session_dir in agent_host_session_dirs(grok_home) {
+            let Some(session_id) = session_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let entry = metadata_by_session
+                .entry(session_id.to_string())
+                .or_insert_with(|| {
+                    fallback_unified_metadata(session_id, file_modified_timestamp_ms(&session_dir))
+                });
+            read_agent_host_dir_metadata(&session_dir, entry);
+        }
+    }
+
     metadata_by_session
+}
+
+fn agent_host_session_dirs(grok_home: &Path) -> Vec<PathBuf> {
+    let sessions_root = grok_home.join("agent-host").join("sessions");
+    let Ok(entries) = std::fs::read_dir(sessions_root) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let session_dir = entry.path();
+        if session_dir.is_dir() {
+            dirs.push(session_dir);
+        }
+    }
+    dirs.sort_unstable();
+    dirs
 }
 
 fn unified_session_tree(path: &Path) -> Option<(PathBuf, UnifiedSessionTree)> {
@@ -3064,5 +3767,445 @@ mod tests {
         assert_eq!(msg.tokens.cache_read, 314_112);
         assert_eq!(msg.tokens.output, 3_877);
         assert_eq!(msg.tokens.reasoning, 4_144);
+    }
+
+    fn write_agent_host_fixture(
+        session_id: &str,
+        usage_json: &str,
+        meta_json: Option<&str>,
+        session_model: Option<&str>,
+    ) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let session_dir = temp
+            .path()
+            .join(".grok")
+            .join("agent-host")
+            .join("sessions")
+            .join(session_id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let usage_path = session_dir.join("usage.json");
+        std::fs::write(&usage_path, usage_json).unwrap();
+        if let Some(meta_json) = meta_json {
+            std::fs::write(session_dir.join("meta.json"), meta_json).unwrap();
+        }
+        if let Some(session_model) = session_model {
+            std::fs::write(session_dir.join("grok-session-model"), session_model).unwrap();
+        }
+        (temp, usage_path)
+    }
+
+    #[test]
+    fn parses_agent_host_usage_file_turns_with_inclusive_buckets_and_meta() {
+        let (_temp, path) = write_agent_host_fixture(
+            "128d6723-a0d4-45cf-9a43-a9c2585ed99e",
+            r#"{"sessionId":"128d6723-a0d4-45cf-9a43-a9c2585ed99e","updatedAt":"2026-12-04T13:32:20.026805202+00:00","session":{"inputTokens":356014,"outputTokens":4072,"cachedReadTokens":290304,"cacheCreationTokens":0,"reasoningTokens":2729,"totalTokens":360086,"modelCalls":7,"turnCount":2,"primaryModelId":"grok-4.7","modelUsage":{"grok-4.7":{"inputTokens":356014,"outputTokens":4072,"cachedReadTokens":290304,"cacheCreationTokens":0,"reasoningTokens":2729,"totalTokens":360086,"modelCalls":7}}},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:28:36.219163088+00:00","turnId":"b38eaf47-2f79-4868-a2ea-6b7017ee419e","inputTokens":288253,"outputTokens":3665,"cachedReadTokens":223744,"cacheCreationTokens":0,"reasoningTokens":2457,"totalTokens":291918,"modelCalls":6,"turnCount":1,"primaryModelId":"grok-4.7","modelUsage":{"grok-4.7":{"inputTokens":288253,"outputTokens":3665,"cachedReadTokens":223744,"cacheCreationTokens":0,"reasoningTokens":2457,"totalTokens":291918,"modelCalls":6}}},{"turnNumber":2,"endedAt":"2026-12-04T13:30:42.297479410+00:00","turnId":"ce4ab5b4-e25f-4681-961d-1ec68bce7925","inputTokens":67761,"outputTokens":407,"cachedReadTokens":66560,"cacheCreationTokens":0,"reasoningTokens":272,"totalTokens":68168,"modelCalls":1,"turnCount":1,"primaryModelId":"grok-4.7","modelUsage":{"grok-4.7":{"inputTokens":67761,"outputTokens":407,"cachedReadTokens":66560,"cacheCreationTokens":0,"reasoningTokens":272,"totalTokens":68168,"modelCalls":1}}}]}"#,
+            Some(
+                r#"{"schemaVersion":1,"sessionId":"128d6723-a0d4-45cf-9a43-a9c2585ed99e","createdAtMs":1796390859741,"updatedAtMs":1796391140169,"workspacePaths":["/tmp/example-project"]}"#,
+            ),
+            Some("grok-4.7\n"),
+        );
+
+        let messages = parse_grok_file(&path);
+        assert_eq!(messages.len(), 2);
+
+        let first = &messages[0];
+        assert_eq!(first.model_id, "grok-4.7");
+        assert_eq!(first.session_id, "128d6723-a0d4-45cf-9a43-a9c2585ed99e");
+        assert_eq!(first.message_count, 6);
+        assert_eq!(
+            first.tokens,
+            TokenBreakdown {
+                input: 64_509,
+                output: 1_208,
+                cache_read: 223_744,
+                reasoning: 2_457,
+                ..Default::default()
+            }
+        );
+        assert_eq!(first.workspace_key.as_deref(), Some("/tmp/example-project"));
+        assert_eq!(first.workspace_label.as_deref(), Some("example-project"));
+
+        let second = &messages[1];
+        assert_eq!(second.message_count, 1);
+        assert_eq!(
+            second.tokens,
+            TokenBreakdown {
+                input: 1_201,
+                output: 135,
+                cache_read: 66_560,
+                reasoning: 272,
+                ..Default::default()
+            }
+        );
+        assert!(second.timestamp > first.timestamp);
+    }
+
+    #[test]
+    fn parses_agent_host_usage_multi_model_turn_and_cost_ticks() {
+        let (_temp, path) = write_agent_host_fixture(
+            "multi-model-session",
+            r#"{"sessionId":"multi-model-session","updatedAt":"2026-12-04T15:00:00Z","session":{"inputTokens":300,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":340,"modelCalls":3,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T14:59:00Z","turnId":"turn-multi","inputTokens":300,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":340,"modelCalls":3,"primaryModelId":"grok-4.7","modelUsage":{"grok-4.7":{"inputTokens":200,"outputTokens":30,"cachedReadTokens":80,"reasoningTokens":8,"totalTokens":230,"modelCalls":2,"costUsdTicks":5000000000},"grok-4.5":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1,"costUsdTicks":2500000000}}}]}"#,
+            None,
+            None,
+        );
+
+        let messages = parse_grok_file(&path);
+        assert_eq!(messages.len(), 2);
+
+        let m45 = messages.iter().find(|m| m.model_id == "grok-4.5").unwrap();
+        assert_eq!(m45.message_count, 1);
+        assert_eq!(
+            m45.tokens,
+            TokenBreakdown {
+                input: 80,
+                output: 8,
+                cache_read: 20,
+                reasoning: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(m45.cost_source, CostSource::ProviderReported);
+        assert!((m45.cost - 0.25).abs() < 1e-9);
+
+        let m47 = messages.iter().find(|m| m.model_id == "grok-4.7").unwrap();
+        assert_eq!(m47.message_count, 2);
+        assert_eq!(
+            m47.tokens,
+            TokenBreakdown {
+                input: 120,
+                output: 22,
+                cache_read: 80,
+                reasoning: 8,
+                ..Default::default()
+            }
+        );
+        assert_eq!(m47.cost_source, CostSource::ProviderReported);
+        assert!((m47.cost - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_agent_host_usage_session_fallback_and_gap_reconciliation() {
+        let (_temp_empty, empty_turns_path) = write_agent_host_fixture(
+            "session-only",
+            r#"{"sessionId":"session-only","updatedAt":"2026-12-04T15:00:00Z","session":{"inputTokens":1000,"outputTokens":100,"cachedReadTokens":600,"reasoningTokens":40,"totalTokens":1100,"modelCalls":4},"turns":[]}"#,
+            None,
+            Some("grok-4.7\n"),
+        );
+
+        let messages = parse_grok_file(&empty_turns_path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "grok-4.7");
+        assert_eq!(messages[0].message_count, 4);
+        assert_eq!(
+            messages[0].tokens,
+            TokenBreakdown {
+                input: 400,
+                output: 60,
+                cache_read: 600,
+                reasoning: 40,
+                ..Default::default()
+            }
+        );
+
+        let (_temp_gap, gap_path) = write_agent_host_fixture(
+            "session-with-gap",
+            r#"{"sessionId":"session-with-gap","updatedAt":"2026-12-05T00:00:00Z","session":{"inputTokens":1000,"outputTokens":100,"cachedReadTokens":500,"reasoningTokens":20,"totalTokens":1100,"modelCalls":3,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T12:00:00Z","turnId":"t1","inputTokens":400,"outputTokens":40,"cachedReadTokens":200,"reasoningTokens":10,"totalTokens":440,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+            None,
+            None,
+        );
+
+        let gap_messages = parse_grok_file(&gap_path);
+        assert_eq!(gap_messages.len(), 2);
+        assert_eq!(gap_messages[0].tokens.total(), 440);
+        assert_eq!(
+            gap_messages[1].tokens,
+            TokenBreakdown {
+                input: 300,
+                output: 50,
+                cache_read: 300,
+                reasoning: 10,
+                ..Default::default()
+            }
+        );
+        assert_eq!(gap_messages[1].message_count, 2);
+        assert_eq!(gap_messages[1].timestamp, gap_messages[0].timestamp);
+    }
+
+    #[test]
+    fn parse_grok_file_ignores_unrelated_usage_json() {
+        let (_temp, path) = write_agent_host_fixture("unrelated", r#"{"foo":"bar"}"#, None, None);
+        assert!(parse_grok_file(&path).is_empty());
+    }
+
+    #[test]
+    fn prefer_unified_log_messages_deduplicates_multi_model_and_single_call_turns() {
+        let (_temp_ah, usage_path) = write_agent_host_fixture(
+            "session-1",
+            r#"{"sessionId":"session-1","updatedAt":"2026-12-04T13:28:36Z","session":{"inputTokens":400,"outputTokens":50,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":450,"modelCalls":4,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:28:36Z","turnId":"t-multi","inputTokens":300,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":340,"modelCalls":3,"primaryModelId":"grok-4.7","modelUsage":{"grok-4.7":{"inputTokens":200,"outputTokens":30,"cachedReadTokens":80,"reasoningTokens":8,"totalTokens":230,"modelCalls":2},"grok-4.5":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1}}},{"turnNumber":2,"endedAt":"2026-12-04T13:30:00Z","turnId":"t-single","inputTokens":100,"outputTokens":10,"cachedReadTokens":0,"reasoningTokens":0,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+            None,
+            None,
+        );
+        // Legacy updates contain: (1) an aggregate duplicate of the multi-model turn,
+        // (2) an exact duplicate of the single-call turn, and (3) a distinct single-call
+        // turn at the same timestamp and total (110) with a different breakdown/model.
+        let (_temp_legacy, updates_path) = write_fixture(
+            concat!(
+                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"dup-multi","usage":{"inputTokens":300,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":340,"modelCalls":3}},"_meta":{"agentTimestampMs":1796390916000,"modelId":"grok-4.7"}}}"#,
+                "\n",
+                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"dup-single","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1}},"_meta":{"agentTimestampMs":1796391000000,"modelId":"grok-4.7"}}}"#,
+                "\n",
+                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"distinct-same-total","usage":{"inputTokens":90,"outputTokens":20,"totalTokens":110,"modelCalls":1}},"_meta":{"agentTimestampMs":1796391000000,"modelId":"grok-4.5"}}}"#,
+            ),
+            None,
+            None,
+        );
+
+        let ah_msgs = parse_grok_file(&usage_path);
+        let mut combined = parse_grok_file(&updates_path);
+        combined.extend(ah_msgs.clone());
+        let without_unified = prefer_unified_log_messages(combined);
+
+        // Both duplicates collapse; distinct legacy turn (110) + agent-host turns (340 + 110) remain.
+        assert_eq!(without_unified.len(), 4);
+        assert_eq!(
+            without_unified
+                .iter()
+                .map(|m| m.tokens.total())
+                .sum::<i64>(),
+            560
+        );
+        assert_eq!(
+            without_unified.iter().map(|m| m.message_count).sum::<i32>(),
+            5
+        );
+
+        // When unified.jsonl covers the 3-call multi-model turn, both agent-host model rows
+        // for that turn collapse in favor of unified.jsonl while the uncovered single-call stays.
+        let (_temp_u, unified_path) = write_unified_fixture(concat!(
+            r#"{"ts":"2026-12-04T13:28:34Z","pid":7,"sid":"session-1","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":20,"completion_tokens":10,"reasoning_tokens":2}}"#,
+            "\n",
+            r#"{"ts":"2026-12-04T13:28:35Z","pid":7,"sid":"session-1","msg":"shell.turn.inference_done","ctx":{"loop_index":2,"prompt_tokens":100,"cached_prompt_tokens":40,"completion_tokens":15,"reasoning_tokens":4}}"#,
+            "\n",
+            r#"{"ts":"2026-12-04T13:28:36Z","pid":7,"sid":"session-1","msg":"shell.turn.inference_done","ctx":{"loop_index":3,"prompt_tokens":100,"cached_prompt_tokens":40,"completion_tokens":15,"reasoning_tokens":4}}"#,
+        ));
+        let mut with_unified_in = ah_msgs;
+        with_unified_in.extend(parse_grok_file(&unified_path));
+        let with_unified = prefer_unified_log_messages(with_unified_in);
+
+        // 3 unified calls (340 tokens) + 1 uncovered agent-host turn (110 tokens) = 450 tokens, 4 calls.
+        assert_eq!(with_unified.len(), 4);
+        assert_eq!(
+            with_unified.iter().map(|m| m.tokens.total()).sum::<i64>(),
+            450
+        );
+        assert_eq!(with_unified.iter().map(|m| m.message_count).sum::<i32>(), 4);
+    }
+
+    #[test]
+    fn unified_log_enriches_workspace_and_model_from_agent_host_meta() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let logs_dir = temp.path().join(".grok/logs");
+        let agent_host_dir = temp
+            .path()
+            .join(".grok/agent-host/sessions/agent-host-sess");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&agent_host_dir).unwrap();
+        std::fs::write(
+            agent_host_dir.join("meta.json"),
+            r#"{"sessionId":"agent-host-sess","workspacePaths":["/tmp/agent-host-ws"]}"#,
+        )
+        .unwrap();
+        std::fs::write(agent_host_dir.join("grok-session-model"), "grok-4.7\n").unwrap();
+
+        let unified_path = logs_dir.join("unified.jsonl");
+        std::fs::write(
+            &unified_path,
+            r#"{"ts":"2026-12-04T13:00:00Z","pid":42,"sid":"agent-host-sess","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":40,"completion_tokens":20,"reasoning_tokens":5}}"#,
+        )
+        .unwrap();
+
+        let messages = parse_grok_unified_log_file(&unified_path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "grok-4.7");
+        assert_eq!(
+            messages[0].workspace_key.as_deref(),
+            Some("/tmp/agent-host-ws")
+        );
+        assert_eq!(
+            messages[0].workspace_label.as_deref(),
+            Some("agent-host-ws")
+        );
+    }
+
+    fn write_legacy_fixture_for_session(
+        session_id: &str,
+        updates_jsonl: &str,
+    ) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let session_dir = temp
+            .path()
+            .join(".grok")
+            .join("sessions")
+            .join("%2Ftmp%2Fproject")
+            .join(session_id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let updates_path = session_dir.join("updates.jsonl");
+        std::fs::write(&updates_path, updates_jsonl).unwrap();
+        (temp, updates_path)
+    }
+
+    #[test]
+    fn selector_deduplicates_three_sources_single_call_with_differing_timestamps() {
+        let (_temp_ah, usage_path) = write_agent_host_fixture(
+            "three-source-single",
+            r#"{"sessionId":"three-source-single","updatedAt":"2026-12-04T13:00:01.250Z","session":{"inputTokens":40460,"outputTokens":1777,"cachedReadTokens":16256,"reasoningTokens":1252,"totalTokens":42237,"modelCalls":1,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:00:01.250Z","turnId":"t1","inputTokens":40460,"outputTokens":1777,"cachedReadTokens":16256,"reasoningTokens":1252,"totalTokens":42237,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+            None,
+            None,
+        );
+        let (_temp_u, unified_path) = write_unified_fixture(
+            r#"{"ts":"2026-12-04T13:00:00.000Z","pid":9,"sid":"three-source-single","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":40460,"cached_prompt_tokens":16256,"completion_tokens":1777,"reasoning_tokens":1252}}"#,
+        );
+        // Legacy turn_completed recorded later than both unified and agent-host,
+        // carrying the provider-reported cost that agent-host omits.
+        let (_temp_leg_after, updates_after_path) = write_legacy_fixture_for_session(
+            "three-source-single",
+            r#"{"method":"session/update","params":{"sessionId":"three-source-single","update":{"sessionUpdate":"turn_completed","promptId":"p1","usage":{"inputTokens":40460,"outputTokens":1777,"cachedReadTokens":16256,"reasoningTokens":1252,"totalTokens":42237,"modelCalls":1,"costUsdTicks":1170000000}},"_meta":{"agentTimestampMs":1796389202500,"modelId":"grok-4.7"}}}"#,
+        );
+        // Also verify when legacy completion precedes agent-host endedAt (both after unified).
+        let (_temp_leg_before, updates_before_path) = write_legacy_fixture_for_session(
+            "three-source-single",
+            r#"{"method":"session/update","params":{"sessionId":"three-source-single","update":{"sessionUpdate":"turn_completed","promptId":"p1","usage":{"inputTokens":40460,"outputTokens":1777,"cachedReadTokens":16256,"reasoningTokens":1252,"totalTokens":42237,"modelCalls":1,"costUsdTicks":1170000000}},"_meta":{"agentTimestampMs":1796389200800,"modelId":"grok-4.7"}}}"#,
+        );
+
+        let expected_tokens = TokenBreakdown {
+            input: 24_204,
+            output: 525,
+            cache_read: 16_256,
+            reasoning: 1_252,
+            ..Default::default()
+        };
+
+        let ah_msgs = parse_grok_file(&usage_path);
+        let unified_msgs = parse_grok_file(&unified_path);
+
+        for updates_path in [&updates_after_path, &updates_before_path] {
+            let legacy_msgs = parse_grok_file(updates_path);
+
+            let mut all_three = legacy_msgs.clone();
+            all_three.extend(ah_msgs.clone());
+            all_three.extend(unified_msgs.clone());
+            let selected = prefer_unified_log_messages(all_three);
+
+            assert_eq!(selected.len(), 1);
+            assert!(is_unified_log_message(&selected[0]));
+            assert_eq!(selected[0].model_id, "grok-4.7");
+            assert_eq!(selected[0].tokens, expected_tokens);
+            assert_eq!(selected[0].message_count, 1);
+            assert!(selected[0].has_authoritative_cost());
+            assert!((selected[0].cost - 0.117).abs() < 1e-12);
+
+            let mut without_unified = legacy_msgs;
+            without_unified.extend(ah_msgs.clone());
+            let selected_ah = prefer_unified_log_messages(without_unified);
+
+            assert_eq!(selected_ah.len(), 1);
+            assert!(is_agent_host_usage_message(&selected_ah[0]));
+            assert_eq!(selected_ah[0].tokens, expected_tokens);
+            assert_eq!(selected_ah[0].message_count, 1);
+            assert!(selected_ah[0].has_authoritative_cost());
+            assert!((selected_ah[0].cost - 0.117).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn selector_transfers_reported_cost_for_multi_call_turn_and_keeps_agent_host_remainder() {
+        let (_temp_ah_no_cost, usage_no_cost_path) = write_agent_host_fixture(
+            "multi-call-partial",
+            r#"{"sessionId":"multi-call-partial","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":950,"outputTokens":100,"cachedReadTokens":150,"reasoningTokens":20,"totalTokens":1050,"modelCalls":4,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:00:05Z","turnId":"t-covered","inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"primaryModelId":"grok-4.7"},{"turnNumber":2,"endedAt":"2026-12-04T13:05:00Z","turnId":"t-remainder","inputTokens":600,"outputTokens":60,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":660,"modelCalls":2,"costUsdTicks":15000000000,"primaryModelId":"grok-4.7"}]}"#,
+            None,
+            None,
+        );
+        let (_temp_ah_with_cost, usage_with_cost_path) = write_agent_host_fixture(
+            "multi-call-partial",
+            r#"{"sessionId":"multi-call-partial","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":950,"outputTokens":100,"cachedReadTokens":150,"reasoningTokens":20,"totalTokens":1050,"modelCalls":4,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:00:05Z","turnId":"t-covered","inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"costUsdTicks":80000000000,"primaryModelId":"grok-4.7"},{"turnNumber":2,"endedAt":"2026-12-04T13:05:00Z","turnId":"t-remainder","inputTokens":600,"outputTokens":60,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":660,"modelCalls":2,"costUsdTicks":15000000000,"primaryModelId":"grok-4.7"}]}"#,
+            None,
+            None,
+        );
+        let (_temp_legacy, updates_path) = write_legacy_fixture_for_session(
+            "multi-call-partial",
+            r#"{"method":"session/update","params":{"sessionId":"multi-call-partial","update":{"sessionUpdate":"turn_completed","promptId":"p-covered","usage":{"inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"costUsdTicks":80000000000}},"_meta":{"agentTimestampMs":1796389208000,"modelId":"grok-4.7"}}}"#,
+        );
+        // Partial unified log: covers only Turn 1 (2 calls), leaving Turn 2 only in agent-host.
+        let (_temp_u, unified_path) = write_unified_fixture(concat!(
+            r#"{"ts":"2026-12-04T13:00:01Z","pid":11,"sid":"multi-call-partial","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":120,"cached_prompt_tokens":20,"completion_tokens":14,"reasoning_tokens":4}}"#,
+            "\n",
+            r#"{"ts":"2026-12-04T13:00:03Z","pid":11,"sid":"multi-call-partial","msg":"shell.turn.inference_done","ctx":{"loop_index":2,"prompt_tokens":230,"cached_prompt_tokens":30,"completion_tokens":26,"reasoning_tokens":6}}"#,
+        ));
+
+        let estimate_by_call = |message: &mut UnifiedMessage| {
+            if is_unified_log_message(message) {
+                message.cost = if message.tokens.input == 100 {
+                    1.0
+                } else {
+                    3.0
+                };
+                message.mark_estimated_cost();
+            }
+        };
+
+        let assert_result = |messages: Vec<UnifiedMessage>| {
+            assert_eq!(messages.len(), 3);
+
+            let first = messages
+                .iter()
+                .find(|m| is_unified_log_message(m) && m.tokens.input == 100)
+                .expect("first unified call kept");
+            let second = messages
+                .iter()
+                .find(|m| is_unified_log_message(m) && m.tokens.input == 200)
+                .expect("second unified call kept");
+            let remainder = messages
+                .iter()
+                .find(|m| is_agent_host_usage_message(m))
+                .expect("uncovered agent-host turn kept");
+
+            // $8.00 reported cost splits 1:3 by list-price estimates, not 1:2 by tokens.
+            assert!(first.has_authoritative_cost());
+            assert!(second.has_authoritative_cost());
+            assert!((first.cost - 2.0).abs() < 1e-12);
+            assert!((second.cost - 6.0).abs() < 1e-12);
+
+            assert_eq!(remainder.message_count, 2);
+            assert_eq!(
+                remainder.tokens,
+                TokenBreakdown {
+                    input: 500,
+                    output: 50,
+                    cache_read: 100,
+                    reasoning: 10,
+                    ..Default::default()
+                }
+            );
+            assert!(remainder.has_authoritative_cost());
+            assert!((remainder.cost - 1.5).abs() < 1e-12);
+        };
+
+        // Case 1: Three sources where reported cost comes from legacy and relays through
+        // agent-host onto the covering unified rows.
+        let mut three_source = parse_grok_file(&updates_path);
+        three_source.extend(parse_grok_file(&usage_no_cost_path));
+        three_source.extend(parse_grok_file(&unified_path));
+        assert_result(prefer_unified_log_messages_with_estimates(
+            three_source,
+            estimate_by_call,
+        ));
+
+        // Case 2: Two sources where reported cost comes directly from agent-host.
+        let mut two_source = parse_grok_file(&usage_with_cost_path);
+        two_source.extend(parse_grok_file(&unified_path));
+        assert_result(prefer_unified_log_messages_with_estimates(
+            two_source,
+            estimate_by_call,
+        ));
     }
 }

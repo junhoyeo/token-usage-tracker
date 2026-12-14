@@ -5121,6 +5121,53 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     exists: path.exists(),
                 });
             }
+            if client == ClientId::Grok {
+                if let Some(grok_home) = Path::new(&sessions_path).parent() {
+                    let agent_host_sessions = grok_home.join("agent-host").join("sessions");
+                    additional_paths.push(AdditionalPath {
+                        path: agent_host_sessions.to_string_lossy().to_string(),
+                        exists: agent_host_sessions.exists(),
+                    });
+                }
+                let extra_grok_roots = settings_extra_dirs
+                    .iter()
+                    .filter(|(c, _)| *c == ClientId::Grok)
+                    .map(|(_, path)| path.clone())
+                    .chain(
+                        extra_dirs
+                            .iter()
+                            .filter(|(c, _)| *c == ClientId::Grok)
+                            .map(|(_, path)| std::path::PathBuf::from(path)),
+                    );
+                for root in extra_grok_roots {
+                    let is_legacy_sessions = root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("sessions"))
+                        && !root
+                            .parent()
+                            .and_then(Path::file_name)
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("agent-host"));
+                    let candidate = if is_legacy_sessions {
+                        root.parent()
+                            .map(|home| home.join("agent-host").join("sessions"))
+                    } else {
+                        Some(root.join("agent-host").join("sessions"))
+                    };
+                    if let Some(candidate) = candidate.filter(|p| p.exists()) {
+                        let path_str = candidate.to_string_lossy().to_string();
+                        if path_str != sessions_path
+                            && !additional_paths.iter().any(|p| p.path == path_str)
+                        {
+                            additional_paths.push(AdditionalPath {
+                                path: path_str,
+                                exists: true,
+                            });
+                        }
+                    }
+                }
+            }
             if client == ClientId::OpenClaw {
                 // Current OpenClaw keeps live transcripts in per-agent
                 // SQLite stores beside the legacy JSONL session dirs.

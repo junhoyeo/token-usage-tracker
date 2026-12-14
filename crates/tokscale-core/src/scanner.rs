@@ -905,6 +905,10 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                             }))
                 }
                 "updates.jsonl" => file_name == "updates.jsonl",
+                "usage.json" => file_name == "usage.json",
+                "updates.jsonl|usage.json" => {
+                    file_name == "updates.jsonl" || file_name == "usage.json"
+                }
                 "unified.jsonl" => file_name == "unified.jsonl",
                 "events.jsonl" => file_name == "events.jsonl",
                 // Muse Code: one `session.jsonl` per session directory at any
@@ -2330,45 +2334,82 @@ fn push_unique_scan_task_with_pattern(
 /// Derive the Grok home directory from a scanned root path.
 ///
 /// The primary resolution (`ClientDef::resolve_path_with_env_strategy`) returns
-/// `<home>/sessions`, so a configured alternate root may point at the home
-/// itself, its `sessions` directory, or any nested workspace/session directory.
-/// The nearest ancestor named `sessions` (case-insensitively) is treated as the
-/// home's child in all of those cases.
+/// `<home>/sessions`, while newer Grok Build releases store per-session usage
+/// under `<home>/agent-host/sessions/<id>/usage.json`. A configured alternate
+/// root may point at the home itself, its `sessions` or `agent-host`
+/// directory, `agent-host/sessions`, or any nested workspace/session
+/// directory.
 fn grok_home_from_scan_root(path: &Path) -> PathBuf {
-    if let Some(sessions_dir) = path.ancestors().find(|candidate| {
-        candidate
-            .file_name()
+    let is_named = |p: &Path, expected: &str| {
+        p.file_name()
             .and_then(|name| name.to_str())
-            .map(|name| name.eq_ignore_ascii_case("sessions"))
-            .unwrap_or(false)
-    }) {
-        if let Some(grok_home) = sessions_dir.parent() {
-            return grok_home.to_path_buf();
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    };
+    if let Some(sessions_dir) = path.ancestors().find(|c| is_named(c, "sessions")) {
+        if let Some(parent) = sessions_dir.parent() {
+            if is_named(parent, "agent-host") {
+                if let Some(grok_home) = parent.parent() {
+                    return grok_home.to_path_buf();
+                }
+            }
+            return parent.to_path_buf();
         }
     }
-
+    if let Some(grok_home) = path
+        .ancestors()
+        .find(|c| is_named(c, "agent-host"))
+        .and_then(Path::parent)
+    {
+        return grok_home.to_path_buf();
+    }
     path.to_path_buf()
 }
 
-/// Register the dual-source scan tasks for one Grok root.
+/// Register the multi-source scan tasks for one Grok root.
 ///
-/// A Grok root contributes both the legacy per-session rollups
-/// (`sessions/**/updates.jsonl`) and the per-inference token breakdowns
-/// (`logs/unified.jsonl`). The original root is always registered for
-/// `updates.jsonl` — `extraScanPaths` rows are recursive roots, so arbitrary
-/// nested layouts must keep matching — and the sibling `<home>/logs/unified.jsonl`
-/// task is derived from the root via [`grok_home_from_scan_root`].
+/// A Grok root contributes legacy per-session rollups
+/// (`sessions/**/updates.jsonl`), agent-host per-session usage snapshots
+/// (`agent-host/sessions/**/usage.json`), and per-inference token breakdowns
+/// (`logs/unified.jsonl`). The original root is always registered for both
+/// `updates.jsonl` and `usage.json` — `extraScanPaths` rows are recursive
+/// roots, so arbitrary nested layouts keep matching — while sibling
+/// `<home>/logs/unified.jsonl` and `<home>/agent-host/sessions` tasks are
+/// derived via [`grok_home_from_scan_root`].
 ///
 /// Running every Grok root — the resolved primary home and each
 /// `scanner.extraScanPaths.grok` entry — through this helper keeps alternate
-/// roots on the same dual-source discovery as the primary home.
-fn push_grok_dual_source_scan_tasks(
+/// roots on the same multi-source discovery as the primary home.
+fn push_grok_scan_tasks(
     tasks: &mut Vec<(ClientId, String, &'static str)>,
     seen: &mut HashSet<(ClientId, PathBuf)>,
     root: &Path,
+    known_home: Option<&Path>,
 ) {
-    push_unique_scan_task(tasks, seen, ClientId::Grok, root);
-    let grok_home = grok_home_from_scan_root(root);
+    push_unique_scan_task_with_pattern(
+        tasks,
+        seen,
+        ClientId::Grok,
+        root,
+        "updates.jsonl|usage.json",
+    );
+    let grok_home = known_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| grok_home_from_scan_root(root));
+    let root_is_legacy_sessions_dir = known_home.is_some()
+        || (root.parent() == Some(grok_home.as_path())
+            && root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("sessions")));
+    if root_is_legacy_sessions_dir {
+        push_unique_scan_task_with_pattern(
+            tasks,
+            seen,
+            ClientId::Grok,
+            grok_home.join("agent-host").join("sessions"),
+            "usage.json",
+        );
+    }
     push_unique_scan_task_with_pattern(
         tasks,
         seen,
@@ -2820,9 +2861,15 @@ fn scan_all_clients_with_env_strategy_inner(
                 .data()
                 .resolve_path_with_env_strategy(home_dir, use_env_roots),
         );
-        // The resolved path is `<home>/sessions`; `push_grok_dual_source_scan_tasks`
-        // keeps it registered for `updates.jsonl` and derives `logs/unified.jsonl`.
-        push_grok_dual_source_scan_tasks(&mut tasks, &mut seen_scan_roots, &grok_sessions);
+        // The resolved path is `<home>/sessions`; pass its parent explicitly so
+        // a custom `GROK_HOME` named `agent-host` or `sessions` is never
+        // misclassified by the fallback path heuristic.
+        push_grok_scan_tasks(
+            &mut tasks,
+            &mut seen_scan_roots,
+            &grok_sessions,
+            grok_sessions.parent(),
+        );
     }
 
     for (client_id, path) in extra_scan_paths_for(scanner_settings, &enabled_with_lookups) {
@@ -2845,7 +2892,7 @@ fn scan_all_clients_with_env_strategy_inner(
         } else if client_id == ClientId::Bb {
             bb_roots.push(path);
         } else if client_id == ClientId::Grok {
-            push_grok_dual_source_scan_tasks(&mut tasks, &mut seen_scan_roots, &path);
+            push_grok_scan_tasks(&mut tasks, &mut seen_scan_roots, &path, None);
         } else if client_id == ClientId::Senpi {
             let user_state_dir = senpi_user_state_dir(home_dir);
             for child_root in discover_senpi_omo_children_roots(&path, user_state_dir.as_deref()) {
@@ -2991,11 +3038,7 @@ fn scan_all_clients_with_env_strategy_inner(
             } else if client_id == ClientId::Bb {
                 bb_roots.push(PathBuf::from(path));
             } else if client_id == ClientId::Grok {
-                push_grok_dual_source_scan_tasks(
-                    &mut tasks,
-                    &mut seen_scan_roots,
-                    &PathBuf::from(path),
-                );
+                push_grok_scan_tasks(&mut tasks, &mut seen_scan_roots, &PathBuf::from(path), None);
             } else {
                 if client_id == ClientId::OpenClaw {
                     openclaw_agent_roots.push(PathBuf::from(&path));
@@ -5515,6 +5558,110 @@ mod tests {
         );
         assert!(files.iter().any(|p| p.ends_with("updates.jsonl")));
         assert!(files.iter().any(|p| p.ends_with("unified.jsonl")));
+    }
+
+    #[test]
+    #[serial]
+    fn test_grok_default_and_extra_scan_paths_discover_agent_host_usage() {
+        let mut env = EnvGuard::capture(&["GROK_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("GROK_HOME");
+        env.remove("TOKSCALE_EXTRA_DIRS");
+
+        // Default home discovers agent-host usage.json even when ~/.grok/sessions is absent.
+        let home = TempDir::new().unwrap();
+        fs::create_dir_all(home.path().join(".grok/agent-host/sessions/sess-default")).unwrap();
+        File::create(
+            home.path()
+                .join(".grok/agent-host/sessions/sess-default/usage.json"),
+        )
+        .unwrap();
+        fs::create_dir_all(home.path().join(".grok/logs")).unwrap();
+        File::create(home.path().join(".grok/logs/unified.jsonl")).unwrap();
+
+        let default_files = scan_all_clients_with_scanner_settings(
+            home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        let default_grok = default_files.get(ClientId::Grok);
+        assert_eq!(default_grok.len(), 2, "{default_grok:?}");
+        assert!(default_grok.iter().any(|p| p.ends_with("usage.json")));
+        assert!(default_grok.iter().any(|p| p.ends_with("unified.jsonl")));
+
+        // extraScanPaths pointing at a single agent-host session discovers its usage.json and
+        // sibling logs/unified.jsonl without pulling in other sessions; pointing at alt_home
+        // discovers all sessions.
+        let alt_home = TempDir::new().unwrap();
+        let target = alt_home.path().join("agent-host/sessions/sess-target");
+        let sibling = alt_home.path().join("agent-host/sessions/sess-sibling");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        File::create(target.join("usage.json")).unwrap();
+        File::create(sibling.join("usage.json")).unwrap();
+        fs::create_dir_all(alt_home.path().join("logs")).unwrap();
+        File::create(alt_home.path().join("logs/unified.jsonl")).unwrap();
+
+        let empty_home = TempDir::new().unwrap();
+        let scoped: ScannerSettings =
+            serde_json::from_value(serde_json::json!({"extraScanPaths": {"grok": [target]}}))
+                .unwrap();
+        let scoped_result = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &scoped,
+        );
+        let scoped_grok = scoped_result.get(ClientId::Grok);
+        assert_eq!(scoped_grok.len(), 2, "{scoped_grok:?}");
+        assert!(scoped_grok
+            .iter()
+            .any(|p| p.ends_with("sess-target/usage.json")));
+        assert!(scoped_grok.iter().any(|p| p.ends_with("unified.jsonl")));
+
+        let full: ScannerSettings = serde_json::from_value(
+            serde_json::json!({"extraScanPaths": {"grok": [alt_home.path()]}}),
+        )
+        .unwrap();
+        let full_result = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &full,
+        );
+        let full_grok = full_result.get(ClientId::Grok);
+        assert_eq!(
+            full_grok
+                .iter()
+                .filter(|p| p.ends_with("usage.json"))
+                .count(),
+            2,
+            "{full_grok:?}"
+        );
+        assert!(full_grok.iter().any(|p| p.ends_with("unified.jsonl")));
+
+        // Custom GROK_HOME whose basename is literally `agent-host` must still
+        // resolve its own agent-host/sessions and logs/unified.jsonl.
+        let custom_parent = TempDir::new().unwrap();
+        let custom_home = custom_parent.path().join("agent-host");
+        fs::create_dir_all(custom_home.join("agent-host/sessions/sess-custom")).unwrap();
+        File::create(custom_home.join("agent-host/sessions/sess-custom/usage.json")).unwrap();
+        fs::create_dir_all(custom_home.join("logs")).unwrap();
+        File::create(custom_home.join("logs/unified.jsonl")).unwrap();
+        env.set("GROK_HOME", custom_home.to_str().unwrap());
+
+        let custom_result = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        let custom_grok = custom_result.get(ClientId::Grok);
+        assert_eq!(custom_grok.len(), 2, "{custom_grok:?}");
+        assert!(custom_grok
+            .iter()
+            .any(|p| p.ends_with("sess-custom/usage.json")));
+        assert!(custom_grok.iter().any(|p| p.ends_with("unified.jsonl")));
     }
 
     fn setup_mock_jcode_dir(base: &std::path::Path) {
