@@ -4112,6 +4112,56 @@ fn test_factory_cloud_local_reports_ignore_unverified_sidecar() {
 }
 
 #[test]
+fn test_factory_cloud_diagnostics_ignore_unverified_sidecar() {
+    let home = TempDir::new().unwrap();
+    let cache = sandbox_config_dir(home.path()).join("factory-cloud-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let counts = run(&["clients", "--json", "--no-spinner"]);
+    let factory = counts["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "factory-cloud")
+        .unwrap();
+    assert_eq!(factory["messageCount"], 1);
+
+    let explain = run(&["pricing", "explain", "--json", "--no-spinner"]);
+    let models: Vec<_> = explain
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["client"] == "factory-cloud")
+        .map(|row| row["rawModelId"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["claude-sonnet-4-5"]);
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
+}
+
+#[test]
 fn test_monthly_json_offline_without_pricing_cache_still_succeeds() {
     let tmp = create_temp_fixture_dir_without_pricing_cache();
     let output = offline_cmd_with_home(tmp.path())

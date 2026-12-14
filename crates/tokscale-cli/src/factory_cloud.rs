@@ -181,13 +181,26 @@ pub(crate) struct SyncInputs {
     user_auth: Option<crate::factory_auth::AuthV2>,
 }
 
+fn load_current_user_auth() -> Option<crate::factory_auth::AuthV2> {
+    crate::factory_auth::factory_home_dir()
+        .and_then(|home| crate::factory_auth::load_current_auth_v2(&home))
+}
+
+/// Read the current local scope without a token refresh, cache write, or sync.
+pub(crate) fn verified_local_subscription_identity() -> Option<String> {
+    verified_subscription_identity(load_current_user_auth().as_ref())
+}
+
+fn verified_subscription_identity(auth: Option<&crate::factory_auth::AuthV2>) -> Option<String> {
+    auth.filter(|auth| auth.token_matches_active_organization())
+        .and_then(session_identity)
+}
+
 impl SyncInputs {
     pub(crate) fn load() -> Self {
-        let user_auth = crate::factory_auth::factory_home_dir()
-            .and_then(|home| crate::factory_auth::load_current_auth_v2(&home));
         Self {
+            user_auth: load_current_user_auth(),
             analytics: load_credentials().map(|(credentials, _)| credentials),
-            user_auth,
         }
     }
 
@@ -196,10 +209,7 @@ impl SyncInputs {
     }
 
     pub(crate) fn verified_subscription_identity(&self) -> Option<String> {
-        self.user_auth
-            .as_ref()
-            .filter(|auth| auth.token_matches_active_organization())
-            .and_then(session_identity)
+        verified_subscription_identity(self.user_auth.as_ref())
     }
 
     pub(crate) fn has_reportable_usage_cache(&self) -> bool {

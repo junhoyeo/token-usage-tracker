@@ -7761,14 +7761,24 @@ async fn get_time_metrics_report_in_scope(
 }
 
 /// Version of [`generate_graph`] that retains cost provenance.
+/// Factory subscription requires an explicitly verified session.
 pub async fn generate_graph_v2(options: ReportOptions) -> Result<GraphResultV2, String> {
+    generate_graph_v2_with_factory_session(options, None).await
+}
+
+/// Build a graph using the caller's verified Droid session, never the sidecar.
+#[doc(hidden)]
+pub async fn generate_graph_v2_with_factory_session(
+    options: ReportOptions,
+    verified_factory_session: Option<&str>,
+) -> Result<GraphResultV2, String> {
     let pricing = pricing::PricingService::get_or_init().await?;
     generate_graph_with_loaded_pricing(
         options,
         Some(&pricing),
         GraphPricingRequirement::Lenient,
         None,
-        FactorySubscriptionScope::LocalSidecar,
+        FactorySubscriptionScope::Verified(verified_factory_session),
     )
     .await
 }
@@ -7829,15 +7839,13 @@ async fn generate_local_graph_report_v2_in_scope(
     .await
 }
 
-/// Local graph built from source messages only: exactly what submission reads.
+/// Local graph of the source rows an unscoped submission can read.
 ///
-/// Identical to [`generate_local_graph_report_v2`] — same optional pricing, same
-/// lenient pricing rules — except that it never merges the local recovery
-/// overlay (`recovered-usage-v1.json`). That overlay is local-only and
-/// `tokscale submit` never sends it, so any caller that asks "does this machine
-/// already report this usage?" must not see it. Treating a recovery-only day as
-/// already reported drops the imported row for it while submission never
-/// uploads that day either, and the usage disappears (#1364).
+/// Uses the optional pricing of [`generate_local_graph_report_v2`], but does
+/// not admit Factory subscription rows without a verified session or merge the
+/// local recovery overlay (`recovered-usage-v1.json`). Those rows cannot prove
+/// local overlap for an import; dropping them on that basis loses history
+/// that the local scan does not send (#1364).
 /// Version of [`generate_source_graph_report`] that retains cost provenance.
 pub async fn generate_source_graph_report_v2(
     options: ReportOptions,
@@ -7848,7 +7856,7 @@ pub async fn generate_source_graph_report_v2(
         pricing.as_deref(),
         GraphPricingRequirement::LenientSourceOnly,
         None,
-        FactorySubscriptionScope::LocalSidecar,
+        FactorySubscriptionScope::Verified(None),
     )
     .await
 }
@@ -8412,6 +8420,8 @@ fn parse_local_unified_messages_deferred_resolved(
     Ok((filter_unified_messages(messages, &options), pending_save))
 }
 
+/// A local client scan without a verified subscription scope; Factory
+/// analytics remain independent of the subscription lane.
 pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages, String> {
     let start = Instant::now();
 
@@ -9734,7 +9744,12 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let factory_cloud_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::FactoryCloud)
         .par_iter()
-        .flat_map(|path| sessions::factory_cloud::parse_factory_cloud_file(path))
+        .flat_map(|path| {
+            sessions::factory_cloud::parse_factory_cloud_file_with_scope(
+                path,
+                FactorySubscriptionScope::Verified(None),
+            )
+        })
         .collect();
     let mut factory_cloud_seen: HashSet<String> = HashSet::new();
     let factory_cloud_msgs: Vec<ParsedMessage> = factory_cloud_msgs_raw
@@ -10030,6 +10045,25 @@ pub async fn parse_local_unified_messages_with_pricing(
         pricing,
         SourceCachePolicy::Persistent,
     )
+}
+
+/// Parse pricing explanations without treating a Factory sidecar as authority.
+#[doc(hidden)]
+pub async fn parse_local_unified_messages_for_pricing_diagnostics(
+    options: LocalParseOptions,
+    pricing: Option<&pricing::PricingService>,
+) -> Result<Vec<UnifiedMessage>, String> {
+    let (home_dir, clients) = resolve_local_parse_request(&options)?;
+    let (messages, _) = parse_all_messages_with_coverage(
+        &home_dir,
+        &clients,
+        pricing,
+        options.use_env_roots,
+        &options.scanner_settings,
+        SourceCachePolicy::Persistent,
+        FactorySubscriptionScope::Verified(None),
+    );
+    Ok(filter_unified_messages(messages, &options))
 }
 
 /// Parse local messages without reading or writing the persistent source cache.
@@ -29176,6 +29210,10 @@ mod tests {
         // the cache, but cannot authorize those rows for public submission.
         assert_eq!(submit(None), vec![submitted_analytics.clone()]);
         assert_eq!(local_graph(None), vec![submitted_analytics.clone()]);
+        assert_eq!(
+            scoped_graph(GraphPricingRequirement::LenientSourceOnly, None),
+            vec![submitted_analytics.clone()],
+        );
         // An org/account switch followed by a failed sync leaves both files
         // untouched. The in-memory identity, not that sidecar, wins.
         for other in ["user:test-user:org:org-2", "user:another-user:org:org-1"] {

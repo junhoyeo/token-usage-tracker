@@ -4325,13 +4325,15 @@ fn run_pricing_lookup(
             )
         });
         let messages = Runtime::new()?
-            .block_on(tokscale_core::parse_local_unified_messages_with_pricing(
-                tokscale_core::LocalParseOptions {
-                    use_env_roots: true,
-                    ..Default::default()
-                },
-                Some(&svc),
-            ))
+            .block_on(
+                tokscale_core::parse_local_unified_messages_for_pricing_diagnostics(
+                    tokscale_core::LocalParseOptions {
+                        use_env_roots: true,
+                        ..Default::default()
+                    },
+                    Some(&svc),
+                ),
+            )
             .map_err(anyhow::Error::msg)?;
         let explanations: Vec<_> = messages
             .iter()
@@ -7150,7 +7152,8 @@ fn drop_locally_scanned_usage(
     // "does `tokscale submit` already report this row?", and submission reads
     // source messages alone. The local recovery overlay is never submitted, so
     // counting it as coverage would drop an imported row that nothing else ever
-    // uploads (#1364).
+    // uploads (#1364). This scan does not verify Factory subscription scope,
+    // so a subscription cache alone cannot establish overlap either.
     let rt = tokio::runtime::Runtime::new()?;
     let local = rt
         .block_on(generate_source_graph_report_v2(ReportOptions {
@@ -7187,7 +7190,12 @@ fn drop_overlapping_rows(
     for day in graph.contributions.iter_mut() {
         let before = day.clients.len();
         day.clients.retain(|c| {
-            let overlaps = scanned.contains(&(day.date.as_str(), c.client.as_str()));
+            // Independently valid Factory Analytics on the same day does not
+            // prove that this machine submits the imported subscription row.
+            let factory_subscription = c.client == "factory-cloud"
+                && c.model_id == tokscale_core::sessions::factory_cloud::SUBSCRIPTION_MODEL;
+            let overlaps =
+                !factory_subscription && scanned.contains(&(day.date.as_str(), c.client.as_str()));
             if overlaps
                 && !dropped
                     .iter()
@@ -11055,6 +11063,39 @@ mod tests {
         assert_eq!(only_claude.contributions.len(), 1);
         assert_eq!(only_claude.meta.date_range_start, "2026-05-02");
         assert_eq!(only_claude.summary.total_tokens, 70);
+    }
+
+    #[test]
+    fn import_overlap_does_not_use_factory_analytics_to_drop_subscription() {
+        use tokscale_core::sessions::factory_cloud::{CLIENT_ID, SUBSCRIPTION_MODEL};
+
+        let date = "2026-05-01";
+        let local = graph_result_with_contributions(vec![daily_contribution(
+            date,
+            12,
+            0.5,
+            CLIENT_ID,
+            "claude-sonnet-4-5",
+        )]);
+        let subscription =
+            client_contribution(CLIENT_ID, SUBSCRIPTION_MODEL, CLIENT_ID, 90, 0.0, 1);
+        let analytics = client_contribution(CLIENT_ID, "gpt-5.5", "openai", 40, 0.5, 1);
+        let mut imported = graph_result_with_contributions(vec![day_with_clients(
+            date,
+            130,
+            vec![subscription, analytics],
+        )]);
+
+        assert_eq!(
+            drop_overlapping_rows(&mut imported, &local),
+            vec![(date.to_string(), CLIENT_ID.to_string())],
+        );
+        assert_eq!(imported.summary.total_tokens, 90);
+        assert_eq!(imported.contributions[0].clients.len(), 1);
+        assert_eq!(
+            imported.contributions[0].clients[0].model_id,
+            SUBSCRIPTION_MODEL
+        );
     }
 
     /// F1: tokenless-cost exclusion can empty every client of a day. The
