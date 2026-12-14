@@ -1961,12 +1961,19 @@ pub fn enable_codex_usage_debug() {
     CODEX_USAGE_DEBUG.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Bounded local path examples per reason, --debug only. Two keeps the
+/// stderr diagnostic readable while still pointing at real files to inspect.
+const CODEX_USAGE_GAP_EXAMPLES: usize = 2;
+
 #[derive(Default)]
 struct CodexUsageGaps {
     missing: usize,
     no_event: usize,
     event_without_supported_usage: usize,
     could_not_reinspect: usize,
+    no_event_examples: Vec<PathBuf>,
+    event_without_supported_usage_examples: Vec<PathBuf>,
+    could_not_reinspect_examples: Vec<PathBuf>,
 }
 
 impl CodexUsageGaps {
@@ -1978,14 +1985,63 @@ impl CodexUsageGaps {
         // This runs only for flagged files on request. Cached and cold scans
         // get the same diagnostic without reparsing normal files or changing cache data.
         let parsed = sessions::codex::parse_codex_file_incremental(path, 0, Default::default());
-        if !parsed.is_missing_usage() {
-            self.could_not_reinspect += 1;
+        let (count, examples) = if !parsed.is_missing_usage() {
+            (
+                &mut self.could_not_reinspect,
+                &mut self.could_not_reinspect_examples,
+            )
         } else if parsed.state.saw_own_usage_event {
-            self.event_without_supported_usage += 1;
+            (
+                &mut self.event_without_supported_usage,
+                &mut self.event_without_supported_usage_examples,
+            )
         } else {
-            self.no_event += 1;
+            (&mut self.no_event, &mut self.no_event_examples)
+        };
+        *count += 1;
+        if examples.len() < CODEX_USAGE_GAP_EXAMPLES {
+            examples.push(path.to_path_buf());
         }
     }
+}
+
+/// --debug detail lines for the Codex missing-usage warning: per reason, the
+/// recorded count plus up to two sorted, escaped local paths. Counts stay on
+/// the shared line; files are never named without --debug.
+fn codex_usage_gap_debug_lines(gaps: &CodexUsageGaps) -> Vec<String> {
+    [
+        (
+            gaps.no_event,
+            &gaps.no_event_examples,
+            "without a recognized usage event",
+        ),
+        (
+            gaps.event_without_supported_usage,
+            &gaps.event_without_supported_usage_examples,
+            "with a usage event but no supported counters",
+        ),
+        (
+            gaps.could_not_reinspect,
+            &gaps.could_not_reinspect_examples,
+            "that could not be confirmed on reinspection",
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, examples, _)| !examples.is_empty())
+    .map(|(count, examples, reason)| {
+        let mut shown = examples.clone();
+        shown.sort();
+        let listed = shown
+            .iter()
+            .map(|path| format!("{path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Codex missing usage files {reason}, example{} of {count}: {listed}.",
+            if count == 1 { "" } else { "s" },
+        )
+    })
+    .collect()
 }
 
 fn emit_codex_scan_warnings(
@@ -2001,6 +2057,7 @@ fn emit_codex_scan_warnings(
                 "Codex missing usage: {} without a recognized usage event, {} with a usage event but no supported counters, {} could not be confirmed on reinspection.",
                 gaps.no_event, gaps.event_without_supported_usage, gaps.could_not_reinspect,
             ));
+            warnings.extend(codex_usage_gap_debug_lines(&gaps));
         }
     }
     if let Some(warning) = codex_archive_failure_warning(archive_failures) {
@@ -33625,6 +33682,106 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Focused synthetic regression for the #1500 --debug gap samples: reason
+    /// labels stay the observable three, counts are preserved, and at most
+    /// two sorted escaped paths are named per reason.
+    mod codex_usage_gap_examples {
+        use super::super::{
+            codex_usage_gap_debug_lines, CodexUsageGaps, CODEX_USAGE_DEBUG,
+            CODEX_USAGE_GAP_EXAMPLES,
+        };
+        use super::*;
+
+        struct DebugGuard;
+        impl DebugGuard {
+            fn on() -> Self {
+                super::super::enable_codex_usage_debug();
+                Self
+            }
+        }
+        impl Drop for DebugGuard {
+            fn drop(&mut self) {
+                CODEX_USAGE_DEBUG.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        /// A rollout with own activity and no usage event at all.
+        fn write_no_event_rollout(home: &Path, id: &str) -> PathBuf {
+            let dir = home.join(".codex/sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                concat!(
+                    r#"{"timestamp":"2026-01-02T12:00:00Z","type":"session_meta","payload":{"id":"session_meta_id","#,
+                    r#""source":"chat","cwd":"/work"}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-01-02T12:00:01Z","type":"event_msg","payload":{"type":"agent_message"}}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+            path
+        }
+
+        #[test]
+        #[serial]
+        fn debug_lines_preserve_reason_counts_and_bound_examples() {
+            let _debug = DebugGuard::on();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut gaps = CodexUsageGaps::default();
+            let mut no_event_paths = Vec::new();
+            for id in ["a", "b", "c", "d"] {
+                let path = write_no_event_rollout(home.path(), id);
+                gaps.record(&path);
+                no_event_paths.push(path);
+            }
+            // A file that stops existing after being flagged cannot be
+            // confirmed on reinspection.
+            let gone = home.path().join(".codex/sessions/gone.jsonl");
+            gaps.record(&gone);
+
+            assert_eq!(gaps.missing, 5);
+            assert_eq!(gaps.no_event, 4);
+            assert_eq!(gaps.event_without_supported_usage, 0);
+            assert_eq!(gaps.could_not_reinspect, 1);
+            assert_eq!(gaps.no_event_examples.len(), CODEX_USAGE_GAP_EXAMPLES);
+
+            let lines = codex_usage_gap_debug_lines(&gaps);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(
+                lines[0],
+                format!(
+                    "Codex missing usage files without a recognized usage event, examples of {}: {:?}, {:?}.",
+                    gaps.no_event, no_event_paths[0], no_event_paths[1]
+                )
+            );
+            assert_eq!(
+                lines[1],
+                format!(
+                    "Codex missing usage files that could not be confirmed on reinspection, example of 1: {gone:?}."
+                )
+            );
+            // Boundedness: the third and fourth flagged files stay unnamed.
+            assert!(!lines[0].contains("c.jsonl") && !lines[0].contains("d.jsonl"));
+        }
+
+        #[test]
+        #[serial]
+        fn without_debug_no_reason_or_examples_are_recorded() {
+            let home = tempfile::TempDir::new().unwrap();
+            let mut gaps = CodexUsageGaps::default();
+            for id in ["a", "b"] {
+                let path = write_no_event_rollout(home.path(), id);
+                gaps.record(&path);
+            }
+            assert_eq!(gaps.missing, 2);
+            assert_eq!(gaps.no_event, 0);
+            assert!(gaps.no_event_examples.is_empty());
+            assert!(codex_usage_gap_debug_lines(&gaps).is_empty());
         }
     }
 }
