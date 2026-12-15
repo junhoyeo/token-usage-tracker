@@ -2407,7 +2407,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v5 retains structured turns billed in credits even without text.
         // v6 uses the context window reported by structured turn summaries.
         // v7 refreshes structured turns whose context samples match the request count.
-        ClientId::Kiro => 7,
+        // v8 invalidates TUI aggregates built before SQLite snapshot context recovery.
+        ClientId::Kiro => 8,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -8258,7 +8259,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
         assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 7);
+        assert_eq!(parser_version(ClientId::Kiro), 8);
     }
 
     #[test]

@@ -12,7 +12,8 @@
 //! Real token counts take precedence when available. The hybrid estimate counts
 //! the turn's new user prompt and tool results as fresh input. It estimates cache
 //! read as total context minus fresh input, clamped at zero. CLI session files
-//! and SQLite use the final context percentage for this estimate. Structured
+//! use the final context percentage, and SQLite uses each history request's
+//! percentage, falling back to its matching snapshot entry. Structured
 //! turns use their reported context window when available and sum the context
 //! samples when their count matches the distinct request IDs and any reported
 //! call count. Otherwise the structured estimate uses the last context sample.
@@ -1578,6 +1579,7 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         // conversation (skipped zero-token turns are not "emitted").
         let credit_sum = parsed.credit_sum();
 
+        let snapshot_context = parsed.snapshot_context_usage();
         let history = parsed.history.unwrap_or_default();
         let mut first_emitted_index: Option<usize> = None;
         for (index, turn) in history.into_iter().enumerate() {
@@ -1609,7 +1611,10 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
                 .request_count
                 .or_else(|| nested.and_then(|u| u.request_count));
 
-            let ctx_pct = meta.context_usage_percentage.unwrap_or(0.0);
+            let ctx_pct = meta
+                .context_usage_percentage
+                .or_else(|| snapshot_context.get(&index).copied())
+                .unwrap_or(0.0);
             let response_size = meta.response_size.unwrap_or(0);
 
             // Hybrid content/metadata estimation (task 8), used ONLY when no
@@ -1824,6 +1829,7 @@ struct KiroDbAssistantToolUse {
 #[derive(Debug, Deserialize)]
 struct KiroDbUserTurnMetadata {
     usage_info: Option<Vec<KiroDbUsageInfo>>,
+    requests: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1834,6 +1840,8 @@ struct KiroDbUsageInfo {
 
 #[derive(Debug, Deserialize)]
 struct KiroDbRequestMetadata {
+    request_id: Option<Value>,
+    message_id: Option<Value>,
     context_usage_percentage: Option<f64>,
     response_size: Option<usize>,
     // Byte length of the turn's user prompt text. Persisted by Kiro's Auto
@@ -1964,6 +1972,84 @@ impl KiroDbTurn {
 }
 
 impl KiroDbConversation {
+    fn snapshot_context_usage(&self) -> HashMap<usize, f64> {
+        let (Some(history), Some(requests)) = (
+            self.history.as_ref(),
+            self.user_turn_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.requests.as_ref())
+                .and_then(Value::as_array),
+        ) else {
+            return HashMap::new();
+        };
+
+        // The snapshot can repeat requests already counted in history. Use it
+        // only for a missing reading on a history row with both IDs matching
+        // and unambiguous on each side.
+        let mut snapshot = HashMap::new();
+        let mut snapshot_message_counts = HashMap::new();
+        for request in requests {
+            if let Some(id) = request.get("message_id").and_then(kiro_db_id) {
+                *snapshot_message_counts.entry(id).or_insert(0) += 1;
+            }
+            if let Some(id) = request.get("request_id").and_then(kiro_db_id) {
+                snapshot
+                    .entry(id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(request));
+            }
+        }
+        if snapshot.is_empty() {
+            return HashMap::new();
+        }
+
+        // Discard repeated request IDs on either side, even if only one of
+        // the duplicate entries contains a percentage or matching message ID.
+        let mut matches = HashMap::new();
+        let mut history_message_counts = HashMap::new();
+        for (index, turn) in history.iter().enumerate() {
+            let Some(meta) = turn.request_metadata.as_ref() else {
+                continue;
+            };
+            if let Some(id) = meta
+                .message_id
+                .as_ref()
+                .and_then(kiro_db_id)
+                .filter(|id| snapshot_message_counts.contains_key(id))
+            {
+                *history_message_counts.entry(id).or_insert(0) += 1;
+            }
+            let Some(id) = meta.request_id.as_ref().and_then(kiro_db_id) else {
+                continue;
+            };
+            if let Some(request) = snapshot.get(id).copied().flatten() {
+                matches
+                    .entry(id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some((index, meta, request)));
+            }
+        }
+
+        matches
+            .into_values()
+            .flatten()
+            .filter_map(|(index, meta, request)| {
+                let message_id = meta.message_id.as_ref().and_then(kiro_db_id)?;
+                if meta.context_usage_percentage.is_some()
+                    || request.get("message_id").and_then(kiro_db_id) != Some(message_id)
+                    || snapshot_message_counts.get(message_id) != Some(&1)
+                    || history_message_counts.get(message_id) != Some(&1)
+                {
+                    return None;
+                }
+                let percentage = request.get("context_usage_percentage")?.as_f64()?;
+                (0.0..=100.0)
+                    .contains(&percentage)
+                    .then_some((index, percentage))
+            })
+            .collect()
+    }
+
     /// Sum of `value` across `user_turn_metadata.usage_info` entries whose
     /// `unit == "credit"`. Returns `0.0` when the metadata or array is absent.
     /// This credit total drives provider-reported cost in task 9.
@@ -1980,6 +2066,10 @@ impl KiroDbConversation {
             })
             .unwrap_or(0.0)
     }
+}
+
+fn kiro_db_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -4178,6 +4268,201 @@ not valid json at all
         }
         drop(conn);
         parse_kiro_sqlite(&db_path)
+    }
+
+    #[test]
+    fn test_kiro_sqlite_recovers_missing_context_from_matching_request() {
+        // Counter projection of the three requests in LoongSuite Pilot's
+        // round3_conv_raw.json capture. The snapshot contains only the first two.
+        let mut conversation = serde_json::json!({
+            "model_info": { "model_id": "auto", "context_window_tokens": 1_000_000 },
+            "history": [
+                { "request_metadata": { "request_id": "r1", "message_id": "m1",
+                    "context_usage_percentage": 0.7571, "user_prompt_length": 331, "response_size": 77 } },
+                { "request_metadata": { "request_id": "r2", "message_id": "m2",
+                    "context_usage_percentage": 0.7695, "response_size": 97 } },
+                { "request_metadata": { "request_id": "r3", "message_id": "m3",
+                    "context_usage_percentage": 0.77570003, "response_size": 110 } }
+            ],
+            "user_turn_metadata": {
+                "usage_info": [{ "value": 0.07503451542288557, "unit": "credit" }],
+                "requests": [
+                    { "request_id": "r1", "message_id": "m1", "context_usage_percentage": 0.7571 },
+                    { "request_id": "r2", "message_id": "m2", "context_usage_percentage": 0.7695 }
+                ]
+            }
+        });
+        for case in ["complete history", "missing second reading"] {
+            if case == "missing second reading" {
+                conversation["history"][1]["request_metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("context_usage_percentage");
+            }
+            let messages = parse_kiro_sqlite_rows(&[("/tmp", "round3", &conversation.to_string())]);
+            let prompt_tokens: Vec<_> = messages
+                .iter()
+                .map(|message| message.tokens.input + message.tokens.cache_read)
+                .collect();
+            assert_eq!(prompt_tokens, [7_571, 7_695, 7_757], "{case}");
+            assert_eq!(prompt_tokens.iter().sum::<i64>(), 23_023, "{case}");
+            assert_eq!(
+                messages.iter().map(|m| m.message_count).sum::<i32>(),
+                3,
+                "{case}"
+            );
+            assert_cost_approx(
+                messages.iter().map(|m| m.cost).sum(),
+                0.003001380616915423,
+                case,
+            );
+        }
+    }
+
+    #[test]
+    fn test_kiro_sqlite_snapshot_does_not_replace_or_add_requests() {
+        use serde_json::json;
+
+        let request = json!({
+            "request_id": "r1", "message_id": "m1", "context_usage_percentage": 75
+        });
+        let conversation = json!({
+            "model_info": { "context_window_tokens": 1000 },
+            "history": [{ "request_metadata": {
+                "request_id": "r1", "message_id": "m1", "context_usage_percentage": null,
+                "input_tokens": null, "response_size": 40
+            } }],
+            "user_turn_metadata": { "requests": [request] }
+        });
+        let requests = "/user_turn_metadata/requests";
+        let meta = "/history/0/request_metadata";
+        let cases = [
+            (
+                "different message ID",
+                format!("{requests}/0/message_id"),
+                json!("m2"),
+                1,
+                0,
+            ),
+            (
+                "duplicate snapshot",
+                requests.into(),
+                json!([request, request]),
+                1,
+                0,
+            ),
+            ("malformed snapshot", requests.into(), json!({}), 1, 0),
+            (
+                "invalid percentage",
+                format!("{requests}/0/context_usage_percentage"),
+                json!(101),
+                1,
+                0,
+            ),
+            ("empty ID", format!("{meta}/request_id"), json!(""), 1, 0),
+            ("numeric ID", format!("{meta}/message_id"), json!(1), 1, 0),
+            (
+                "explicit zero",
+                format!("{meta}/context_usage_percentage"),
+                json!(0),
+                1,
+                0,
+            ),
+            (
+                "existing percentage",
+                format!("{meta}/context_usage_percentage"),
+                json!(10),
+                1,
+                100,
+            ),
+            (
+                "measured input",
+                format!("{meta}/input_tokens"),
+                json!(12),
+                1,
+                12,
+            ),
+            (
+                "duplicate history",
+                "/history".into(),
+                json!([
+                    conversation["history"][0],
+                    { "request_metadata": { "request_id": "r1", "message_id": "m2", "response_size": 40 } }
+                ]),
+                2,
+                0,
+            ),
+            (
+                "snapshot-only request",
+                requests.into(),
+                json!([
+                    request,
+                    { "request_id": "r2", "message_id": "m2", "context_usage_percentage": 80 }
+                ]),
+                1,
+                750,
+            ),
+        ];
+        for (case, path, replacement, expected_rows, expected_prompt_tokens) in cases {
+            let mut updated = conversation.clone();
+            *updated.pointer_mut(&path).unwrap() = replacement;
+            let messages = parse_kiro_sqlite_rows(&[("/tmp", "guard", &updated.to_string())]);
+            let prompt_tokens: i64 = messages
+                .iter()
+                .map(|message| message.tokens.input + message.tokens.cache_read)
+                .sum();
+            assert_eq!(messages.len(), expected_rows, "{case}");
+            assert_eq!(prompt_tokens, expected_prompt_tokens, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_kiro_sqlite_snapshot_rejects_duplicate_message_ids() {
+        use serde_json::json;
+
+        let history = json!([
+            { "request_metadata": { "request_id": "r1", "message_id": "m1",
+                "context_usage_percentage": 75, "response_size": 40 } },
+            { "request_metadata": { "request_id": "r2", "message_id": "m1",
+                "response_size": 40 } }
+        ]);
+        let requests = json!([
+            { "request_id": "r1", "message_id": "m1", "context_usage_percentage": 75 },
+            { "request_id": "r2", "message_id": "m1", "context_usage_percentage": 75 }
+        ]);
+        for (case, history, requests, expected) in [
+            (
+                "both sides",
+                history.clone(),
+                requests.clone(),
+                vec![750, 0],
+            ),
+            (
+                "history only",
+                history.clone(),
+                json!([requests[1]]),
+                vec![750, 0],
+            ),
+            (
+                "snapshot only",
+                json!([history[1]]),
+                requests.clone(),
+                vec![0],
+            ),
+        ] {
+            let conversation = json!({
+                "model_info": { "context_window_tokens": 1000 },
+                "history": history,
+                "user_turn_metadata": { "requests": requests }
+            });
+            let messages =
+                parse_kiro_sqlite_rows(&[("/tmp", "duplicate", &conversation.to_string())]);
+            let prompt_tokens: Vec<_> = messages
+                .iter()
+                .map(|message| message.tokens.input + message.tokens.cache_read)
+                .collect();
+            assert_eq!(prompt_tokens, expected, "{case}");
+        }
     }
 
     // Wrap a slice of request_metadata JSON objects into a conversations_v2
