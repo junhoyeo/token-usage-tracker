@@ -2815,14 +2815,18 @@ fn test_clients_json_lists_default_and_orca_opencode_databases() {
         .unwrap();
     let paths = opencode["additionalPaths"].as_array().unwrap();
     assert_eq!(paths.len(), 2);
-    for relative in [
-        ".local/share/opencode/opencode.db",
-        "Library/Application Support/orca/managed-data-accounts/opencode/test/data/opencode/opencode-stable.db",
-    ] {
-        assert!(paths.contains(&serde_json::json!({
-            "path": client_scan_path(home.path(), relative),
-            "exists": true,
-        })));
+    let actual: Vec<_> = paths
+        .iter()
+        .map(|row| {
+            assert_eq!(row["exists"], true);
+            fs::canonicalize(row["path"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    for fixture in [&primary, &orca] {
+        assert!(
+            actual.contains(&fs::canonicalize(fixture).unwrap()),
+            "{paths:?}"
+        );
     }
 }
 
