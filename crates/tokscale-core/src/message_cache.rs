@@ -9232,8 +9232,9 @@ mod tests {
     fn test_grok_inference_duration_parser_version_invalidates_v8_entries() {
         // A closed Grok log keeps its fingerprint forever, so only the version
         // bump discards v8 rows (shipped in 4.20.0) that carry no inference
-        // duration and still sit on the completion clock.
-        assert!(parser_version(ClientId::Grok) > 8);
+        // duration and still sit on the completion clock. Version 12 also
+        // persists the agent-host snapshot clock used when selecting a mirror.
+        assert_eq!(parser_version(ClientId::Grok), 12);
     }
 
     #[test]
