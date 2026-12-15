@@ -10623,6 +10623,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         copilot_context: None,
         claude_entry_uuid: Default::default(),
         codex_response_id: None,
+        grok_snapshot_updated_at: None,
         machine_label: None,
     }
 }
@@ -18083,6 +18084,29 @@ mod tests {
             source_home.path().join(".grok/agent-host/sessions/s2"),
             r#"{"sessionId":"s2","updatedAt":"2026-12-04T14:02:00Z","session":{"inputTokens":300,"outputTokens":30,"totalTokens":330,"modelCalls":3,"primaryModelId":"grok-4.7"},"turns":[{"turnId":"t1","endedAt":"2026-12-04T14:00:00Z","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"},{"turnId":"t2","endedAt":"2026-12-04T14:02:00Z","inputTokens":200,"outputTokens":20,"totalTokens":220,"modelCalls":2,"primaryModelId":"grok-4.7"}]}"#,
         );
+        // A newer mirror corrects the bill without changing usage or the turn clock.
+        for (root, updated_at, cost_ticks) in [
+            (
+                source_home.path().join(".grok"),
+                "2026-12-04T15:01:00Z",
+                5_000_000_000_i64,
+            ),
+            (
+                backup_root.path().to_path_buf(),
+                "2026-12-04T15:02:00Z",
+                2_000_000_000_i64,
+            ),
+        ] {
+            let json = serde_json::json!({
+                "sessionId": "s3",
+                "updatedAt": updated_at,
+                "turns": [{"turnId": "t1", "endedAt": "2026-12-04T15:00:00Z",
+                    "inputTokens": 100, "totalTokens": 100, "modelCalls": 1,
+                    "primaryModelId": "grok-4.7", "costUsdTicks": cost_ticks}],
+            });
+            write_usage(root.join("agent-host/sessions/s3"), &json.to_string());
+        }
+
         // Backups taken earlier: s1 while t1 was still running, s2 before t2's calls were
         // attributed to a turn (they sit in a session gap).
         write_usage(
@@ -18100,9 +18124,12 @@ mod tests {
             }))
             .unwrap();
         let assert_live_only = |msgs: &[sessions::UnifiedMessage]| {
-            assert_eq!(msgs.len(), 3, "{msgs:?}");
-            assert_eq!(msgs.iter().map(|m| m.tokens.total()).sum::<i64>(), 440);
-            assert_eq!(msgs.iter().map(|m| m.message_count).sum::<i32>(), 4);
+            assert_eq!(msgs.len(), 4, "{msgs:?}");
+            assert_eq!(msgs.iter().map(|m| m.tokens.total()).sum::<i64>(), 540);
+            assert_eq!(msgs.iter().map(|m| m.message_count).sum::<i32>(), 5);
+            let corrected = msgs.iter().find(|m| m.session_id == "s3").unwrap();
+            assert!(corrected.has_authoritative_cost());
+            assert!((corrected.cost - 0.2).abs() < 1e-12);
         };
         for _ in ["cold", "warm"] {
             let msgs = parse_all_messages_with_pricing_with_env_strategy(
@@ -18123,19 +18150,25 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(local.messages.len(), 3);
+        assert_eq!(local.messages.len(), 4);
         assert_eq!(
             local
                 .messages
                 .iter()
                 .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
                 .sum::<i64>(),
-            440
+            540
         );
         assert_eq!(
             local.messages.iter().map(|m| m.message_count).sum::<i32>(),
-            4
+            5
         );
+        let corrected = local
+            .messages
+            .iter()
+            .find(|m| m.session_id == "s3")
+            .unwrap();
+        assert!((corrected.cost - 0.2).abs() < 1e-12);
     }
 
     #[test]

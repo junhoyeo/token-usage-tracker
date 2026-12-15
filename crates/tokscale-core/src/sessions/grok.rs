@@ -1172,7 +1172,13 @@ pub fn parse_grok_agent_host_usage_file(path: &Path) -> Vec<UnifiedMessage> {
         }
     }
 
-    emitted.into_iter().map(|(msg, _)| msg).collect()
+    emitted
+        .into_iter()
+        .map(|(mut msg, _)| {
+            msg.grok_snapshot_updated_at = explicit_updated_at;
+            msg
+        })
+        .collect()
 }
 
 fn append_agent_host_session_gap(
@@ -1219,12 +1225,9 @@ fn append_agent_host_session_gap(
     // present (so trailing turns written after the last recorded turn keep their
     // completion clock for unified-log deduplication), falling back to the
     // latest turn timestamp when only file mtime is available.
-    let timestamp = match (explicit_updated_at, latest_turn_ts) {
-        (Some(updated), Some(latest)) => updated.max(latest),
-        (Some(updated), None) => updated,
-        (None, Some(latest)) => latest,
-        (None, None) => metadata.timestamp,
-    };
+    let timestamp = explicit_updated_at
+        .or(latest_turn_ts)
+        .unwrap_or(metadata.timestamp);
     let model_id = agent_host_fallback_model(session, metadata.model_id.as_deref())
         .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
     let gap_usage = GrokUsage {
@@ -2398,11 +2401,11 @@ fn transfer_reported_cost_fill_missing(
 /// `turn-started` key, and a remainder later attributed to turns has a
 /// `session-gap` key. Row-level dedup cannot pair those with the live rows,
 /// so the older copy is dropped as a whole. Usage only grows, so the copy with
-/// the larger token total is newer; ties prefer per-turn rows over session
-/// rollups, then the later clock, then the first file. Legacy and unified
+/// the larger token total is newer; ties use explicit snapshot observation
+/// time, then prefer per-turn rows, then the later row clock. Legacy and unified
 /// files are append-only, so their copies are left to row-level dedup.
 pub fn select_latest_agent_host_snapshots(files: Vec<Vec<UnifiedMessage>>) -> Vec<UnifiedMessage> {
-    type SnapshotRank = (i64, bool, bool, i64, i64);
+    type SnapshotRank = (i64, Option<i64>, bool, i64, i64);
     let snapshot = |messages: &[UnifiedMessage]| -> Option<(String, SnapshotRank)> {
         let first = messages.first()?;
         let single_session = messages.iter().all(|message| {
@@ -2411,11 +2414,12 @@ pub fn select_latest_agent_host_snapshots(files: Vec<Vec<UnifiedMessage>>) -> Ve
         if !single_session {
             return None;
         }
-        let total = messages.iter().map(|m| m.tokens.total()).sum::<i64>();
+        let total = messages
+            .iter()
+            .fold(0i64, |total, m| total.saturating_add(m.tokens.total()));
         let per_turn = !messages
             .iter()
             .any(|m| is_agent_host_session_rollup(m) || is_agent_host_session_gap(m));
-        let bounded = !messages.iter().any(is_agent_host_unbounded_rollup);
         let latest = messages.iter().map(|m| m.timestamp).max().unwrap_or(0);
         let calls = messages
             .iter()
@@ -2423,7 +2427,13 @@ pub fn select_latest_agent_host_snapshots(files: Vec<Vec<UnifiedMessage>>) -> Ve
             .sum::<i64>();
         Some((
             first.session_id.to_string(),
-            (total, per_turn, bounded, latest, calls),
+            (
+                total,
+                first.grok_snapshot_updated_at,
+                per_turn,
+                latest,
+                calls,
+            ),
         ))
     };
 
@@ -2531,6 +2541,12 @@ struct AgentHostUnit {
     tokens: TokenBreakdown,
     calls: usize,
     timestamp: i64,
+}
+
+impl AgentHostUnit {
+    fn rollup_cutoff(&self) -> Option<i64> {
+        (self.kind != AgentHostUnitKind::Turn && !self.unbounded_clock).then_some(self.timestamp)
+    }
 }
 
 fn build_agent_host_units(messages: &[UnifiedMessage]) -> Vec<AgentHostUnit> {
@@ -2696,6 +2712,12 @@ fn deduplicate_legacy_against_agent_host(
         let legacy_key = msg.dedup_key.clone().unwrap_or_default();
         for &unit_idx in unit_indices {
             let unit = &ah_units[unit_idx];
+            if unit
+                .rollup_cutoff()
+                .is_some_and(|max_ts| msg.timestamp > max_ts)
+            {
+                continue;
+            }
             let model_mismatch = agent_host_unit_model(messages, unit)
                 .is_some_and(|model| !models_compatible(model, &msg.model_id));
             let unit_key = messages[unit.rows[0]].dedup_key.clone().unwrap_or_default();
@@ -2744,7 +2766,7 @@ fn deduplicate_legacy_against_agent_host(
             continue;
         }
         let session_id = &messages[unit.rows[0]].session_id;
-        let max_ts = (!unit.unbounded_clock).then_some(unit.timestamp);
+        let max_ts = unit.rollup_cutoff();
         let mut legacy_rows = Vec::new();
         let mut legacy_tokens = TokenBreakdown::default();
         let mut legacy_calls = 0usize;
@@ -3143,7 +3165,7 @@ pub fn prefer_unified_log_messages_with_estimates(
                     continue;
                 }
                 let session_id = messages[unit.rows[0]].session_id.clone();
-                let max_start_ts = (!unit.unbounded_clock).then_some(unit.timestamp);
+                let max_start_ts = unit.rollup_cutoff();
                 let aggregate_key = aggregate_coverage_key(&session_id, &unit.tokens, unit.calls);
                 let exact_rows = claim_unified_turn(
                     unified_coverage.by_aggregate.get(&aggregate_key),
@@ -6608,6 +6630,53 @@ mod tests {
         assert!(
             (cost_of(&out, "grok-agent-host:s1:turn:t1:grok-4.5").unwrap() - 1.0).abs() < 1e-12
         );
+    }
+
+    #[test]
+    fn selector_keeps_later_exact_legacy_turn_beside_earlier_snapshot() {
+        let (_ah, usage) = write_agent_host_fixture(
+            "s-legacy-later",
+            r#"{"sessionId":"s-legacy-later","updatedAt":"2026-12-04T13:06:00Z","session":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"costUsdTicks":5000000000,"primaryModelId":"grok-4.7"},"turns":[]}"#,
+            None,
+            None,
+        );
+        let (_legacy, updates) = write_legacy_fixture_for_session(
+            "s-legacy-later",
+            r#"{"method":"session/update","params":{"sessionId":"s-legacy-later","update":{"sessionUpdate":"turn_completed","promptId":"later","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"costUsdTicks":3000000000}},"_meta":{"agentTimestampMs":1796389620000,"modelId":"grok-4.7"}}}"#,
+        );
+        let mut input = parse_grok_file(&usage);
+        input.extend(parse_grok_file(&updates));
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[1].timestamp - input[0].timestamp, 60_000);
+        let out = prefer_unified_log_messages(input);
+        assert_eq!(token_and_call_totals(&out), (220, 2));
+        assert!(out.iter().all(UnifiedMessage::has_authoritative_cost));
+        assert!((out.iter().map(|m| m.cost).sum::<f64>() - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn selector_uses_explicit_snapshot_clock_for_a_turn_bill_correction() {
+        let (_old, old) = write_agent_host_fixture(
+            "s-revised-bill",
+            r#"{"sessionId":"s-revised-bill","updatedAt":"2026-12-04T13:06:00Z","turns":[{"turnId":"t1","endedAt":"2026-12-04T13:05:00Z","inputTokens":100,"totalTokens":100,"modelCalls":1,"costUsdTicks":5000000000,"primaryModelId":"grok-4.7"}]}"#,
+            None,
+            None,
+        );
+        let (_new, new) = write_agent_host_fixture(
+            "s-revised-bill",
+            r#"{"sessionId":"s-revised-bill","updatedAt":"2026-12-04T13:07:00Z","turns":[{"turnId":"t1","endedAt":"2026-12-04T13:05:00Z","inputTokens":100,"totalTokens":100,"modelCalls":1,"costUsdTicks":2000000000,"primaryModelId":"grok-4.7"}]}"#,
+            None,
+            None,
+        );
+        let old = parse_grok_file(&old);
+        let new = parse_grok_file(&new);
+        assert_eq!(old[0].timestamp, new[0].timestamp);
+        for snapshots in [vec![old.clone(), new.clone()], vec![new, old]] {
+            let out = select_latest_agent_host_snapshots(snapshots);
+            assert_eq!(token_and_call_totals(&out), (100, 1));
+            assert!(out[0].has_authoritative_cost());
+            assert!((out[0].cost - 0.2).abs() < 1e-12);
+        }
     }
 
     #[test]

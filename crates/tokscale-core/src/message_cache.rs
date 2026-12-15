@@ -80,6 +80,7 @@ const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
 // Store confirmed response IDs outside the shared message layout. This
 // preserves unrelated clients' shards, especially retained Claude history.
 const CODEX_CACHE_FORMAT_VERSION: u32 = 18;
+const GROK_CACHE_FORMAT_VERSION: u32 = 19;
 const _: () = assert!(CODEX_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 // Gemini appends the headless request scope beside each entry's messages.
 const GEMINI_CACHE_FORMAT_VERSION: u32 = 15;
@@ -2491,7 +2492,9 @@ fn parser_version(client: ClientId) -> u32 {
         // v10->v11: unified.jsonl metadata lookup now also reads sibling
         // agent-host/sessions/<id>/{meta.json,grok-session-model}, and
         // usage.json tracks sibling updates.jsonl to skip legacy companions.
-        ClientId::Grok => 11,
+        // v11->v12: retain each agent-host snapshot's observation clock separately
+        // from the rows' event timestamps, including on a warm scan.
+        ClientId::Grok => 12,
         // Droid's cumulative session totals now anchor on the settings file's
         // mtime (floored at providerLockTimestamp) instead of the lock
         // timestamp alone, so a long-running session stops reporting every
@@ -2939,6 +2942,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3035,6 +3039,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3129,6 +3134,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3298,6 +3304,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -5038,6 +5045,30 @@ fn read_shard_with_limit_unchecked(
         return ShardReadStatus::Stale;
     }
 
+    if identity.namespace == ClientId::Grok.as_str() && identity.parser_version >= 12 {
+        if envelope.format_version != GROK_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        type GrokWireEntry = (CachedSourceEntry, Option<i64>);
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<GrokWireEntry>>(envelope.payload)
+        {
+            Ok(entries) => ShardReadStatus::Loaded(
+                entries
+                    .into_iter()
+                    .map(|(mut entry, updated_at)| {
+                        for message in &mut entry.messages {
+                            message.grok_snapshot_updated_at = updated_at;
+                        }
+                        entry
+                    })
+                    .collect(),
+            ),
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
+    }
+
     if identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21 {
         if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
             return ShardReadStatus::Stale;
@@ -5494,7 +5525,22 @@ fn write_shard_with_limit(
     let is_gemini = identity.namespace == ClientId::Gemini.as_str();
     let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
     let is_codex = identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21;
-    let payload = if is_codex {
+    let is_grok = identity.namespace == ClientId::Grok.as_str() && identity.parser_version >= 12;
+    let payload = if is_grok {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let updated_at = entry
+                    .messages
+                    .first()
+                    .and_then(|m| m.grok_snapshot_updated_at);
+                (entry, updated_at)
+            })
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_codex {
         let entries: Vec<_> = entries
             .iter()
             .map(|entry| {
@@ -5575,7 +5621,9 @@ fn write_shard_with_limit(
     }
     .map_err(std::io::Error::other)?;
     let envelope = CachedShardEnvelope {
-        format_version: if is_codex {
+        format_version: if is_grok {
+            GROK_CACHE_FORMAT_VERSION
+        } else if is_codex {
             CODEX_CACHE_FORMAT_VERSION
         } else if is_copilot {
             COPILOT_CACHE_FORMAT_VERSION
@@ -9185,7 +9233,7 @@ mod tests {
         // A closed Grok log keeps its fingerprint forever, so only the version
         // bump discards v8 rows (shipped in 4.20.0) that carry no inference
         // duration and still sit on the completion clock.
-        assert_eq!(parser_version(ClientId::Grok), 11);
+        assert!(parser_version(ClientId::Grok) > 8);
     }
 
     #[test]
