@@ -2456,6 +2456,66 @@ pub fn select_latest_agent_host_snapshots(files: Vec<Vec<UnifiedMessage>>) -> Ve
         .collect()
 }
 
+fn grok_row_completeness_rank(message: &UnifiedMessage) -> (i64, i32, bool, bool, bool, i64) {
+    (
+        message.tokens.total(),
+        message.message_count.max(0),
+        message.has_authoritative_cost(),
+        message.model_id != UNKNOWN_MODEL,
+        message.workspace_key.is_some(),
+        message.timestamp,
+    )
+}
+
+fn merge_duplicate_grok_message(existing: &mut UnifiedMessage, candidate: UnifiedMessage) {
+    let (winner, loser) =
+        if grok_row_completeness_rank(&candidate) > grok_row_completeness_rank(existing) {
+            let prev = std::mem::replace(existing, candidate);
+            (existing, prev)
+        } else {
+            (existing, candidate)
+        };
+    if !winner.has_authoritative_cost() && loser.has_authoritative_cost() {
+        winner.cost = loser.cost;
+        winner.mark_provider_reported_cost();
+    }
+    if winner.model_id == UNKNOWN_MODEL
+        && !winner.model_attribution_conflicted
+        && loser.model_id != UNKNOWN_MODEL
+        && !loser.model_attribution_conflicted
+    {
+        winner.model_id = loser.model_id;
+    }
+    if winner.workspace_key.is_none() && loser.workspace_key.is_some() {
+        winner.workspace_key = loser.workspace_key;
+        winner.workspace_label = loser.workspace_label;
+    }
+    if winner.duration_ms.is_none() && loser.duration_ms.is_some() {
+        winner.duration_ms = loser.duration_ms;
+    }
+}
+
+/// Deduplicates Grok rows sharing a `dedup_key` across mirrored roots
+/// (for example `~/.grok` and a backup under `extraScanPaths.grok`), merging
+/// same-key rows by completeness and provider-reported cost so a stale or
+/// partial copy scanned first never drops tokens, calls, model attribution, or
+/// billed cost from a richer copy.
+pub fn deduplicate_grok_messages(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let mut deduped: Vec<UnifiedMessage> = Vec::with_capacity(messages.len());
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(messages.len());
+    for message in messages {
+        if let Some(key) = message.dedup_key.as_deref() {
+            if let Some(&index) = seen.get(key) {
+                merge_duplicate_grok_message(&mut deduped[index], message);
+                continue;
+            }
+            seen.insert(key.to_string(), deduped.len());
+        }
+        deduped.push(message);
+    }
+    deduped
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AgentHostUnitKind {
     Turn,
@@ -7227,5 +7287,37 @@ mod tests {
         ]);
         assert_eq!(carry_out.len(), 1);
         assert_eq!(carry_out[0].model_id, "grok-4.6");
+
+        // 7. `deduplicate_grok_messages` merges same-key duplicates by completeness and
+        //    provider-reported cost regardless of scan order.
+        let mut partial_priced = row(
+            "s-dup",
+            "grok:s-dup:prompt:p1",
+            UNKNOWN_MODEL,
+            1_700_000_001_000,
+            100,
+            1,
+        );
+        partial_priced.cost = 0.25;
+        partial_priced.mark_provider_reported_cost();
+        let richer_unpriced = row(
+            "s-dup",
+            "grok:s-dup:prompt:p1",
+            "grok-4.7",
+            1_700_000_002_000,
+            200,
+            2,
+        );
+        for order in [
+            vec![partial_priced.clone(), richer_unpriced.clone()],
+            vec![richer_unpriced, partial_priced],
+        ] {
+            let merged = deduplicate_grok_messages(order);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].tokens.total(), 200);
+            assert_eq!(merged[0].message_count, 2);
+            assert_eq!(merged[0].model_id, "grok-4.7");
+            assert!(merged[0].has_authoritative_cost() && (merged[0].cost - 0.25).abs() < 1e-12);
+        }
     }
 }
