@@ -225,6 +225,10 @@ pub struct UnifiedMessage {
     /// from replay identity and persisted only in the Codex cache envelope.
     #[serde(skip)]
     pub codex_response_id: Option<String>,
+    /// Grok's explicit observation time for an agent-host usage snapshot, not a turn timestamp.
+    /// Persisted once per source file in the Grok cache envelope.
+    #[serde(skip)]
+    pub grok_snapshot_updated_at: Option<i64>,
 }
 
 /// The `uuid` of the last Claude Code transcript entry a Claude row covers.
@@ -573,6 +577,7 @@ impl UnifiedMessage {
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             billing_identity: BillingIdentity::Unknown,

@@ -1124,6 +1124,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
@@ -1175,6 +1176,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
@@ -6465,6 +6467,266 @@ fn test_clients_json_includes_hermes_settings_extra_profile_path() {
         serde_json::json!("settings")
     );
     assert_eq!(hermes["extraPaths"][0]["exists"], true);
+}
+
+#[test]
+fn test_clients_json_includes_grok_agent_host_paths_and_deduped_counts() {
+    let tmp = create_empty_fixture_dir();
+
+    // Empty home still lists primary `~/.grok/agent-host/sessions` with `exists: false`.
+    let empty_out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(empty_out.status.success());
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    let empty_grok = empty_json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    let primary_ah = tmp.path().join(".grok").join("agent-host").join("sessions");
+    assert!(
+        empty_grok["additionalPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == serde_json::json!(primary_ah) && p["exists"] == false),
+        "{empty_grok:#}"
+    );
+
+    // Populate primary agent-host + partial unified (overlapping Turn 1 + Turn 2 remainder),
+    // plus alternate Grok roots covering:
+    // - non-existent case-variant `<alt>/Sessions` with existing `<alt>/agent-host/sessions`
+    // - `<alt>/agent-host` (deduped against `<alt>/Sessions`)
+    // - direct `<direct_alt>/agent-host/sessions` (must stay only in extraPaths, not additionalPaths)
+    // - scoped `<scoped_alt>/agent-host/sessions/sess-only` (must NOT surface parent agent-host/sessions)
+    // - non-canonical alias of primary `~/.grok` (deduped against primary additionalPaths)
+    let primary_s1 = primary_ah.join("sess-1");
+    fs::create_dir_all(&primary_s1).unwrap();
+    fs::write(
+        primary_s1.join("usage.json"),
+        r#"{"sessionId":"sess-1","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":200,"outputTokens":20,"totalTokens":220,"modelCalls":2,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:00:05Z","turnId":"t1","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"},{"turnNumber":2,"endedAt":"2026-12-04T13:05:00Z","turnId":"t2","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+    )
+    .unwrap();
+    let primary_logs = tmp.path().join(".grok").join("logs");
+    fs::create_dir_all(&primary_logs).unwrap();
+    fs::write(
+        primary_logs.join("unified.jsonl"),
+        r#"{"ts":"2026-12-04T13:00:00Z","pid":7,"sid":"sess-1","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":0,"completion_tokens":10,"reasoning_tokens":0}}"#,
+    )
+    .unwrap();
+
+    let alt_home = TempDir::new().unwrap();
+    let alt_sessions_missing_case = alt_home.path().join("Sessions");
+    let alt_ah = alt_home.path().join("agent-host").join("sessions");
+    fs::create_dir_all(&alt_ah).unwrap();
+
+    let direct_alt = TempDir::new().unwrap();
+    let direct_alt_ah = direct_alt.path().join("agent-host").join("sessions");
+    fs::create_dir_all(&direct_alt_ah).unwrap();
+
+    let scoped_alt = TempDir::new().unwrap();
+    let scoped_alt_ah = scoped_alt.path().join("agent-host").join("sessions");
+    let scoped_alt_sess = scoped_alt_ah.join("sess-only");
+    fs::create_dir_all(&scoped_alt_sess).unwrap();
+
+    let primary_alias = tmp.path().join(".grok").join("..").join(".grok");
+    write_settings_json(
+        tmp.path(),
+        &format!(
+            r#"{{
+                "scanner": {{
+                    "extraScanPaths": {{
+                        "grok": [{}, {}, {}, {}, {}]
+                    }}
+                }}
+            }}"#,
+            serde_json::to_string(&alt_sessions_missing_case).unwrap(),
+            serde_json::to_string(&alt_home.path().join("agent-host")).unwrap(),
+            serde_json::to_string(&direct_alt_ah).unwrap(),
+            serde_json::to_string(&scoped_alt_sess).unwrap(),
+            serde_json::to_string(&primary_alias).unwrap(),
+        ),
+    );
+
+    let out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let grok = json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    let add_paths = grok["additionalPaths"].as_array().unwrap();
+    // Primary + alt agent-host/sessions each appear exactly once (canonical dedup);
+    // direct_alt_ah stays in extraPaths only, and scoped_alt_ah is NOT added.
+    assert_eq!(add_paths.len(), 2, "{add_paths:#?}");
+    assert!(add_paths
+        .iter()
+        .any(|p| p["path"] == serde_json::json!(primary_ah) && p["exists"] == true));
+    assert!(add_paths
+        .iter()
+        .any(|p| p["path"] == serde_json::json!(alt_ah) && p["exists"] == true));
+    // Turn 1 deduplicates unified + agent-host; Turn 2 remains -> 2 messages total.
+    assert_eq!(grok["messageCount"], serde_json::json!(2), "{grok:#}");
+}
+
+#[test]
+fn test_grok_cli_skips_legacy_usage_json_and_preserves_agent_host() {
+    let tmp = create_empty_fixture_dir();
+
+    // Legacy Grok 1.x session with a cancelled-turn rollup and `-build` model
+    // in its companion `usage.json`.
+    let legacy_dir = tmp
+        .path()
+        .join(".grok")
+        .join("sessions")
+        .join("%2Ftmp%2Fproj")
+        .join("sess-legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("summary.json"),
+        r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-10T12:05:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("updates.jsonl"),
+        concat!(
+            r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-cancel","stopReason":"cancelled","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1,"costUsdTicks":1000000000}},"_meta":{"agentTimestampMs":1789041600000,"modelId":"grok-4.6"}}}"#,
+            "\n",
+            r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-end","stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":20,"cachedReadTokens":40,"reasoningTokens":4,"totalTokens":220,"modelCalls":2,"costUsdTicks":2000000000}},"_meta":{"agentTimestampMs":1789041660000,"modelId":"grok-4.6"}}}"#,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("usage.json"),
+        r#"{"sessionId":"sess-legacy","updatedAt":"2026-09-10T12:01:00Z","session":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"costUsdTicks":3000000000,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":2,"endedAt":"2026-09-10T12:01:00Z","inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"turnCount":1,"costUsdTicks":3000000000,"primaryModelId":"grok-4.6-build"}]}"#,
+    )
+    .unwrap();
+
+    // Real Grok 2.x agent-host session.
+    let ah_dir = tmp
+        .path()
+        .join(".grok")
+        .join("agent-host")
+        .join("sessions")
+        .join("sess-ah");
+    fs::create_dir_all(&ah_dir).unwrap();
+    fs::write(
+        ah_dir.join("meta.json"),
+        r#"{"workspacePaths":["/tmp/project-ah"]}"#,
+    )
+    .unwrap();
+    fs::write(ah_dir.join("grok-session-model"), "grok-4.7\n").unwrap();
+    fs::write(
+        ah_dir.join("usage.json"),
+        r#"{"sessionId":"sess-ah","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:05:00Z","turnId":"t1","inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"primaryModelId":"grok-4.7"}]}"#,
+    )
+    .unwrap();
+
+    // Alternate Grok home configured via `extraScanPaths.grok` with a paired legacy dir.
+    let alt_home = TempDir::new().unwrap();
+    let alt_legacy = alt_home
+        .path()
+        .join("sessions")
+        .join("%2Ftmp%2Falt")
+        .join("sess-alt");
+    fs::create_dir_all(&alt_legacy).unwrap();
+    fs::write(
+        alt_legacy.join("summary.json"),
+        r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-11T12:00:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(
+        alt_legacy.join("updates.jsonl"),
+        r#"{"method":"session/update","params":{"sessionId":"sess-alt","update":{"sessionUpdate":"turn_completed","promptId":"p-alt","usage":{"inputTokens":50,"outputTokens":5,"cachedReadTokens":10,"reasoningTokens":1,"totalTokens":55,"modelCalls":1,"costUsdTicks":500000000}},"_meta":{"agentTimestampMs":1789128000000,"modelId":"grok-4.6"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        alt_legacy.join("usage.json"),
+        r#"{"sessionId":"sess-alt","updatedAt":"2026-09-11T12:00:00Z","session":{"inputTokens":150,"outputTokens":15,"cachedReadTokens":30,"reasoningTokens":3,"totalTokens":165,"modelCalls":3,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":1,"endedAt":"2026-09-11T12:00:00Z","inputTokens":150,"outputTokens":15,"cachedReadTokens":30,"reasoningTokens":3,"totalTokens":165,"modelCalls":3,"primaryModelId":"grok-4.6-build"}]}"#,
+    )
+    .unwrap();
+
+    let settings = serde_json::json!({
+        "scanner": {
+            "extraScanPaths": {
+                "grok": [alt_home.path()]
+            }
+        }
+    });
+    write_settings_json(tmp.path(), &settings.to_string());
+
+    let clients_out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(
+        clients_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clients_out.stderr)
+    );
+    let clients_json: serde_json::Value = serde_json::from_slice(&clients_out.stdout).unwrap();
+    let grok = clients_json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    assert_eq!(grok["messageCount"], serde_json::json!(6), "{grok:#}");
+
+    let models_out = cmd_with_home(tmp.path())
+        .args([
+            "models",
+            "-c",
+            "grok",
+            "--offline",
+            "--no-spinner",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        models_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&models_out.stderr)
+    );
+    let models_json: serde_json::Value = serde_json::from_slice(&models_out.stdout).unwrap();
+    let entries = models_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{models_json:#}");
+
+    let mut models: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["model"].as_str().unwrap())
+        .collect();
+    models.sort_unstable();
+    assert_eq!(models, vec!["grok-4.6", "grok-4.7"], "{models_json:#}");
+
+    let grok46 = entries
+        .iter()
+        .find(|entry| entry["model"] == "grok-4.6")
+        .unwrap();
+    assert_eq!(grok46["input"], serde_json::json!(280), "{grok46:#}");
+    assert_eq!(grok46["output"], serde_json::json!(28), "{grok46:#}");
+    assert_eq!(grok46["cacheRead"], serde_json::json!(70), "{grok46:#}");
+    assert_eq!(grok46["reasoning"], serde_json::json!(7), "{grok46:#}");
+    assert_eq!(grok46["messageCount"], serde_json::json!(4), "{grok46:#}");
+
+    let grok47 = entries
+        .iter()
+        .find(|entry| entry["model"] == "grok-4.7")
+        .unwrap();
+    assert_eq!(grok47["input"], serde_json::json!(300), "{grok47:#}");
+    assert_eq!(grok47["output"], serde_json::json!(30), "{grok47:#}");
+    assert_eq!(grok47["cacheRead"], serde_json::json!(100), "{grok47:#}");
+    assert_eq!(grok47["reasoning"], serde_json::json!(10), "{grok47:#}");
+    assert_eq!(grok47["messageCount"], serde_json::json!(2), "{grok47:#}");
 }
 
 #[test]

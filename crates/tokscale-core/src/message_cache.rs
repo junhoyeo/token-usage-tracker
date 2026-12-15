@@ -80,6 +80,7 @@ const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
 // Store confirmed response IDs outside the shared message layout. This
 // preserves unrelated clients' shards, especially retained Claude history.
 const CODEX_CACHE_FORMAT_VERSION: u32 = 18;
+const GROK_CACHE_FORMAT_VERSION: u32 = 19;
 const _: () = assert!(CODEX_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 // Store the append checkpoint only on Droid shards.
 const DROID_CACHE_FORMAT_VERSION: u32 = 20;
@@ -2529,7 +2530,12 @@ fn parser_version(client: ClientId) -> u32 {
         // v8->v9: unified inference durations are now measured and anchored
         // at request start, while overlap selection retains the source clock.
         // v9->v10: turn updates cap inclusive cache and reasoning subsets.
-        ClientId::Grok => 10,
+        // v10->v11: unified.jsonl metadata lookup now also reads sibling
+        // agent-host/sessions/<id>/{meta.json,grok-session-model}, and
+        // usage.json tracks sibling updates.jsonl to skip legacy companions.
+        // v11->v12: retain each agent-host snapshot's observation clock separately
+        // from the rows' event timestamps, including on a warm scan.
+        ClientId::Grok => 12,
         // Droid's cumulative session totals now anchor on the settings file's
         // mtime (floored at providerLockTimestamp) instead of the lock
         // timestamp alone, so a long-running session stops reporting every
@@ -2983,6 +2989,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3079,6 +3086,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3173,6 +3181,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3344,6 +3353,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -5150,6 +5160,30 @@ fn read_shard_with_limit_unchecked(
         return ShardReadStatus::Stale;
     }
 
+    if identity.namespace == ClientId::Grok.as_str() && identity.parser_version >= 12 {
+        if envelope.format_version != GROK_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        type GrokWireEntry = (CachedSourceEntry, Option<i64>);
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<GrokWireEntry>>(envelope.payload)
+        {
+            Ok(entries) => ShardReadStatus::Loaded(
+                entries
+                    .into_iter()
+                    .map(|(mut entry, updated_at)| {
+                        for message in &mut entry.messages {
+                            message.grok_snapshot_updated_at = updated_at;
+                        }
+                        entry
+                    })
+                    .collect(),
+            ),
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
+    }
+
     if identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21 {
         if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
             return ShardReadStatus::Stale;
@@ -5643,7 +5677,22 @@ fn write_shard_with_limit(
     let is_gemini = identity.namespace == ClientId::Gemini.as_str();
     let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
     let is_codex = identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21;
-    let payload = if is_codex {
+    let is_grok = identity.namespace == ClientId::Grok.as_str() && identity.parser_version >= 12;
+    let payload = if is_grok {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let updated_at = entry
+                    .messages
+                    .first()
+                    .and_then(|m| m.grok_snapshot_updated_at);
+                (entry, updated_at)
+            })
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_codex {
         let entries: Vec<_> = entries
             .iter()
             .map(|entry| {
@@ -5732,7 +5781,9 @@ fn write_shard_with_limit(
     }
     .map_err(std::io::Error::other)?;
     let envelope = CachedShardEnvelope {
-        format_version: if is_codex {
+        format_version: if is_grok {
+            GROK_CACHE_FORMAT_VERSION
+        } else if is_codex {
             CODEX_CACHE_FORMAT_VERSION
         } else if is_droid {
             DROID_CACHE_FORMAT_VERSION
@@ -9343,8 +9394,9 @@ mod tests {
     fn test_grok_inference_duration_parser_version_invalidates_v8_entries() {
         // A closed Grok log keeps its fingerprint forever, so only the version
         // bump discards v8 rows (shipped in 4.20.0) that carry no inference
-        // duration and still sit on the completion clock.
-        assert_eq!(parser_version(ClientId::Grok), 10);
+        // duration and still sit on the completion clock. Version 12 also
+        // persists the agent-host snapshot clock used when selecting a mirror.
+        assert_eq!(parser_version(ClientId::Grok), 12);
     }
 
     #[test]
@@ -12262,6 +12314,135 @@ mod tests {
         .unwrap();
         let changed_tree = SourceFingerprint::from_grok_path(&unified_path).unwrap();
         assert_ne!(changed_summary, changed_tree);
+
+        let agent_host_dir = dir.path().join(".grok/agent-host/sessions/session-3");
+        std::fs::create_dir_all(&agent_host_dir).unwrap();
+        std::fs::write(
+            agent_host_dir.join("meta.json"),
+            br#"{"workspacePaths":["/tmp/agent-host"]}"#,
+        )
+        .unwrap();
+        let Some(FingerprintStatus::Changed(changed_agent_host)) =
+            SourceFingerprint::check_grok_path_samples_only(&unified_path, Some(&changed_tree))
+        else {
+            panic!("agent-host meta.json creation must invalidate unified.jsonl");
+        };
+
+        // Atomic writes to usage.json inside agent-host/sessions/<id>/ must NOT
+        // spuriously invalidate unified.jsonl (which only reads meta.json & grok-session-model).
+        let tmp_usage = agent_host_dir.join("usage.json.tmp");
+        std::fs::write(
+            &tmp_usage,
+            br#"{"sessionId":"session-3","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+        std::fs::rename(&tmp_usage, agent_host_dir.join("usage.json")).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(
+                &unified_path,
+                Some(&changed_agent_host),
+            ),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        // Writing grok-session-model must invalidate unified.jsonl, even when legacy
+        // `.grok/sessions` does not exist.
+        let no_legacy_dir = TempDir::new().unwrap();
+        let no_legacy_logs = no_legacy_dir.path().join(".grok/logs");
+        let no_legacy_ah = no_legacy_dir
+            .path()
+            .join(".grok/agent-host/sessions/only-ah");
+        std::fs::create_dir_all(&no_legacy_logs).unwrap();
+        std::fs::create_dir_all(&no_legacy_ah).unwrap();
+        let no_legacy_unified = no_legacy_logs.join("unified.jsonl");
+        std::fs::write(&no_legacy_unified, b"{}\n").unwrap();
+        let base_no_legacy = SourceFingerprint::from_grok_path(&no_legacy_unified).unwrap();
+        std::fs::write(no_legacy_ah.join("grok-session-model"), b"grok-4.7\n").unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(
+                &no_legacy_unified,
+                Some(&base_no_legacy),
+            ),
+            Some(FingerprintStatus::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn test_grok_agent_host_usage_fingerprint_tracks_meta_and_model_sidecars() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join(".grok/agent-host/sessions/session-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let usage_path = session_dir.join("usage.json");
+        std::fs::write(
+            &usage_path,
+            br#"{"sessionId":"session-1","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+
+        let base = SourceFingerprint::from_grok_path(&usage_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(&meta_path, br#"{"workspacePaths":["/tmp/project-a"]}"#).unwrap();
+        let Some(FingerprintStatus::Changed(with_meta)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base))
+        else {
+            panic!("meta.json creation must invalidate usage.json cache entry");
+        };
+
+        let model_path = session_dir.join("grok-session-model");
+        std::fs::write(&model_path, b"grok-4.7\n").unwrap();
+        let Some(FingerprintStatus::Changed(with_model)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_meta))
+        else {
+            panic!("grok-session-model creation must invalidate usage.json cache entry");
+        };
+
+        std::fs::remove_file(&model_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_model)),
+            Some(FingerprintStatus::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn test_grok_usage_fingerprint_tracks_sibling_updates_jsonl() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("standalone-session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let usage_path = session_dir.join("usage.json");
+        std::fs::write(
+            &usage_path,
+            br#"{"sessionId":"session-1","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+
+        let base = SourceFingerprint::from_grok_path(&usage_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let updates_path = session_dir.join("updates.jsonl");
+        std::fs::write(&updates_path, b"{}\n").unwrap();
+        let Some(FingerprintStatus::Changed(with_updates)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base))
+        else {
+            panic!("creating sibling updates.jsonl must invalidate usage.json cache entry");
+        };
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_updates)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        std::fs::remove_file(&updates_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_updates)),
+            Some(FingerprintStatus::Changed(_))
+        ));
     }
 
     #[test]
