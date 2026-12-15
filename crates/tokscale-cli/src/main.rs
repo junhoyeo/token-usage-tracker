@@ -1122,10 +1122,12 @@ fn main() -> Result<()> {
                 since,
                 until,
                 year,
-                dry_run,
-                SubmitMode::Interactive,
                 cursor_timeout,
-                cli.debug,
+                SubmitRunOptions {
+                    dry_run,
+                    mode: SubmitMode::Interactive,
+                    debug: cli.debug,
+                },
             )
         }
         Some(Commands::Autosubmit { subcommand }) => {
@@ -7707,10 +7709,12 @@ fn run_autosubmit_command(
                 since,
                 until,
                 year,
-                false,
-                SubmitMode::Autosubmit,
                 None,
-                debug,
+                SubmitRunOptions {
+                    dry_run: false,
+                    mode: SubmitMode::Autosubmit,
+                    debug,
+                },
             ) {
                 Ok(()) => {
                     commands::autosubmit::record_run_success(now_ms)?;
@@ -7742,15 +7746,19 @@ fn recheck_factory_submission_scope(
     true
 }
 
+struct SubmitRunOptions {
+    dry_run: bool,
+    mode: SubmitMode,
+    debug: bool,
+}
+
 fn run_submit_command(
     clients: Option<Vec<String>>,
     since: Option<String>,
     until: Option<String>,
     year: Option<String>,
-    dry_run: bool,
-    mode: SubmitMode,
     cursor_timeout: Option<std::time::Duration>,
-    debug: bool,
+    options: SubmitRunOptions,
 ) -> Result<()> {
     use colored::Colorize;
     use std::io::IsTerminal;
@@ -7759,6 +7767,11 @@ fn run_submit_command(
         generate_submission_graph_v2_with_factory_session, GroupBy, ReportOptions,
     };
 
+    let SubmitRunOptions {
+        dry_run,
+        mode,
+        debug,
+    } = options;
     let auth_token = match auth::resolve_api_token() {
         Some(token) => token,
         None => {
