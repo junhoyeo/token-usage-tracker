@@ -2363,6 +2363,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
         /// leaves the totals — correct for a source whose file content is a
         /// faithful record of what the client did.
         LiveFileOnly,
+        /// Keep the last complete snapshot if its readable source fails temporarily.
+        PreserveOnReadFailure,
         /// Carry forward messages this exact file was previously observed to
         /// contain. For clients that rewrite a transcript in place.
         RetainObserved {
@@ -2446,19 +2448,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 SourceParse {
                     messages,
                     cacheable,
-                    claude_checkpoint: None,
+                    ..SourceParse::default()
                 }
             },
             None,
         )
     }
 
-    /// One parse of a source file, and the Claude checkpoint it ended in, if
-    /// any (see [`sessions::claudecode::ClaudeCheckpoint`]).
+    /// Messages and a matching source-specific checkpoint from one parse.
+    #[derive(Default)]
     struct SourceParse {
         messages: Vec<UnifiedMessage>,
         cacheable: bool,
         claude_checkpoint: Option<sessions::claudecode::ClaudeCheckpoint>,
+        droid_checkpoint: Option<sessions::droid::DroidCheckpoint>,
+        retire_cache: bool,
     }
 
     /// Continues a changed file's parse from the entry cached for it, or
@@ -2517,6 +2521,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let preserve_cached_on_failure = cached.as_ref().is_some_and(|entry| {
             entry.billing_identity_generation == 0
                 || matches!(history, HistoryRetention::RetainObserved { .. })
+                || (matches!(history, HistoryRetention::PreserveOnReadFailure)
+                    && !matches!(path.try_exists(), Ok(false)))
         });
         let Some(fingerprint_status) =
             fingerprint_from_path(path, cached.as_ref().map(|entry| &entry.fingerprint))
@@ -2592,6 +2598,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
             mut messages,
             cacheable,
             mut claude_checkpoint,
+            droid_checkpoint,
+            retire_cache,
         } = resumed.unwrap_or_else(|| parse(path, Some(&fingerprint)));
         if !cacheable && preserve_cached_on_failure {
             if let Some(entry) = cached {
@@ -2605,7 +2613,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
-        if !cacheable {
+        if !cacheable || retire_cache {
             // Some lanes consume only messages/cache_entry. Retire the failed
             // entry here so no caller can accidentally retain it on disk.
             source_cache.invalidate(identity, path);
@@ -2646,14 +2654,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
             None
         } else {
             Some(match history {
-                HistoryRetention::LiveFileOnly => message_cache::CachedSourceEntry::new(
-                    identity,
-                    path,
-                    fingerprint,
-                    messages.clone(),
-                    Vec::new(),
-                    None,
-                ),
+                HistoryRetention::LiveFileOnly | HistoryRetention::PreserveOnReadFailure => {
+                    message_cache::CachedSourceEntry::new(
+                        identity,
+                        path,
+                        fingerprint,
+                        messages.clone(),
+                        Vec::new(),
+                        None,
+                    )
+                }
                 HistoryRetention::RetainObserved { .. } => {
                     message_cache::CachedSourceEntry::new_with_retained_message_keys(
                         identity,
@@ -2667,14 +2677,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
         };
         // The checkpoint describes the live messages, which come first in the
         // entry; retained history follows them.
-        let cache_entry = cache_entry.map(|entry| entry.with_claude_checkpoint(claude_checkpoint));
+        let cache_entry = cache_entry.map(|entry| {
+            let entry = entry.with_claude_checkpoint(claude_checkpoint);
+            if let Some(checkpoint) = droid_checkpoint {
+                return entry.with_droid_checkpoint(checkpoint);
+            }
+            entry
+        });
         apply_pricing_to_messages(&mut messages, pricing);
 
         CachedParseOutcome {
             messages,
             retained_message_keys,
             cache_entry,
-            invalidate_cache: !cacheable,
+            invalidate_cache: !cacheable || retire_cache,
         }
     }
 
@@ -2776,6 +2792,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             messages: parsed.messages,
             cacheable: true,
             claude_checkpoint: parsed.checkpoint,
+            ..SourceParse::default()
         })
     }
 
@@ -3910,6 +3927,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         messages: parsed.messages,
                         cacheable: parsed.cacheable,
                         claude_checkpoint: parsed.checkpoint,
+                        ..SourceParse::default()
                     }
                 },
                 Some(&|path: &Path,
@@ -4552,13 +4570,66 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let droid_outcomes: Vec<CachedParseOutcome> = droid_paths
         .par_iter()
         .map(|path| {
-            let mut outcome = load_or_parse_source_with_fingerprint(
+            fn parse(
+                path: &Path,
+                fingerprint: Option<&message_cache::SourceFingerprint>,
+                previous: Option<(&[UnifiedMessage], sessions::droid::DroidCheckpoint)>,
+            ) -> SourceParse {
+                let parsed = sessions::droid::parse_droid_snapshot(
+                    path,
+                    fingerprint.map_or(sessions::droid::TranscriptSize::Discover, |fingerprint| {
+                        sessions::droid::TranscriptSize::Fingerprinted(
+                            fingerprint.droid_transcript_size(),
+                        )
+                    }),
+                    previous,
+                );
+                let Some(parsed) = parsed else {
+                    // A partial settings write must leave the prior checkpoint
+                    // intact for the next scan with a complete snapshot.
+                    return SourceParse::default();
+                };
+                SourceParse {
+                    cacheable: parsed.cacheable,
+                    retire_cache: parsed.cacheable && parsed.messages.is_empty(),
+                    messages: parsed.messages,
+                    droid_checkpoint: parsed.checkpoint,
+                    ..SourceParse::default()
+                }
+            }
+            let mut outcome = load_or_parse_resumable_source(
                 message_cache::CacheIdentity::for_client(ClientId::Droid),
                 path,
                 &source_cache,
                 pricing,
+                HistoryRetention::PreserveOnReadFailure,
                 message_cache::SourceFingerprint::check_droid_path_samples_only,
-                sessions::droid::parse_droid_file,
+                |path, fingerprint| parse(path, fingerprint, None),
+                Some(&|path, entry, fingerprint| {
+                    if fingerprint.droid_transcript_size()? <= sessions::droid::MAX_TRANSCRIPT_BYTES
+                    {
+                        return None;
+                    }
+                    match entry
+                        .fingerprint
+                        .droid_transcript_prefix_matches(fingerprint)
+                    {
+                        Some(true) => {
+                            let checkpoint = entry.droid_checkpoint.or_else(|| {
+                                sessions::droid::recover_v10_checkpoint(
+                                    path,
+                                    entry.fingerprint.droid_transcript_size()?,
+                                    entry.messages.len(),
+                                )
+                            });
+                            Some(checkpoint.map_or_else(SourceParse::default, |checkpoint| {
+                                parse(path, Some(fingerprint), Some((&entry.messages, checkpoint)))
+                            }))
+                        }
+                        Some(false) => None,
+                        None => Some(SourceParse::default()),
+                    }
+                }),
             );
             machine_labeler.label_messages(path, &mut outcome.messages);
             outcome
@@ -22990,6 +23061,226 @@ mod tests {
                 5,
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn droid_oversized_cached_scan_keeps_accrued_days_and_reconciles_late_replies() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let home = tempfile::TempDir::new().unwrap();
+        let cache = tempfile::TempDir::new().unwrap();
+        let _env = redirect_cache_home(cache.path());
+        let root = client_scan_root(home.path(), ClientId::Droid).join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("example.settings.json");
+        let transcript = root.join("example.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&transcript)
+            .unwrap();
+        let date = |day| format!("2026-08-{day:02}");
+        let write_settings = |day, input| {
+            let file = std::fs::File::create(&settings).unwrap();
+            let timestamp =
+                chrono::DateTime::parse_from_rfc3339(&format!("{}T18:00:00Z", date(day))).unwrap();
+            serde_json::to_writer(
+                &file,
+                &serde_json::json!({
+                    "model": "gemini-2.5-pro",
+                    "tokenUsage": {
+                        "inputTokens": input,
+                        "outputTokens": input * 2,
+                        "cacheReadTokens": input * 3,
+                        "cacheCreationTokens": input * 4,
+                        "thinkingTokens": input * 5,
+                    }
+                }),
+            )
+            .unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(timestamp.into()))
+                .unwrap();
+        };
+        let reply = |day, model| {
+            serde_json::json!({
+                "type": "message",
+                "timestamp": format!("{}T12:00:00Z", date(day)),
+                "message": {"role": "assistant", "modelId": model}
+            })
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let report = |since| {
+            runtime
+                .block_on(generate_graph_with_loaded_pricing(
+                    ReportOptions {
+                        home_dir: Some(home.path().to_string_lossy().into_owned()),
+                        clients: Some(vec!["droid".into()]),
+                        since,
+                        scanner_settings: scanner::ScannerSettings {
+                            bucket_timezone: Some("UTC".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    None,
+                    GraphPricingRequirement::LenientSourceOnly,
+                    None,
+                    FactorySubscriptionScope::Verified(None),
+                ))
+                .unwrap()
+        };
+        let rows = |since, expected: &[(i32, i64)]| {
+            let graph = report(since);
+            let days: Vec<_> = graph
+                .contributions
+                .iter()
+                .map(|day| (day.date.as_str(), day.token_breakdown.input))
+                .collect();
+            let expected_days: Vec<_> = expected
+                .iter()
+                .map(|&(day, input)| (date(day), input))
+                .collect();
+            assert_eq!(
+                days,
+                expected_days
+                    .iter()
+                    .map(|(day, tokens)| (day.as_str(), *tokens))
+                    .collect::<Vec<_>>()
+            );
+            let sum: i64 = expected.iter().map(|(_, input)| input).sum();
+            assert_eq!(graph.summary.total_tokens, sum * 15);
+        };
+
+        write!(file, "{}", reply(1, "gpt-4o")).unwrap();
+        write_settings(1, 100);
+        rows(None, &[(1, 100)]);
+
+        // The initial JSON object was already paid when its newline arrived.
+        // A sparse record then crosses the limit without writing 128 MiB.
+        writeln!(file).unwrap();
+        file.seek(SeekFrom::Start(sessions::droid::MAX_TRANSCRIPT_BYTES))
+            .unwrap();
+        writeln!(file, "\n{}", reply(2, "claude-sonnet-4")).unwrap();
+        write_settings(2, 120);
+        rows(None, &[(1, 100), (2, 20)]);
+
+        // Observe a reply before its cumulative counters get written.
+        writeln!(file, "{}", reply(3, "gpt-4o")).unwrap();
+        write_settings(3, 120);
+        rows(None, &[(1, 100), (2, 20)]);
+        writeln!(file, "{}", reply(4, "claude-sonnet-4")).unwrap();
+        write_settings(4, 160);
+        rows(Some(date(3)), &[(3, 20), (4, 20)]);
+        rows(None, &[(1, 100), (2, 20), (3, 20), (4, 20)]);
+
+        // The next counter write lands first. The provisional mtime
+        // allocation stays stable until the corresponding reply completes.
+        write_settings(5, 165);
+        rows(Some(date(5)), &[(5, 5)]);
+        writeln!(file, "{}", reply(6, "gpt-4o")).unwrap();
+        let next = reply(6, "claude-sonnet-4").to_string();
+        let (head, tail) = next.split_at(next.len() / 2);
+        write!(file, "{head}").unwrap();
+        rows(Some(date(5)), &[(5, 5)]);
+        std::fs::write(&settings, b"{").unwrap();
+        rows(Some(date(5)), &[(5, 5)]);
+        // Completing a JSON object is enough; a writer may never add a newline.
+        write!(file, "{tail}").unwrap();
+        write_settings(7, 165);
+        rows(Some(date(5)), &[(6, 5)]);
+        rows(None, &[(1, 100), (2, 20), (3, 20), (4, 20), (6, 5)]);
+
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Droid);
+        let entry = message_cache::SourceMessageCache::load()
+            .get(identity, &settings)
+            .unwrap();
+        let checkpoint = entry.droid_checkpoint.unwrap();
+        let transcript_size = file.metadata().unwrap().len();
+        assert_eq!(
+            entry.fingerprint.droid_transcript_size(),
+            Some(transcript_size)
+        );
+        assert_eq!(checkpoint.accrued_offset, transcript_size);
+        assert_eq!(checkpoint.pending_messages, 0);
+        let expected_models = [
+            "gpt-4o",
+            "claude-sonnet-4",
+            "gpt-4o",
+            "claude-sonnet-4",
+            "gpt-4o",
+            "claude-sonnet-4",
+        ];
+        assert_eq!(
+            entry
+                .messages
+                .iter()
+                .map(|message| message.model_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_models
+        );
+        let mut tokens = TokenBreakdown::default();
+        for message in &entry.messages {
+            tokens += &message.tokens;
+        }
+        assert_eq!(
+            tokens,
+            TokenBreakdown {
+                input: 165,
+                output: 330,
+                cache_read: 495,
+                cache_write: 660,
+                reasoning: 825,
+                ..Default::default()
+            }
+        );
+
+        // Two complete replies followed by a partial third reply share a single
+        // settings increase. No part of that increase is confirmed until the
+        // third reply completes, even when it arrives without another increase.
+        writeln!(file, "\n{}", reply(7, "gpt-4o")).unwrap();
+        writeln!(file, "{}", reply(8, "claude-sonnet-4")).unwrap();
+        let third = reply(9, "gpt-4o").to_string();
+        let (head, tail) = third.split_at(third.len() / 2);
+        write!(file, "{head}").unwrap();
+        write_settings(9, 195);
+        rows(Some(date(7)), &[(9, 30)]);
+        writeln!(file, "{tail}").unwrap();
+        rows(Some(date(7)), &[(7, 10), (8, 10), (9, 10)]);
+        rows(
+            None,
+            &[
+                (1, 100),
+                (2, 20),
+                (3, 20),
+                (4, 20),
+                (6, 5),
+                (7, 10),
+                (8, 10),
+                (9, 10),
+            ],
+        );
+
+        // A rewrite at the same physical length replaces the baseline.
+        file.seek(SeekFrom::Start(0)).unwrap();
+        writeln!(file, "{}", reply(1, "gpt-4x")).unwrap();
+        let rebuilt = report(None);
+        assert_eq!(rebuilt.summary.total_tokens, 195 * 15);
+        assert!(rebuilt.summary.models.contains(&"gpt-4x".into()));
+        assert_ne!(rebuilt.contributions[0].token_breakdown.input, 100);
+
+        // A temporarily missing transcript must not retire its dated cache.
+        drop(file);
+        let parked = transcript.with_extension("parked");
+        std::fs::rename(&transcript, &parked).unwrap();
+        let missing = report(None);
+        assert_eq!(missing.summary.total_tokens, 195 * 15);
+        assert_eq!(missing.summary.models, rebuilt.summary.models);
+        assert_eq!(missing.contributions.len(), rebuilt.contributions.len());
+        std::fs::rename(&parked, &transcript).unwrap();
+        let restored = report(None);
+        assert_eq!(restored.summary.models, rebuilt.summary.models);
+        assert_eq!(restored.contributions.len(), rebuilt.contributions.len());
     }
 
     #[test]
