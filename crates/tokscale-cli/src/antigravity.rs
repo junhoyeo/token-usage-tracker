@@ -224,7 +224,12 @@ fn antigravity_status_hint(
 fn antigravity_data_roots() -> Result<Vec<PathBuf>> {
     let gemini_dir = home_dir()?.join(".gemini");
     let mut roots = Vec::new();
-    for name in ["antigravity-ide", "antigravity", "antigravity-backup"] {
+    for name in [
+        "antigravity-ide",
+        "antigravity",
+        "antigravity-backup",
+        "antigravity-insiders",
+    ] {
         let root = gemini_dir.join(name);
         if !roots.contains(&root) {
             roots.push(root);
@@ -1400,7 +1405,9 @@ fn bool_label(value: bool) -> &'static str {
 }
 
 pub fn detect_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
-    let candidates = detect_process_candidates()?;
+    let mut candidates = detect_process_candidates()?;
+    #[cfg(unix)]
+    candidates.extend(daemon_connection_candidates()?);
     let mut connections = Vec::new();
 
     for candidate in candidates {
@@ -1431,12 +1438,16 @@ pub fn detect_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
 
 fn candidate_probe_ports(candidate: &ProcessCandidate, mut ports: Vec<u16>) -> Vec<u16> {
     if let Some(declared_port) = candidate.declared_port {
-        if !ports.contains(&declared_port) {
-            ports.push(declared_port);
-        }
+        ports.retain(|port| *port != declared_port);
+        // The hub listens on adjacent HTTP and HTTPS ports. Prefer the
+        // protocol named by its connection record over numeric port order.
+        ports.insert(0, declared_port);
     }
 
-    ports.sort_unstable();
+    ports.sort_unstable_by(|left, right| {
+        (Some(*left) != candidate.declared_port, *left)
+            .cmp(&(Some(*right) != candidate.declared_port, *right))
+    });
     ports.dedup();
     ports
 }
@@ -2148,6 +2159,92 @@ fn contains_antigravity_marker(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(contains_antigravity_marker),
         _ => false,
     }
+}
+
+// The IDE hub receives its CSRF token over stdin, but records its loopback
+// listener in the daemon directory. The live-process and RPC identity checks
+// below validate these records before they are used; no token is logged.
+#[cfg(unix)]
+fn daemon_connection_candidates() -> Result<Vec<ProcessCandidate>> {
+    let mut records = Vec::new();
+    for root in antigravity_data_roots()? {
+        for entry in match fs::read_dir(root.join("daemon")) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        } {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            if !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("hub_") && name.ends_with(".json"))
+            {
+                continue;
+            }
+            if let Some(candidate) = read_daemon_connection(&path) {
+                let modified = entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                records.push((modified, candidate));
+            }
+        }
+    }
+    records.sort_by_key(|record| std::cmp::Reverse(record.0));
+    Ok(records
+        .into_iter()
+        .map(|(_, candidate)| candidate)
+        .collect())
+}
+
+#[cfg(unix)]
+fn read_daemon_connection(path: &Path) -> Option<ProcessCandidate> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return None;
+    }
+    let uid = run_command("id", &["-u"])
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if metadata.uid() != uid {
+        return None;
+    }
+
+    let value: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let pid = value.get("pid")?.as_u64()?.try_into().ok()?;
+    if !pid_is_alive(pid) {
+        return None;
+    }
+    let csrf_token = validate_csrf_token(value.get("csrfToken")?.as_str()?)?;
+    let declared_port: u16 = value
+        .get("httpPort")
+        .or_else(|| value.get("httpsPort"))?
+        .as_u64()?
+        .try_into()
+        .ok()?;
+    let https_port = value.get("httpsPort").and_then(Value::as_u64);
+    if https_port != Some(declared_port.into()) {
+        remember_rpc_transport(pid, declared_port, RpcTransport::PlainHttp);
+    }
+    Some(ProcessCandidate {
+        pid,
+        ppid: 0,
+        declared_port: Some(declared_port),
+        csrf_token,
+    })
+}
+
+#[cfg(unix)]
+fn validate_csrf_token(token: &str) -> Option<String> {
+    (token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-'))
+        .then(|| token.to_string())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3014,6 +3111,11 @@ fn rpc_request_plain_http(
     };
 
     if status_code != 200 {
+        // A completed HTTP response proves the transport. In particular, a
+        // missing historical trajectory's 404 must not trigger a TLS retry.
+        if (400..500).contains(&status_code) {
+            return Ok(Value::Null);
+        }
         return Err(anyhow::anyhow!(
             "Antigravity RPC {} failed with status {}: {}",
             method,
@@ -4511,6 +4613,80 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn daemon_connection_reads_private_hub_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("hub_64053.json");
+        fs::write(
+            &path,
+            serde_json::json!({
+                "pid": std::process::id(),
+                "httpsPort": 64052,
+                "httpPort": 64053,
+                "csrfToken": "0123456789abcdef0123456789abcdef"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let candidate = read_daemon_connection(&path).unwrap();
+        assert_eq!(candidate.pid, std::process::id());
+        assert_eq!(candidate.declared_port, Some(64053));
+        assert_eq!(candidate.csrf_token, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            cached_rpc_transport(candidate.pid, candidate.declared_port.unwrap()),
+            Some(RpcTransport::PlainHttp)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_connection_rejects_group_readable_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("hub_64053.json");
+        fs::write(
+            &path,
+            serde_json::json!({
+                "pid": std::process::id(),
+                "httpPort": 64053,
+                "csrfToken": "0123456789abcdef0123456789abcdef"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        assert!(read_daemon_connection(&path).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_connection_rejects_dead_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("hub_64053.json");
+        fs::write(
+            &path,
+            serde_json::json!({
+                "pid": 999_999,
+                "httpPort": 64053,
+                "csrfToken": "0123456789abcdef0123456789abcdef"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(read_daemon_connection(&path).is_none());
+    }
+
     #[test]
     fn is_antigravity_process_matches_language_server_variants() {
         assert!(is_antigravity_process(
@@ -4631,8 +4807,8 @@ mod tests {
         assert_eq!(candidate_probe_ports(&candidate, Vec::new()), vec![4242]);
         assert_eq!(candidate_probe_ports(&candidate, vec![4242]), vec![4242]);
         assert_eq!(
-            candidate_probe_ports(&candidate, vec![5555]),
-            vec![4242, 5555]
+            candidate_probe_ports(&candidate, vec![5555, 6666]),
+            vec![4242, 5555, 6666]
         );
     }
 
@@ -5295,6 +5471,25 @@ mod tests {
     /// plaintext Connect POST with `P`. Closing silently is what makes the
     /// wrong-transport leg expensive in production, and it lets these tests
     /// count the legs that were actually attempted.
+    fn serve_once_with_status(status: &str, body: &str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = status.to_string();
+        let body = body.to_string();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        port
+    }
+
     fn serve_transport_counter() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5325,6 +5520,25 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         counter.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn http_client_error_does_not_retry_https() {
+        let port = serve_once_with_status("404 Not Found", r#"{"code":"not_found"}"#);
+        let connection = AntigravityConnection {
+            pid: 1,
+            port,
+            csrf_token: "token".to_string(),
+            fingerprint: format!("pid:1:port:{port}"),
+        };
+
+        let result = rpc_request(
+            &connection,
+            "GetCascadeTrajectoryGeneratorMetadata",
+            &serde_json::json!({}),
+        );
+        assert_eq!(result.unwrap(), Value::Null);
+        assert_eq!(cached_rpc_transport(1, port), Some(RpcTransport::PlainHttp));
     }
 
     #[test]
