@@ -3631,28 +3631,22 @@ pub struct PricingExplanation {
     pub estimate_status: crate::sessions::EstimateStatus,
 }
 
-/// A bounded, single-line rendering of a raw model id for the warning text.
-/// `None` for strings that must not print as a model label: blank, control
-/// characters (which covers multiline), or path/URL-like shapes (leading or
-/// backslash separators, `://`), so a polluted model field can never surface
-/// a filesystem path in the warning. Provider-prefixed ids such as
-/// `github_copilot/gpt-5.3-codex` are real model ids and still render.
+/// A display example from a bare model identifier, never a configured path.
 fn display_model_id(raw_model: &str) -> Option<String> {
-    let trimmed = raw_model.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(char::is_control)
-        || trimmed.starts_with(['/', '\\'])
-        || trimmed.contains('\\')
-        || trimmed.contains("://")
+    let label = raw_model.trim();
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return None;
     }
-    let truncated = trimmed.chars().count() > 64;
-    let mut id: String = trimmed.chars().take(64).collect();
-    if truncated {
+
+    let mut id = label[..label.len().min(64)].to_owned();
+    if id.len() < label.len() {
         id.push_str("...");
     }
-    Some(id.escape_debug().to_string())
+    Some(id)
 }
 
 /// Renders the warning's single emission, named by the caller's [`Once`] so
@@ -3797,10 +3791,12 @@ mod incomplete_pricing_warning_tests {
     }
 
     #[test]
-    fn display_model_id_keeps_real_provider_prefixed_model_ids() {
+    fn display_model_id_prints_bare_labels_without_path_components() {
         assert_eq!(
-            display_model_id("github_copilot/gpt-5.3-codex"),
-            Some("github_copilot/gpt-5.3-codex".to_string())
+            display_model_id("slot.name_1-a"),
+            Some("slot.name_1-a".into())
         );
+        assert_eq!(display_model_id("private/models/local-model"), None);
+        assert_eq!(display_model_id("C:relative-path"), None);
     }
 }
