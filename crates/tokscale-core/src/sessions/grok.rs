@@ -1012,8 +1012,17 @@ fn collect_unified_child_evidence(
 /// Parse a Grok Build agent-host `usage.json` snapshot under
 /// `~/.grok/agent-host/sessions/<session-id>/usage.json`, reading sibling
 /// `meta.json` and `grok-session-model` for workspace and fallback metadata.
+///
+/// Legacy Grok 1.x session directories under `~/.grok/sessions/` also write a
+/// companion `usage.json` beside `updates.jsonl` (often with `-build` model
+/// IDs and rolled-up cancelled turns). Skip any `usage.json` that sits next to
+/// `updates.jsonl` so `updates.jsonl` remains the sole source for legacy
+/// sessions.
 pub fn parse_grok_agent_host_usage_file(path: &Path) -> Vec<UnifiedMessage> {
     if path.file_name().and_then(|name| name.to_str()) != Some("usage.json") {
+        return Vec::new();
+    }
+    if sibling(path, "updates.jsonl").is_some_and(|updates| updates.is_file()) {
         return Vec::new();
     }
     let Some(value) =
@@ -1495,13 +1504,15 @@ pub fn parse_grok_file(path: &Path) -> Vec<UnifiedMessage> {
 /// Grok parse result. The unified parser reads every session under the Grok
 /// home (both legacy `sessions/` and `agent-host/sessions/`), so the root,
 /// session directories, and metadata siblings all participate in its source
-/// fingerprint. Agent-host `usage.json` and legacy `updates.jsonl` files only
+/// fingerprint. Agent-host `usage.json` files also track sibling
+/// `updates.jsonl` (whose presence marks a legacy session directory whose
+/// companion `usage.json` is skipped), while legacy `updates.jsonl` files only
 /// need their own sibling metadata.
 pub(crate) fn grok_related_paths(path: &Path) -> Vec<(String, PathBuf)> {
     match path.file_name().and_then(|name| name.to_str()) {
         Some("usage.json") => {
             let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            return ["meta.json", "grok-session-model"]
+            return ["meta.json", "grok-session-model", "updates.jsonl"]
                 .into_iter()
                 .map(|name| (name.to_string(), parent.join(name)))
                 .collect();
@@ -4876,6 +4887,40 @@ mod tests {
     fn parse_grok_file_ignores_unrelated_usage_json() {
         let (_temp, path) = write_agent_host_fixture("unrelated", r#"{"foo":"bar"}"#, None, None);
         assert!(parse_grok_file(&path).is_empty());
+    }
+
+    #[test]
+    fn parse_grok_agent_host_usage_skips_legacy_companion_beside_updates_jsonl() {
+        let usage_json = r#"{"sessionId":"legacy-sess","updatedAt":"2026-09-10T12:05:00Z","session":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":2,"endedAt":"2026-09-10T12:05:00Z","inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"turnCount":1,"primaryModelId":"grok-4.6-build"}]}"#;
+        let (_temp_legacy, updates_path) = write_legacy_fixture_for_session(
+            "legacy-sess",
+            r#"{"method":"session/update","params":{"sessionId":"legacy-sess","update":{"sessionUpdate":"turn_completed","promptId":"p1","usage":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3}},"_meta":{"agentTimestampMs":1789041900000,"modelId":"grok-4.6"}}}"#,
+        );
+        let companion_usage_path = updates_path.parent().unwrap().join("usage.json");
+        std::fs::write(&companion_usage_path, usage_json).unwrap();
+
+        assert!(parse_grok_agent_host_usage_file(&companion_usage_path).is_empty());
+        assert!(parse_grok_file(&companion_usage_path).is_empty());
+
+        let legacy_msgs = parse_grok_file(&updates_path);
+        assert_eq!(legacy_msgs.len(), 1);
+        assert_eq!(legacy_msgs[0].model_id, "grok-4.6");
+
+        // Standalone / agent-host `usage.json` without a sibling `updates.jsonl`
+        // still parses normally, including when a sibling directory (not a file)
+        // happens to be named `updates.jsonl`.
+        let standalone = tempfile::TempDir::new().unwrap();
+        let standalone_usage = standalone.path().join("usage.json");
+        std::fs::write(&standalone_usage, usage_json).unwrap();
+        let parsed = parse_grok_file(&standalone_usage);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].tokens.total(), 330);
+
+        std::fs::create_dir(standalone.path().join("updates.jsonl")).unwrap();
+        let parsed_with_dir = parse_grok_file(&standalone_usage);
+        assert_eq!(parsed_with_dir.len(), 1);
+        assert_eq!(parsed_with_dir[0].tokens.total(), 330);
+        assert_eq!(parse_grok_agent_host_usage_file(&standalone_usage).len(), 1);
     }
 
     #[test]

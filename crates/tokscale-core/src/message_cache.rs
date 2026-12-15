@@ -2488,7 +2488,8 @@ fn parser_version(client: ClientId) -> u32 {
         // at request start, while overlap selection retains the source clock.
         // v9->v10: turn updates cap inclusive cache and reasoning subsets.
         // v10->v11: unified.jsonl metadata lookup now also reads sibling
-        // agent-host/sessions/<id>/{meta.json,grok-session-model}.
+        // agent-host/sessions/<id>/{meta.json,grok-session-model}, and
+        // usage.json tracks sibling updates.jsonl to skip legacy companions.
         ClientId::Grok => 11,
         // Droid's cumulative session totals now anchor on the settings file's
         // mtime (floored at providerLockTimestamp) instead of the lock
@@ -12105,6 +12106,43 @@ mod tests {
         std::fs::remove_file(&model_path).unwrap();
         assert!(matches!(
             SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_model)),
+            Some(FingerprintStatus::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn test_grok_usage_fingerprint_tracks_sibling_updates_jsonl() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("standalone-session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let usage_path = session_dir.join("usage.json");
+        std::fs::write(
+            &usage_path,
+            br#"{"sessionId":"session-1","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+
+        let base = SourceFingerprint::from_grok_path(&usage_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let updates_path = session_dir.join("updates.jsonl");
+        std::fs::write(&updates_path, b"{}\n").unwrap();
+        let Some(FingerprintStatus::Changed(with_updates)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base))
+        else {
+            panic!("creating sibling updates.jsonl must invalidate usage.json cache entry");
+        };
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_updates)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        std::fs::remove_file(&updates_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_updates)),
             Some(FingerprintStatus::Changed(_))
         ));
     }
