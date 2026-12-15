@@ -35,6 +35,14 @@ impl<'a> WarningItem<'a> {
         }
     }
 
+    fn date(&self) -> &'a str {
+        match self {
+            Self::Decrease { date, .. }
+            | Self::Disappeared { date, .. }
+            | Self::ActiveTime { date, .. } => date,
+        }
+    }
+
     fn format_detail(&self) -> String {
         match self {
             Self::Decrease {
@@ -139,9 +147,48 @@ fn format_header(key: GroupKey<'_>, count: usize) -> String {
     }
 }
 
-/// Compact known preservation warnings (token decrease, missing clients, and active-time);
-/// preserve every value and leave other server messages unchanged.
-pub(crate) fn compact(warnings: &[String]) -> Vec<String> {
+/// Chronological first and last raw date strings of a non-empty group. Dates
+/// are compared as parsed calendar dates so the range stays correct even when
+/// a date string is not zero-padded; the parse cannot fail here because
+/// `parse_warning` already validated every entry.
+fn date_range<'a>(group: &[WarningItem<'a>]) -> (&'a str, &'a str) {
+    let rank = |item: &WarningItem<'_>| {
+        chrono::NaiveDate::parse_from_str(item.date(), "%Y-%m-%d").unwrap_or_default()
+    };
+    let first = group.iter().min_by(|a, b| rank(a).cmp(&rank(b)));
+    let last = group.iter().max_by(|a, b| rank(a).cmp(&rank(b)));
+    match (first, last) {
+        (Some(first), Some(last)) => (first.date(), last.date()),
+        _ => ("", ""),
+    }
+}
+
+fn format_summary(key: GroupKey<'_>, count: usize, (first, last): (&str, &str)) -> String {
+    match key {
+        GroupKey::Decrease(client) => format!(
+            "- Preserved {client}: {count} daily token decreases on this device from {first} through {last} (stored -> incoming)"
+        ),
+        GroupKey::Disappeared(client) => format!(
+            "- Preserved {client}: {count} days missing from this device's resubmit from {first} through {last}"
+        ),
+        GroupKey::ActiveTime => format!(
+            "- Preserved active time: {count} daily decreases on this device from {first} through {last} (stored -> incoming ms)"
+        ),
+    }
+}
+
+/// Compact known preservation warnings (token decrease, missing clients, and
+/// active-time); preserve every value and leave other server messages
+/// unchanged.
+///
+/// By default a group of at least four same-reason entries renders as one
+/// bounded summary line: client, reason, affected day count, and date range.
+/// When any group was summarized, exactly one hint for viewing every date and
+/// value via `--debug` is appended. With `debug`, the group instead lists
+/// every date and value in order, two details per line, with no hint.
+/// Smaller groups and unrecognized warnings print verbatim in both modes, and
+/// each reason class keeps its own group.
+pub(crate) fn compact(warnings: &[String], debug: bool) -> Vec<String> {
     const MIN_GROUP: usize = 4;
     const DETAILS_PER_LINE: usize = 2;
 
@@ -154,26 +201,35 @@ pub(crate) fn compact(warnings: &[String]) -> Vec<String> {
 
     let mut lines = Vec::new();
     let mut emitted = HashSet::new();
+    let mut summarized = false;
     for warning in warnings {
         if let Some(item) = parse_warning(warning) {
             let key = item.group_key();
             let group = &groups[&key];
             if group.len() >= MIN_GROUP {
                 if emitted.insert(key) {
-                    lines.push(format_header(key, group.len()));
-                    for chunk in group.chunks(DETAILS_PER_LINE) {
-                        let details = chunk
-                            .iter()
-                            .map(|entry| entry.format_detail())
-                            .collect::<Vec<_>>()
-                            .join(" | ");
-                        lines.push(format!("  {details}"));
+                    if debug {
+                        lines.push(format_header(key, group.len()));
+                        for chunk in group.chunks(DETAILS_PER_LINE) {
+                            let details = chunk
+                                .iter()
+                                .map(|entry| entry.format_detail())
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            lines.push(format!("  {details}"));
+                        }
+                    } else {
+                        lines.push(format_summary(key, group.len(), date_range(group)));
+                        summarized = true;
                     }
                 }
                 continue;
             }
         }
         lines.push(format!("- {warning}"));
+    }
+    if summarized {
+        lines.push("  Run with --debug to see every date and value.".to_string());
     }
     lines
 }
@@ -203,13 +259,12 @@ mod tests {
             "Day 2026-02-30: Preserved 100ms active time because this same-device resubmit reported only 10ms.".to_string(),
             "Ignored Amp changes.".to_string(),
         ];
-        assert_eq!(
-            compact(&warnings),
-            warnings
-                .iter()
-                .map(|warning| format!("- {warning}"))
-                .collect::<Vec<_>>()
-        );
+        let expected: Vec<String> = warnings
+            .iter()
+            .map(|warning| format!("- {warning}"))
+            .collect();
+        assert_eq!(compact(&warnings, false), expected);
+        assert_eq!(compact(&warnings, true), expected);
     }
 
     #[test]
@@ -220,7 +275,7 @@ mod tests {
                 (1..=4).map(move |day| format!("Day 2026-05-{day:02}: Preserved {client} because this same-device resubmit would reduce 1,{day}00 tokens to {day}."))
             })
             .collect();
-        let lines = compact(&warnings);
+        let lines = compact(&warnings, true);
         assert_eq!(lines.len(), 6);
         for client in ["hermes", "grok"] {
             assert!(lines
@@ -246,7 +301,7 @@ mod tests {
                 })
             })
             .collect();
-        let lines = compact(&warnings);
+        let lines = compact(&warnings, true);
         assert_eq!(lines.len(), 6);
         for client in ["opencode", "codex"] {
             assert!(lines.iter().any(|line| line.contains(&format!(
@@ -269,7 +324,7 @@ mod tests {
                 format!("Day 2026-10-{day:02}: Preserved {day}16300880ms active time because this same-device resubmit reported only {day}0206166ms.")
             })
             .collect();
-        let lines = compact(&warnings);
+        let lines = compact(&warnings, true);
         assert_eq!(lines.len(), 3);
         assert!(lines.iter().any(|line| line.contains(
             "Preserved active time: 4 daily decreases on this device (stored -> incoming ms):"
@@ -305,7 +360,7 @@ mod tests {
         // 1 disappeared warning for opencode (< 4, uncompacted)
         warnings.push("Day 2026-06-01: Preserved opencode because it disappeared from this same-device resubmit; kept 999 tokens.".to_string());
 
-        let lines = compact(&warnings);
+        let lines = compact(&warnings, true);
         // Header for codex disappeared
         assert!(lines[0].contains("Preserved codex: 4 days missing from this device's resubmit"));
         assert!(lines[1].contains("2026-03-01: 1,000 | 2026-03-02: 2,000"));
@@ -334,5 +389,242 @@ mod tests {
             "- Day 2026-06-01: Preserved opencode because it disappeared from this same-device resubmit; kept 999 tokens."
         );
         assert_eq!(lines.len(), 10);
+    }
+
+    #[test]
+    fn default_large_decrease_group_is_one_bounded_summary_line() {
+        let mut warnings: Vec<String> = (1..=5)
+            .map(|day| {
+                format!("Day 2026-05-{day:02}: Preserved hermes because this same-device resubmit would reduce 1,{day}00 tokens to {day}.")
+            })
+            .collect();
+        warnings.push(
+            "Ignored Amp changes because this snapshot cannot advance the device high-water."
+                .to_string(),
+        );
+        let lines = compact(&warnings, false);
+        assert_eq!(
+            lines,
+            vec![
+                "- Preserved hermes: 5 daily token decreases on this device from 2026-05-01 through 2026-05-05 (stored -> incoming)".to_string(),
+                "- Ignored Amp changes because this snapshot cannot advance the device high-water.".to_string(),
+                "  Run with --debug to see every date and value.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_large_disappeared_group_is_one_bounded_summary_line() {
+        let warnings: Vec<String> = (1..=4)
+            .map(|day| {
+                format!("Day 2026-03-{day:02}: Preserved opencode because it disappeared from this same-device resubmit; kept {day},000 tokens.")
+            })
+            .collect();
+        let lines = compact(&warnings, false);
+        assert_eq!(
+            lines,
+            vec![
+                "- Preserved opencode: 4 days missing from this device's resubmit from 2026-03-01 through 2026-03-04".to_string(),
+                "  Run with --debug to see every date and value.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_large_active_time_group_is_one_bounded_summary_line() {
+        let warnings: Vec<String> = (1..=4)
+            .map(|day| {
+                format!("Day 2026-10-{day:02}: Preserved {day}16300880ms active time because this same-device resubmit reported only {day}0206166ms.")
+            })
+            .collect();
+        let lines = compact(&warnings, false);
+        assert_eq!(
+            lines,
+            vec![
+                "- Preserved active time: 4 daily decreases on this device from 2026-10-01 through 2026-10-04 (stored -> incoming ms)".to_string(),
+                "  Run with --debug to see every date and value.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_mixed_output_is_bounded_and_keeps_small_groups_and_unrecognized() {
+        let mut warnings = Vec::new();
+        // 4 disappeared warnings for codex (large -> one summary line)
+        for day in 1..=4 {
+            warnings.push(format!("Day 2026-03-{day:02}: Preserved codex because it disappeared from this same-device resubmit; kept {day},000 tokens."));
+        }
+        // 2 decrease warnings for zcode (< 4, verbatim)
+        warnings.push("Day 2026-04-01: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400.".to_string());
+        warnings.push("Day 2026-04-02: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400.".to_string());
+        // 1 unrecognized warning
+        warnings.push(
+            "Ignored Amp changes because this snapshot cannot advance the device high-water."
+                .to_string(),
+        );
+        // 4 active-time warnings (large -> one summary line)
+        for day in 1..=4 {
+            warnings.push(format!("Day 2026-05-{day:02}: Preserved {day}000ms active time because this same-device resubmit reported only {day}00ms."));
+        }
+        // 1 disappeared warning for opencode (< 4, verbatim)
+        warnings.push("Day 2026-06-01: Preserved opencode because it disappeared from this same-device resubmit; kept 999 tokens.".to_string());
+
+        let lines = compact(&warnings, false);
+        assert_eq!(
+            lines[0],
+            "- Preserved codex: 4 days missing from this device's resubmit from 2026-03-01 through 2026-03-04"
+        );
+        assert_eq!(
+            lines[1],
+            "- Day 2026-04-01: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400."
+        );
+        assert_eq!(
+            lines[2],
+            "- Day 2026-04-02: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400."
+        );
+        assert_eq!(
+            lines[3],
+            "- Ignored Amp changes because this snapshot cannot advance the device high-water."
+        );
+        assert_eq!(
+            lines[4],
+            "- Preserved active time: 4 daily decreases on this device from 2026-05-01 through 2026-05-04 (stored -> incoming ms)"
+        );
+        assert_eq!(
+            lines[5],
+            "- Day 2026-06-01: Preserved opencode because it disappeared from this same-device resubmit; kept 999 tokens."
+        );
+        assert_eq!(lines[6], "  Run with --debug to see every date and value.");
+        assert_eq!(lines.len(), 7);
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("--debug")).count(),
+            1,
+            "exactly one --debug hint: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains(" | ")),
+            "default output must not list per-day details: {lines:?}"
+        );
+    }
+
+    fn sequential_dates(start: &str, count: usize) -> Vec<String> {
+        let start = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap();
+        (0..count)
+            .map(|offset| {
+                (start + chrono::Duration::days(offset as i64))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Regression for issue #1803: a full-history submit printed 139 daily
+    /// entries across four preservation groups (25 + 21 + 43 missing-client
+    /// dates and 50 active-time decreases) with an unrelated warning
+    /// interleaved. Default output must stay bounded while keeping the
+    /// unrelated warning, and `--debug` must retain all 139 entries in order.
+    #[test]
+    fn issue_group_sizes_default_is_bounded_and_debug_keeps_all_139_entries_in_order() {
+        let nova_dates = sequential_dates("2026-01-01", 25);
+        let quill_dates = sequential_dates("2026-02-01", 21);
+        let atlas_dates = sequential_dates("2026-03-01", 43);
+        let active_dates = sequential_dates("2026-04-01", 50);
+        assert_eq!(
+            nova_dates.len() + quill_dates.len() + atlas_dates.len() + active_dates.len(),
+            139
+        );
+
+        let mut warnings: Vec<String> = Vec::new();
+        for date in &nova_dates {
+            warnings.push(format!("Day {date}: Preserved nova because it disappeared from this same-device resubmit; kept 1,000 tokens."));
+        }
+        for date in &quill_dates {
+            warnings.push(format!("Day {date}: Preserved quill because it disappeared from this same-device resubmit; kept 2,000 tokens."));
+        }
+        warnings.push(
+            "Ignored Amp changes because this snapshot cannot advance the device high-water."
+                .to_string(),
+        );
+        for date in &atlas_dates {
+            warnings.push(format!("Day {date}: Preserved atlas because it disappeared from this same-device resubmit; kept 3,000 tokens."));
+        }
+        for date in &active_dates {
+            warnings.push(format!("Day {date}: Preserved 100000ms active time because this same-device resubmit reported only 90000ms."));
+        }
+
+        let default_lines = compact(&warnings, false);
+        assert_eq!(default_lines.len(), 6);
+        assert_eq!(
+            default_lines[0],
+            "- Preserved nova: 25 days missing from this device's resubmit from 2026-01-01 through 2026-01-25"
+        );
+        assert_eq!(
+            default_lines[1],
+            "- Preserved quill: 21 days missing from this device's resubmit from 2026-02-01 through 2026-02-21"
+        );
+        assert_eq!(
+            default_lines[2],
+            "- Ignored Amp changes because this snapshot cannot advance the device high-water."
+        );
+        assert_eq!(
+            default_lines[3],
+            "- Preserved atlas: 43 days missing from this device's resubmit from 2026-03-01 through 2026-04-12"
+        );
+        assert_eq!(
+            default_lines[4],
+            "- Preserved active time: 50 daily decreases on this device from 2026-04-01 through 2026-05-20 (stored -> incoming ms)"
+        );
+        assert_eq!(
+            default_lines[5],
+            "  Run with --debug to see every date and value."
+        );
+        assert_eq!(
+            default_lines
+                .iter()
+                .filter(|line| line.contains("--debug"))
+                .count(),
+            1,
+            "exactly one --debug hint: {default_lines:?}"
+        );
+
+        let debug_lines = compact(&warnings, true);
+        // 4 headers + 13/11/22/25 detail lines + 1 unrelated warning.
+        assert_eq!(debug_lines.len(), 76);
+        // nova fills 0..14, quill 14..26, so the unrelated warning lands at 26.
+        assert_eq!(
+            debug_lines[26],
+            "- Ignored Amp changes because this snapshot cannot advance the device high-water."
+        );
+
+        // Every one of the 139 entries survives in --debug output, once, and
+        // each group's days stay in ascending order.
+        let mut previous_hit: Option<usize> = None;
+        for (dates, kept) in [
+            (&nova_dates, Some("1,000")),
+            (&quill_dates, Some("2,000")),
+            (&atlas_dates, Some("3,000")),
+            (&active_dates, None),
+        ] {
+            for date in dates {
+                let detail = match kept {
+                    Some(kept) => format!("{date}: {kept}"),
+                    None => format!("{date}: 100000 -> 90000"),
+                };
+                let hits: Vec<usize> = debug_lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line.contains(&detail))
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(hits.len(), 1, "{detail}");
+                let hit = hits[0];
+                if let Some(previous) = previous_hit {
+                    // Two details share a line, so equal indices are in order.
+                    assert!(hit >= previous, "{detail} out of order");
+                }
+                previous_hit = Some(hit);
+            }
+            previous_hit = None;
+        }
     }
 }
