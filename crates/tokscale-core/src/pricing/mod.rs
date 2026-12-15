@@ -3654,7 +3654,7 @@ fn display_model_id(raw_model: &str) -> Option<String> {
 fn warn_incomplete_pricing_once(raw_model: &str, fired: &std::sync::Once) {
     fired.call_once(|| {
         let example = display_model_id(raw_model)
-            .map(|id| format!(" Example unpriced model id: {id}."))
+            .map(|id| format!(" Example affected model id: {id}."))
             .unwrap_or_default();
         crate::tui_signal::emit_or_defer_stderr(format!(
             "tokscale: some usage is partial, unpriced, or has stale pricing; cost totals may be incomplete.{example} Run `tokscale pricing explain --json --no-spinner` for local billing-channel details."
@@ -3706,7 +3706,7 @@ mod incomplete_pricing_warning_tests {
         let warnings = drain_warnings();
         assert_eq!(warnings.len(), 1, "the warning must stay a single emission");
         assert!(
-            warnings[0].contains("Example unpriced model id: dfmodel."),
+            warnings[0].contains("Example affected model id: dfmodel."),
             "the one emission must name the triggering model id, got: {}",
             warnings[0]
         );
@@ -3728,7 +3728,7 @@ mod incomplete_pricing_warning_tests {
 
         let warnings = drain_warnings();
         assert_eq!(warnings.len(), 1);
-        let capped = format!("Example unpriced model id: {}...", "m".repeat(64));
+        let capped = format!("Example affected model id: {}...", "m".repeat(64));
         assert!(
             warnings[0].contains(&capped),
             "the id must be length-capped, got: {}",
@@ -3752,7 +3752,7 @@ mod incomplete_pricing_warning_tests {
         let warnings = drain_warnings();
         assert_eq!(warnings.len(), 1);
         assert!(
-            !warnings[0].contains("Example unpriced model id"),
+            !warnings[0].contains("Example affected model id"),
             "an unrenderable id must not produce a garbage example, got: {}",
             warnings[0]
         );
