@@ -834,7 +834,12 @@ fn factory_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Opti
         .contains(&ClientFilter::FactoryCloud)
         .then(|| {
             let usage = crate::factory_cloud::get_factory_cloud_cache_dir().join("usage.json");
-            tokscale_core::sessions::factory_cloud::report_scope_identity(&usage)
+            // Older snapshots may have been relabeled after scanning. This
+            // namespace contains only aggregates without subscription rows.
+            format!(
+                "tui-analytics-v2:{}",
+                sessions::factory_cloud::report_scope_identity(&usage)
+            )
         })
 }
 

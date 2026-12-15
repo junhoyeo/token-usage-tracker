@@ -8984,6 +8984,7 @@ mod tests {
                     Some(&pricing),
                     requirement,
                     None,
+                    crate::sessions::factory_cloud::SubscriptionScope::Verified(None),
                 ))
                 .unwrap()
         };
@@ -9157,6 +9158,7 @@ mod tests {
                 None,
                 crate::GraphPricingRequirement::LenientSourceOnly,
                 None,
+                crate::sessions::factory_cloud::SubscriptionScope::Verified(None),
             ))
             .unwrap();
         let day = &graph.contributions[0];

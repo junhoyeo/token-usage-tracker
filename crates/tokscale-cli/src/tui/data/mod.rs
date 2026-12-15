@@ -7,9 +7,9 @@ use tokio::runtime::{Handle, Runtime};
 
 use tokscale_core::sessions::UnifiedMessage;
 use tokscale_core::{
-    model_name_for_grouping, normalize_model_for_grouping, parse_local_unified_messages,
-    parse_local_unified_messages_deferred, sessions, ClientId, GroupBy, LocalParseOptions,
-    ModelPerformance, PendingSourceCacheSave, WorktreeRollup,
+    model_name_for_grouping, normalize_model_for_grouping, parse_local_unified_messages_deferred,
+    parse_local_unified_messages_with_factory_session, sessions, ClientId, GroupBy,
+    LocalParseOptions, ModelPerformance, PendingSourceCacheSave, WorktreeRollup,
 };
 
 /// Returns the scanner settings that `DataLoader` should use when building
@@ -738,7 +738,7 @@ impl DataLoader {
         if include_synthetic {
             sources.push("synthetic".to_string());
         }
-        self.load_for_sources(sources, group_by)
+        self.load_for_sources(sources, group_by, None)
     }
 
     /// Keep filter IDs verbatim: `9router` shares a parser with `gjc` but
@@ -747,6 +747,7 @@ impl DataLoader {
         &self,
         sources: Vec<String>,
         group_by: &GroupBy,
+        verified_factory_session: Option<&str>,
     ) -> Result<UsageData> {
         let home = crate::paths::home_dir()
             .ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?
@@ -767,13 +768,19 @@ impl DataLoader {
             std::thread::scope(|s| {
                 s.spawn(|| {
                     let rt = Runtime::new().map_err(|e| e.to_string())?;
-                    rt.block_on(parse_local_unified_messages(opts))
+                    rt.block_on(parse_local_unified_messages_with_factory_session(
+                        opts,
+                        verified_factory_session,
+                    ))
                 })
                 .join()
                 .unwrap_or_else(|_| Err("data loader thread panicked".to_string()))
             })
         } else {
-            Runtime::new()?.block_on(parse_local_unified_messages(opts))
+            Runtime::new()?.block_on(parse_local_unified_messages_with_factory_session(
+                opts,
+                verified_factory_session,
+            ))
         }
         .map_err(anyhow::Error::msg)?;
 
