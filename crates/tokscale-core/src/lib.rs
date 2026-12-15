@@ -8128,7 +8128,7 @@ fn apply_pricing_if_available(
         message.cost > 0.0 || message.estimate_status == sessions::EstimateStatus::StaleEstimate;
     let Some(pricing) = pricing else {
         if message.tokens.total() > 0 {
-            pricing::warn_incomplete_pricing();
+            pricing::warn_incomplete_pricing(&message.model_id);
         }
         message.cost = 0.0;
         message.cost_source = CostSource::Unknown;

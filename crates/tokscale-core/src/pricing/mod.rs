@@ -849,7 +849,7 @@ impl PricingService {
     pub fn estimate_message(&self, message: &crate::UnifiedMessage) -> PricingEstimate {
         let mut estimate = self.estimate_context(&message.pricing_context(), &message.tokens);
         if !message.has_authoritative_cost() && message.tokens.total() > 0 && !estimate.coverage {
-            warn_incomplete_pricing();
+            warn_incomplete_pricing(&message.model_id);
         }
         if message.client == "zed"
             && message
@@ -3631,8 +3631,172 @@ pub struct PricingExplanation {
     pub estimate_status: crate::sessions::EstimateStatus,
 }
 
-/// Reports incomplete local totals without contaminating JSON stdout.
-pub fn warn_incomplete_pricing() {
+/// A display example from a bare model identifier, never a configured path.
+fn display_model_id(raw_model: &str) -> Option<String> {
+    let label = raw_model.trim();
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+
+    let mut id = label[..label.len().min(64)].to_owned();
+    if id.len() < label.len() {
+        id.push_str("...");
+    }
+    Some(id)
+}
+
+/// Renders the warning's single emission, named by the caller's [`Once`] so
+/// tests can drive it with a local flag instead of resetting process state.
+fn warn_incomplete_pricing_once(raw_model: &str, fired: &std::sync::Once) {
+    fired.call_once(|| {
+        let example = display_model_id(raw_model)
+            .map(|id| format!(" Example affected model id: {id}."))
+            .unwrap_or_default();
+        crate::tui_signal::emit_or_defer_stderr(format!(
+            "tokscale: some usage is partial, unpriced, or has stale pricing; cost totals may be incomplete.{example} Run `tokscale pricing explain --json --no-spinner` for local billing-channel details."
+        ));
+    });
+}
+
+/// Reports incomplete local totals without contaminating JSON stdout. The
+/// process emits this warning once; the one emission names the triggering
+/// model id as a bounded example (#1768) so `$0.00` cannot read as "free",
+/// while `tokscale pricing explain --json` remains the authoritative per-row
+/// list.
+pub fn warn_incomplete_pricing(raw_model: &str) {
     static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| crate::tui_signal::emit_or_defer_stderr("tokscale: some usage is partial, unpriced, or has stale pricing; cost totals may be incomplete. Run `tokscale pricing explain --json --no-spinner` for local billing-channel details.".into()));
+    warn_incomplete_pricing_once(raw_model, &WARNED);
+}
+
+#[cfg(test)]
+mod incomplete_pricing_warning_tests {
+    use super::*;
+
+    fn drain_warnings() -> Vec<String> {
+        crate::tui_signal::take_deferred_stderr_for_test()
+            .into_iter()
+            .filter(|message| message.contains("some usage is partial, unpriced"))
+            .collect()
+    }
+
+    /// Test scaffolding: quiet TUI-deferred mode with an empty queue, restored
+    /// on drop. Emissions are driven through a local [`Once`], so no
+    /// process-global warning state is read or reset here.
+    fn fresh_warning_scope() -> crate::tui_signal::TuiActiveGuard {
+        let mut tui = crate::tui_signal::TuiActiveGuard::capture();
+        tui.set(false);
+        let _cleared = drain_warnings();
+        tui.set(true);
+        tui
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unpriced_warning_names_the_triggering_model_once() {
+        let mut tui = fresh_warning_scope();
+
+        let fired = std::sync::Once::new();
+        warn_incomplete_pricing_once("dfmodel", &fired);
+        warn_incomplete_pricing_once("qfmodel", &fired);
+
+        let warnings = drain_warnings();
+        assert_eq!(warnings.len(), 1, "the warning must stay a single emission");
+        assert!(
+            warnings[0].contains("Example affected model id: dfmodel."),
+            "the one emission must name the triggering model id, got: {}",
+            warnings[0]
+        );
+        assert!(
+            !warnings[0].contains("qfmodel"),
+            "the example is the first observed id, not a registry"
+        );
+
+        tui.set(false);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unpriced_warning_truncates_oversized_model_ids() {
+        let mut tui = fresh_warning_scope();
+
+        let long_id = "m".repeat(100);
+        warn_incomplete_pricing_once(&long_id, &std::sync::Once::new());
+
+        let warnings = drain_warnings();
+        assert_eq!(warnings.len(), 1);
+        let capped = format!("Example affected model id: {}...", "m".repeat(64));
+        assert!(
+            warnings[0].contains(&capped),
+            "the id must be length-capped, got: {}",
+            warnings[0]
+        );
+        assert!(
+            !warnings[0].contains(&"m".repeat(65)),
+            "nothing past the cap may leak"
+        );
+
+        tui.set(false);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unpriced_warning_falls_back_to_the_generic_line_for_blank_ids() {
+        let mut tui = fresh_warning_scope();
+
+        warn_incomplete_pricing_once("   ", &std::sync::Once::new());
+
+        let warnings = drain_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            !warnings[0].contains("Example affected model id"),
+            "an unrenderable id must not produce a garbage example, got: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("Run `tokscale pricing explain --json --no-spinner`"),
+            "the explain hint must survive the fallback"
+        );
+
+        tui.set(false);
+    }
+
+    #[test]
+    fn display_model_id_caps_long_ids_without_leaking_the_tail() {
+        let long_id = "m".repeat(100);
+        assert_eq!(
+            display_model_id(&long_id),
+            Some(format!("{}...", "m".repeat(64)))
+        );
+    }
+
+    #[test]
+    fn display_model_id_rejects_multiline_control_and_blank_labels() {
+        assert_eq!(display_model_id("   "), None);
+        assert_eq!(display_model_id("a\nb"), None);
+        assert_eq!(display_model_id("a\tb"), None);
+        assert_eq!(display_model_id("\u{7}"), None);
+    }
+
+    #[test]
+    fn display_model_id_rejects_path_like_and_url_like_strings() {
+        assert_eq!(display_model_id("/Users/someone/transcript.jsonl"), None);
+        assert_eq!(display_model_id(r"\\server\\share"), None);
+        assert_eq!(display_model_id(r"C:\\Users\\someone"), None);
+        assert_eq!(display_model_id("back\\slash"), None);
+        assert_eq!(display_model_id("https://models.example/id"), None);
+    }
+
+    #[test]
+    fn display_model_id_prints_bare_labels_without_path_components() {
+        assert_eq!(
+            display_model_id("slot.name_1-a"),
+            Some("slot.name_1-a".into())
+        );
+        assert_eq!(display_model_id("private/models/local-model"), None);
+        assert_eq!(display_model_id("C:relative-path"), None);
+    }
 }
