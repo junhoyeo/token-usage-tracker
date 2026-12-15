@@ -10271,11 +10271,14 @@ fn orca_replica_names(scan: &scanner::ScanResult) -> HashSet<&std::ffi::OsStr> {
         if !seen.insert(name) {
             duplicates.insert(name);
         }
-        if path
-            .ancestors()
-            .nth(3)
-            .is_some_and(|p| p.ends_with("orca/agy-sessions"))
-        {
+        if path.ancestors().nth(3).is_some_and(|p| {
+            p.parent().is_some_and(|parent| parent.ends_with("orca"))
+                && p.file_name().is_some_and(|name| {
+                    scanner::ORCA_ANTIGRAVITY_SESSION_CONTAINERS
+                        .iter()
+                        .any(|container| name == *container)
+                })
+        }) {
             orca.insert(name);
         }
     }
@@ -10830,12 +10833,18 @@ mod tests {
 
     #[test]
     fn antigravity_orca_replicas_preserve_both_tails_and_recount_coverage() {
+        for container in scanner::ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
+            assert_antigravity_orca_replica_coverage(container);
+        }
+    }
+
+    fn assert_antigravity_orca_replica_coverage(container: &str) {
         use crate::sessions::antigravity_cli::write_test_conversation_for_cache;
         let dir = tempfile::tempdir().unwrap();
         let default = dir.path().join(".gemini/antigravity-cli/conversations");
         let orca = dir
             .path()
-            .join(".config/orca/agy-sessions/abc/conversations");
+            .join(format!(".config/orca/{container}/abc/conversations"));
         std::fs::create_dir_all(&default).unwrap();
         std::fs::create_dir_all(&orca).unwrap();
         let model = Some("gemini-3-flash-a");
@@ -21760,6 +21769,81 @@ mod tests {
         assert!(messages
             .iter()
             .any(|m| m.dedup_key.as_deref() == Some("msg_unmigrated")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_all_messages_dedupes_across_default_and_orca_opencode_dbs() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+
+        let default_dir = source_home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let default_conn = create_opencode_sqlite_db(&default_dir.join("opencode.db"));
+        for (id, ts, input) in [
+            ("msg_shared", 1_780_000_000_000.0, 100),
+            ("msg_default_old", 1_779_900_000_000.0, 250),
+        ] {
+            default_conn
+                .execute(
+                    "INSERT INTO message (id, session_id, data) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        id,
+                        "ses_default",
+                        build_opencode_sqlite_payload(ts, ts + 500.0, input, 10, 0, 0, 0, 0.01)
+                    ],
+                )
+                .unwrap();
+        }
+        drop(default_conn);
+
+        let orca_dir = source_home.path().join(
+            "Library/Application Support/orca/managed-data-accounts/opencode/acct-1/data/opencode",
+        );
+        std::fs::create_dir_all(&orca_dir).unwrap();
+        let orca_conn = create_opencode_sqlite_db(&orca_dir.join("opencode.db"));
+        for (id, ts, input) in [
+            ("msg_shared", 1_780_000_000_000.0, 100),
+            ("msg_orca_nov", 1_795_400_000_000.0, 400),
+        ] {
+            orca_conn
+                .execute(
+                    "INSERT INTO message (id, session_id, data) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        id,
+                        "ses_orca",
+                        build_opencode_sqlite_payload(ts, ts + 500.0, input, 20, 0, 0, 0, 0.02)
+                    ],
+                )
+                .unwrap();
+        }
+        drop(orca_conn);
+
+        for pass in ["cold", "warm"] {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["opencode".to_string()],
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            assert_eq!(messages.len(), 3, "{pass} pass");
+            assert_eq!(
+                messages.iter().map(|m| m.tokens.input).sum::<i64>(),
+                750,
+                "{pass} pass"
+            );
+            let keys: HashSet<&str> = messages
+                .iter()
+                .filter_map(|m| m.dedup_key.as_deref())
+                .collect();
+            assert_eq!(
+                keys,
+                HashSet::from(["msg_shared", "msg_default_old", "msg_orca_nov"]),
+                "{pass} pass"
+            );
+        }
     }
 
     #[test]

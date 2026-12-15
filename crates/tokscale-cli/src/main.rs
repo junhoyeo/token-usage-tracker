@@ -5102,17 +5102,35 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     exists: roots[1].exists(),
                 });
             }
+            if client == ClientId::OpenCode {
+                for db_path in tokscale_core::scanner::discover_all_opencode_dbs(
+                    &home_dir_str,
+                    use_env_roots,
+                    &scanner_settings.opencode_db_paths,
+                ) {
+                    let path_str = db_path.to_string_lossy().to_string();
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
+                        additional_paths.push(AdditionalPath {
+                            path: path_str,
+                            exists: db_path.exists(),
+                        });
+                    }
+                }
+            }
             if client == ClientId::Copilot {
-                let session_state = home_dir.join(".copilot/session-state");
-                additional_paths.push(AdditionalPath {
-                    path: session_state.to_string_lossy().to_string(),
-                    exists: session_state.exists(),
-                });
-                let session_store = home_dir.join(".copilot/session-store.db");
-                additional_paths.push(AdditionalPath {
-                    path: session_store.to_string_lossy().to_string(),
-                    exists: session_store.exists(),
-                });
+                let copilot_home = client
+                    .data()
+                    .root
+                    .resolve_with_env_strategy(&home_dir_str, use_env_roots);
+                for relative in ["session-state", "session-store.db", "data.db"] {
+                    let path = Path::new(&copilot_home).join(relative);
+                    additional_paths.push(AdditionalPath {
+                        path: path.to_string_lossy().into_owned(),
+                        exists: path.exists(),
+                    });
+                }
             }
             if client == ClientId::Zcode {
                 let path = home_dir.join(".zcode/cli/db/db.sqlite");

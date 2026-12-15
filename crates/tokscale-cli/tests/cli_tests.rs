@@ -1125,6 +1125,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("COPILOT_HOME")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
@@ -1176,6 +1177,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("COPILOT_HOME")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
@@ -2730,6 +2732,98 @@ fn test_clients_home_override_ignores_copilot_exporter_env() {
         copilot.get("exporterStatus").is_none(),
         "explicit --home diagnostics must not report host COPILOT_OTEL_FILE_EXPORTER_PATH: {copilot:#?}"
     );
+}
+
+#[test]
+fn test_clients_json_copilot_home_reports_the_authoritative_paths() {
+    let home = create_empty_fixture_dir();
+    let custom = TempDir::new().unwrap();
+    let default = home.path().join(".copilot");
+    fs::create_dir_all(default.join("otel")).unwrap();
+    fs::create_dir_all(custom.path().join("session-state")).unwrap();
+    for name in ["session-store.db", "data.db"] {
+        fs::write(custom.path().join(name), []).unwrap();
+    }
+
+    for (explicit, root) in [(false, custom.path()), (true, default.as_path())] {
+        let mut cmd = cmd_with_home(home.path());
+        cmd.env("COPILOT_HOME", custom.path());
+        if explicit {
+            cmd.arg("--home").arg(home.path());
+        }
+        let output = cmd
+            .args(["clients", "--json", "--no-spinner"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let copilot = json["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client"] == "copilot")
+            .unwrap();
+        assert_eq!(
+            copilot["sessionsPath"],
+            serde_json::json!(root.join("otel"))
+        );
+        // The default OTEL directory exists; the override's OTEL directory doesn't.
+        assert_eq!(copilot["sessionsPathExists"], explicit);
+        assert_eq!(
+            copilot["additionalPaths"],
+            serde_json::json!(["session-state", "session-store.db", "data.db"]
+                .map(|name| { serde_json::json!({"path": root.join(name), "exists": !explicit}) }))
+        );
+    }
+}
+
+#[test]
+fn test_clients_json_lists_default_and_orca_opencode_databases() {
+    let home = create_empty_fixture_dir();
+    let primary = home.path().join(".local/share/opencode/opencode.db");
+    let orca = home.path().join(
+        "Library/Application Support/orca/managed-data-accounts/opencode/test/data/opencode/opencode-stable.db",
+    );
+    fs::create_dir_all(orca.parent().unwrap()).unwrap();
+    for path in [&primary, &orca] {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)",
+        )
+        .unwrap();
+    }
+
+    let output = cmd_with_home(home.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let opencode = json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "opencode")
+        .unwrap();
+    let paths = opencode["additionalPaths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    for relative in [
+        ".local/share/opencode/opencode.db",
+        "Library/Application Support/orca/managed-data-accounts/opencode/test/data/opencode/opencode-stable.db",
+    ] {
+        assert!(paths.contains(&serde_json::json!({
+            "path": client_scan_path(home.path(), relative),
+            "exists": true,
+        })));
+    }
 }
 
 #[test]

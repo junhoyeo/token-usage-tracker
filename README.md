@@ -1815,7 +1815,7 @@ If you launched opencode with `OPENCODE_DB` pointing at a file outside `~/.local
 }
 ```
 
-Paths are merged with auto-discovery, deduped by canonical path, and non-existent entries are silently skipped (so stale config never breaks a scan). `opencode.db-wal`, `opencode.db-shm`, and other SQLite sidecars are rejected.
+Paths are merged with auto-discovery, deduped by canonical path, and non-existent entries are silently skipped (so stale config never breaks a scan). Auto-discovery includes Orca-managed accounts under `orca/managed-data-accounts/opencode/<account>/data/opencode` in the platform app-data directory. `opencode.db-wal`, `opencode.db-shm`, and other SQLite sidecars are rejected.
 
 If you keep sessions outside Tokscale's default home-root locations, you can also persist extra scan roots per client:
 
@@ -1900,6 +1900,8 @@ Account activity may cover usage outside this device's retained rollouts, but it
 ### Copilot CLI
 
 Location: `~/.copilot/session-store.db` (CLI usage events; no OTEL required), `~/.copilot/otel/*.jsonl` or the explicit path in `COPILOT_OTEL_FILE_EXPORTER_PATH`, and Desktop `~/.copilot/data.db`
+
+When `COPILOT_HOME` is set, Tokscale looks for the Copilot stores, session-state and OTEL files under that directory instead of `~/.copilot`. An explicit `--home` ignores `COPILOT_HOME`; `COPILOT_OTEL_FILE_EXPORTER_PATH` is a separate input for scans that use environment paths.
 
 Copilot CLI usage is read from `session-store.db` by default. File-exported OpenTelemetry JSONL is still supported and wins per session when both exist. Enable OTEL before running Copilot:
 
