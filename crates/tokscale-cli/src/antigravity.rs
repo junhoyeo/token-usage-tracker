@@ -2503,21 +2503,23 @@ fn rpc_request_with_deadline(
         .with_context(|| format!("HTTPS RPC failed for Antigravity RPC {method}"));
     }
 
-    match rpc_request_plain_http(
+    match open_plain_http_rpc_response(
         connection,
         method,
         body,
         rpc_timeout_for_deadline(deadline)?,
     ) {
-        Ok(value) => {
+        Ok((mut reader, status)) => {
+            // Once the peer speaks HTTP, neither an application error nor an
+            // invalid response body is a reason to resend the RPC over TLS.
             remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
-            Ok(value)
+            if status != 200 {
+                anyhow::bail!("Antigravity RPC {method} failed with status {status}");
+            }
+            let response_body = read_plain_http_rpc_body(&mut reader)?;
+            Ok(serde_json::from_str(&response_body)?)
         }
         Err(http_err) => {
-            if is_rpc_cap_error(&http_err) {
-                remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
-                return Err(http_err);
-            }
             let value = https_rpc_request(
                 connection,
                 method,
@@ -2930,12 +2932,14 @@ pub(crate) async fn read_reqwest_response_with_cap(
     Ok(String::from_utf8(body)?)
 }
 
-fn rpc_request_plain_http(
+const MAX_RPC_HEADER_BYTES: u64 = 32 * 1024;
+
+fn open_plain_http_rpc_response(
     connection: &AntigravityConnection,
     method: &str,
     body: &Value,
     timeout: Duration,
-) -> Result<Value> {
+) -> Result<(BufReader<TcpStream>, u16)> {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], connection.port));
     let mut stream = TcpStream::connect_timeout(&address, timeout).with_context(|| {
         format!(
@@ -2961,19 +2965,35 @@ fn rpc_request_plain_http(
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
+    reader
+        .by_ref()
+        .take(MAX_RPC_HEADER_BYTES)
+        .read_line(&mut status_line)?;
 
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut parts = status_line.split_ascii_whitespace();
+    if !status_line.ends_with('\n') || !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        anyhow::bail!("Malformed HTTP response from Antigravity RPC");
+    }
+    let status = parts
+        .next()
+        .filter(|value| value.len() == 3 && value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<u16>().ok())
+        .filter(|status| (100..600).contains(status))
         .ok_or_else(|| anyhow::anyhow!("Malformed HTTP response from Antigravity RPC"))?;
+    Ok((reader, status))
+}
 
+fn read_plain_http_rpc_body(reader: &mut BufReader<TcpStream>) -> Result<String> {
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut headers = reader.by_ref().take(MAX_RPC_HEADER_BYTES);
+    let mut header = String::new();
     loop {
-        let mut header = String::new();
-        reader.read_line(&mut header)?;
+        header.clear();
+        headers.read_line(&mut header)?;
+        if !header.ends_with('\n') {
+            anyhow::bail!("Incomplete or oversized headers from Antigravity RPC");
+        }
         let trimmed = header.trim();
         if trimmed.is_empty() {
             break;
@@ -2989,44 +3009,26 @@ fn rpc_request_plain_http(
     }
 
     let cap = max_rpc_body_bytes();
-    let response_body = if chunked {
-        read_chunked_body(&mut reader)?
+    if chunked {
+        read_chunked_body_with_cap(reader, cap)
     } else if let Some(length) = content_length {
         if length > cap {
             return Err(anyhow::Error::new(RpcBodyCapError { length, cap }));
         }
         let mut bytes = vec![0_u8; length];
         reader.read_exact(&mut bytes)?;
-        String::from_utf8(bytes)?
+        Ok(String::from_utf8(bytes)?)
     } else {
         let mut text = String::new();
-        reader
-            .by_ref()
-            .take(cap as u64 + 1)
-            .read_to_string(&mut text)?;
+        reader.take(cap as u64 + 1).read_to_string(&mut text)?;
         if text.len() > cap {
             return Err(anyhow::Error::new(RpcBodyCapError {
                 length: text.len(),
                 cap,
             }));
         }
-        text
-    };
-
-    if status_code != 200 {
-        return Err(anyhow::anyhow!(
-            "Antigravity RPC {} failed with status {}: {}",
-            method,
-            status_code,
-            response_body
-        ));
+        Ok(text)
     }
-
-    Ok(serde_json::from_str(&response_body)?)
-}
-
-fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<String> {
-    read_chunked_body_with_cap(reader, max_rpc_body_bytes())
 }
 
 fn read_chunked_body_prefix(
@@ -3066,7 +3068,13 @@ fn read_chunked_body_with_cap(
     let mut body = Vec::new();
     loop {
         let mut size_line = String::new();
-        reader.read_line(&mut size_line)?;
+        reader
+            .by_ref()
+            .take(MAX_RPC_HEADER_BYTES)
+            .read_line(&mut size_line)?;
+        if !size_line.ends_with('\n') {
+            anyhow::bail!("Incomplete or oversized chunk header from Antigravity RPC");
+        }
         let chunk_size = parse_chunk_size_line(&size_line)?;
         if chunk_size == 0 {
             break;
@@ -5290,6 +5298,25 @@ mod tests {
         port
     }
 
+    fn serve_once_with_status(status: &str, body: &str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+        });
+        port
+    }
+
     /// Listener that classifies each connection by its first byte and then
     /// closes without answering: a TLS ClientHello starts with 0x16, a
     /// plaintext Connect POST with `P`. Closing silently is what makes the
@@ -5325,6 +5352,60 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         counter.load(Ordering::SeqCst)
+    }
+
+    fn rpc_for_http_status(
+        status: &str,
+        response: &str,
+        method: &str,
+        request: &Value,
+    ) -> Result<Value> {
+        let port = serve_once_with_status(status, response);
+        rpc_transport_cache().lock().unwrap().remove(&port);
+        let connection = AntigravityConnection {
+            pid: std::process::id(),
+            port,
+            csrf_token: String::new(),
+            fingerprint: format!("http-status-fixture:{port}"),
+        };
+        let result = rpc_request(&connection, method, request);
+        assert_eq!(
+            cached_rpc_transport(connection.pid, port),
+            Some(RpcTransport::PlainHttp)
+        );
+        result
+    }
+
+    #[test]
+    fn http_rpc_rejection_does_not_retry_over_https() {
+        let method = "GetCascadeTrajectoryGeneratorMetadata";
+        let body = serde_json::json!({ "cascadeId": "fixture-session" });
+        for (status_line, code, response) in [
+            ("401 Unauthorized", 401, ""),
+            ("403 Forbidden", 403, ""),
+            ("404 Not Found", 404, r#"{"code":"not_found"}"#),
+            ("429 Too Many Requests", 429, ""),
+            ("500 Internal Server Error", 500, ""),
+        ] {
+            assert_eq!(
+                rpc_for_http_status(status_line, response, method, &body)
+                    .unwrap_err()
+                    .to_string(),
+                format!("Antigravity RPC {method} failed with status {code}")
+            );
+        }
+    }
+
+    #[test]
+    fn http_rpc_invalid_success_body_does_not_retry_over_https() {
+        let error = rpc_for_http_status(
+            "200 OK",
+            "not json",
+            "GetAllCascadeTrajectories",
+            &serde_json::json!({}),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<serde_json::Error>().is_some());
     }
 
     #[test]
