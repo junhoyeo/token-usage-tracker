@@ -878,6 +878,20 @@ pub(crate) fn parse_droid_snapshot(
                     )
                 };
                 match parsed {
+                    Some((turns, offset))
+                        if size > MAX_TRANSCRIPT_BYTES && offset < size && !turns.is_empty() =>
+                    {
+                        // A cold snapshot has no paid prefix to keep. The
+                        // partial tail may already be included in the totals,
+                        // so defer the whole split and resample from zero.
+                        (
+                            Vec::new(),
+                            Some(DroidCheckpoint {
+                                accrued_offset: 0,
+                                pending_messages: 1,
+                            }),
+                        )
+                    }
                     Some((turns, offset)) => (
                         turns,
                         Some(DroidCheckpoint {
@@ -1392,6 +1406,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated.messages, cold.messages);
+    }
+
+    #[test]
+    fn cold_oversized_partial_tail_reconciles_without_counter_increase() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = write_session(
+            dir.path(),
+            "cold-partial-tail",
+            r#"{"inputTokens":400,"outputTokens":100,"cacheReadTokens":40,"cacheCreationTokens":10,"thinkingTokens":5}"#,
+            &[],
+        );
+        let jsonl = droid_jsonl_path(&settings).unwrap();
+        let mut file = File::create(&jsonl).unwrap();
+        let first = "2026-08-07T09:00:00Z";
+        let last = "2026-08-09T11:00:00Z";
+        writeln!(file, "{}", assistant_with_model(first, 20, "gpt-4o")).unwrap();
+        file.seek(SeekFrom::Start(MAX_TRANSCRIPT_BYTES)).unwrap();
+        writeln!(file).unwrap();
+        let reply = assistant_with_model(last, 20, "claude-sonnet-4");
+        let (head, tail) = reply.split_at(reply.len() - 1);
+        write!(file, "{head}").unwrap();
+        let parse = |previous| {
+            parse_droid_snapshot(
+                &settings,
+                TranscriptSize::Fingerprinted(Some(file.metadata().unwrap().len())),
+                previous,
+            )
+            .unwrap()
+        };
+        let cold = parse(None);
+        assert_eq!(cold.messages.len(), 1);
+        let totals = cold.messages[0].tokens.clone();
+        assert_eq!(totals.total(), 555);
+
+        // Append only the missing closing brace, with no newline or new settings.
+        write!(&file, "{tail}").unwrap();
+        let settled = parse(Some((&cold.messages, cold.checkpoint.unwrap())));
+        let observed: Vec<_> = settled
+            .messages
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.timestamp, m.message_count))
+            .collect();
+        let timestamp = |s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        assert_eq!(
+            observed,
+            [
+                ("gpt-4o", timestamp(first), 1),
+                ("claude-sonnet-4", timestamp(last), 1)
+            ]
+        );
+        let mut settled_totals = TokenBreakdown::default();
+        for message in &settled.messages {
+            settled_totals += &message.tokens;
+        }
+        assert_eq!(settled_totals, totals);
+        let checkpoint = settled.checkpoint.unwrap();
+        assert_eq!(checkpoint.accrued_offset, file.metadata().unwrap().len());
+        assert_eq!(checkpoint.pending_messages, 0);
+        let pending = cold.checkpoint.unwrap();
+        assert_eq!(pending.accrued_offset, 0);
+        assert_eq!(pending.pending_messages, 1);
+        assert_eq!(
+            cold.messages[0].timestamp,
+            file_modified_timestamp_ms_opt(&settings).unwrap()
+        );
+        assert_eq!(
+            parse(Some((&settled.messages, checkpoint))).messages,
+            settled.messages
+        );
     }
 
     #[test]
