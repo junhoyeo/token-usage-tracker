@@ -1066,17 +1066,18 @@ fn join_native_path(root: &std::path::Path, relative: &str) -> std::path::PathBu
 ///
 /// Stable and Insiders builds use sibling application directories beneath the
 /// Gemini home. The client definition already scans the stable root under
-/// `<home>/.gemini`; add the Insiders sibling there, plus both app roots under
-/// a distinct `GEMINI_CLI_HOME`. Explicit `--home` scans disable that override,
+/// `<home>/.gemini`; add the IDE and Insiders siblings there, plus all three
+/// app roots under a distinct `GEMINI_CLI_HOME`. Explicit `--home` scans disable that override,
 /// and canonical Gemini homes are deduplicated before roots are expanded.
 fn additional_antigravity_extension_conversation_roots(
     home_dir: &str,
     use_env_roots: bool,
 ) -> Vec<PathBuf> {
     let default_gemini_home = join_native_path(Path::new(home_dir), ".gemini");
-    let mut roots = vec![default_gemini_home
-        .join("antigravity-insiders")
-        .join("conversations")];
+    let mut roots: Vec<_> = ["antigravity-ide", "antigravity-insiders"]
+        .into_iter()
+        .map(|app_dir| default_gemini_home.join(app_dir).join("conversations"))
+        .collect();
 
     if use_env_roots {
         let env_gemini_home = PathBuf::from(
@@ -1092,7 +1093,7 @@ fn additional_antigravity_extension_conversation_roots(
             std::fs::canonicalize(&env_gemini_home).unwrap_or_else(|_| env_gemini_home.clone());
         if env_key != default_key {
             roots.extend(
-                ["antigravity", "antigravity-insiders"]
+                ["antigravity", "antigravity-ide", "antigravity-insiders"]
                     .into_iter()
                     .map(|app_dir| env_gemini_home.join(app_dir).join("conversations")),
             );
@@ -1140,7 +1141,7 @@ fn discover_t3_antigravity_cli_conversation_roots(
 /// Electron's userData location varies by platform. Check the conventional
 /// home-relative layouts as well so an offline copy works with --home.
 /// An explicit home must never pick up the host's roaming/config directory.
-fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+fn orca_app_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let mut bases = ["AppData/Roaming", "Library/Application Support", ".config"]
         .map(|dir| join_native_path(Path::new(home_dir), dir))
         .to_vec();
@@ -1158,22 +1159,30 @@ fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> 
         }
     }
 
+    dedup_dbs_by_canonical_path(bases.into_iter().map(|base| base.join("orca")))
+}
+
+pub(crate) const ORCA_ANTIGRAVITY_SESSION_CONTAINERS: [&str; 2] =
+    ["agy-sessions", "antigravity-chat"];
+
+fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for base in dedup_dbs_by_canonical_path(bases) {
-        let agents = join_native_path(&base, "orca/agy-sessions");
-        let Ok(entries) = std::fs::read_dir(agents) else {
-            continue;
-        };
-        for agent in entries.flatten() {
-            if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+    for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
+        for container in ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
+            let Ok(entries) = std::fs::read_dir(orca_dir.join(container)) else {
                 continue;
-            }
-            let conversations = agent.path().join("conversations");
-            if conversations
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_dir())
-            {
-                roots.push(conversations);
+            };
+            for agent in entries.flatten() {
+                if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let conversations = agent.path().join("conversations");
+                if conversations
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
+                {
+                    roots.push(conversations);
+                }
             }
         }
     }
@@ -1189,6 +1198,14 @@ pub fn built_in_extra_scan_paths_for(
     let mut paths = Vec::new();
 
     if enabled.contains(&ClientId::AntigravityCli) {
+        let gemini_home = ClientId::AntigravityCli
+            .data()
+            .root
+            .resolve_with_env_strategy(home_dir, use_env_roots);
+        let acp = join_native_path(Path::new(&gemini_home), "antigravity-acp/conversations");
+        if acp.is_dir() {
+            paths.push((ClientId::AntigravityCli, acp));
+        }
         paths.extend(
             discover_t3_antigravity_cli_conversation_roots(home_dir, use_env_roots)
                 .into_iter()
@@ -1823,6 +1840,60 @@ fn dedup_dbs_by_canonical_path(paths: impl IntoIterator<Item = PathBuf>) -> Vec<
 /// directory and collapses duplicates via `dedup_dbs_by_canonical_path`.
 pub(crate) fn discover_micode_dbs_in_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     dedup_dbs_by_canonical_path(dirs.into_iter().flat_map(|dir| discover_micode_dbs(&dir)))
+}
+
+/// Discover Orca-managed OpenCode `data/opencode` directories across Orca
+/// application-data roots (`managed-data-accounts/opencode/<account-id>/data/opencode`).
+fn discover_orca_opencode_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut data_dirs = Vec::new();
+    for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
+        let Ok(entries) = std::fs::read_dir(join_native_path(
+            &orca_dir,
+            "managed-data-accounts/opencode",
+        )) else {
+            continue;
+        };
+        let mut accounts: Vec<_> = entries
+            .flatten()
+            .map(|entry| join_native_path(&entry.path(), "data/opencode"))
+            .filter(|path| path.is_dir())
+            .collect();
+        accounts.sort_unstable();
+        data_dirs.extend(accounts);
+    }
+    dedup_dbs_by_canonical_path(data_dirs)
+}
+
+/// Discover OpenCode SQLite databases across the primary XDG data dir,
+/// Orca-managed account data dirs, and explicit `scanner.opencodeDbPaths`.
+///
+/// Deduplicates databases by canonical path so symlinked aliases and repeated
+/// configurations collapse deterministically.
+pub fn discover_all_opencode_dbs(
+    home_dir: &str,
+    use_env_roots: bool,
+    extra_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let orca_data_dirs = discover_orca_opencode_data_dirs(home_dir, use_env_roots);
+    discover_opencode_dbs_across_roots(home_dir, use_env_roots, extra_paths, &orca_data_dirs)
+}
+
+fn discover_opencode_dbs_across_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+    extra_paths: &[PathBuf],
+    orca_data_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let xdg_data = PathRoot::XdgData.resolve_with_env_strategy(home_dir, use_env_roots);
+    let primary = join_native_path(Path::new(&xdg_data), "opencode");
+    let mut dbs = dedup_dbs_by_canonical_path(
+        std::iter::once(&primary)
+            .chain(orca_data_dirs)
+            .flat_map(|dir| discover_opencode_dbs(dir)),
+    );
+    merge_user_opencode_db_paths(&mut dbs, extra_paths);
+    dbs.sort_unstable();
+    dbs
 }
 
 /// Discover Devin CLI `sessions.db` files from the default path and any
@@ -2674,8 +2745,8 @@ pub(crate) fn merge_user_opencode_db_paths(discovered: &mut Vec<PathBuf>, extra_
     }
 }
 
-pub(crate) fn discover_copilot_session_state_files(home_dir: &str) -> Vec<PathBuf> {
-    let session_state_dir = PathBuf::from(join_native(home_dir, ".copilot/session-state"));
+pub(crate) fn discover_copilot_session_state_files(copilot_home: &Path) -> Vec<PathBuf> {
+    let session_state_dir = copilot_home.join("session-state");
     let mut files = Vec::new();
     let entries = match std::fs::read_dir(&session_state_dir) {
         Ok(entries) => entries,
@@ -3161,36 +3232,20 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     if enabled.contains(&ClientId::OpenCode) {
-        let xdg_data = if use_env_roots {
-            std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| join_native(home_dir, ".local/share"))
-        } else {
-            join_native(home_dir, ".local/share")
-        };
-
         // OpenCode 1.2+: SQLite database(s) at ~/.local/share/opencode/opencode*.db
+        // plus Orca-managed accounts (`<orca>/managed-data-accounts/opencode/<id>/data/opencode`)
+        // and user-configured `scanner.opencodeDbPaths`.
         //
-        // opencode picks its db filename at build time based on the release
-        // channel: `latest`/`beta` use `opencode.db`, other channels use
-        // `opencode-<channel>.db` (e.g. `opencode-stable.db`). A single user
-        // can run multiple channels side by side, so we pick up every match
-        // under the data dir. See `getChannelPath` in
-        // opencode/packages/opencode/src/storage/db.ts for the source of
-        // the naming rule.
-        let opencode_data_dir = PathBuf::from(join_native(&xdg_data, "opencode"));
-        result.opencode_dbs = discover_opencode_dbs(&opencode_data_dir);
-
-        // Merge user-configured `scanner.opencodeDbPaths` here, INSIDE the
-        // `enabled.contains(&ClientId::OpenCode)` guard, so a request like
-        // `tokscale --claude` does not pull in OpenCode dbs the user pinned
-        // for unrelated reasons. Inflated OpenCode `counts` and wasted
-        // SQLite parsing work otherwise sneak past the message-level
-        // client filter that runs much later in the pipeline.
-        merge_user_opencode_db_paths(
-            &mut result.opencode_dbs,
+        // Merged INSIDE the `enabled.contains(&ClientId::OpenCode)` guard so a
+        // request like `tokscale --claude` does not report OpenCode DBs in the
+        // OpenCode scan result.
+        let orca_data_dirs = discover_orca_opencode_data_dirs(home_dir, use_env_roots);
+        result.opencode_dbs = discover_opencode_dbs_across_roots(
+            home_dir,
+            use_env_roots,
             &scanner_settings.opencode_db_paths,
+            &orca_data_dirs,
         );
-        result.opencode_dbs.sort_unstable();
-        result.opencode_dbs.dedup();
 
         // OpenCode legacy: JSON files at ~/.local/share/opencode/storage/message/*/*.json
         let opencode_path = ClientId::OpenCode
@@ -3203,6 +3258,17 @@ fn scan_all_clients_with_env_strategy_inner(
             ClientId::OpenCode,
             opencode_path,
         );
+        for orca_data_dir in orca_data_dirs {
+            let legacy_json_dir = orca_data_dir.join("storage").join("message");
+            if legacy_json_dir.is_dir() {
+                push_unique_scan_task(
+                    &mut tasks,
+                    &mut seen_scan_roots,
+                    ClientId::OpenCode,
+                    legacy_json_dir,
+                );
+            }
+        }
     }
 
     // MiMo Code: SQLite database(s). The primary location is the XDG data dir
@@ -4017,17 +4083,23 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     if enabled.contains(&ClientId::Copilot) {
-        let desktop_db = PathBuf::from(join_native(home_dir, ".copilot/data.db"));
+        let copilot_home = PathBuf::from(
+            ClientId::Copilot
+                .data()
+                .root
+                .resolve_with_env_strategy(home_dir, use_env_roots),
+        );
+        let desktop_db = copilot_home.join("data.db");
         if desktop_db.is_file() {
             result.copilot_desktop_db = Some(desktop_db);
         }
 
-        let session_store_db = PathBuf::from(join_native(home_dir, ".copilot/session-store.db"));
+        let session_store_db = copilot_home.join("session-store.db");
         if session_store_db.is_file() {
             result.copilot_session_store_db = Some(session_store_db);
         }
 
-        result.copilot_session_state_files = discover_copilot_session_state_files(home_dir);
+        result.copilot_session_state_files = discover_copilot_session_state_files(&copilot_home);
         result.copilot_vscode_sessions = discover_copilot_vscode_sessions(home_dir, use_env_roots);
 
         if let Some(path) = copilot_exporter_path_with_env_strategy(use_env_roots) {
@@ -4061,15 +4133,7 @@ fn scan_all_clients_with_env_strategy_inner(
         let opencode_dbs = if enabled.contains(&ClientId::OpenCode) {
             result.opencode_dbs.clone()
         } else {
-            let xdg_data = if use_env_roots {
-                std::env::var("XDG_DATA_HOME")
-                    .unwrap_or_else(|_| join_native(home_dir, ".local/share"))
-            } else {
-                join_native(home_dir, ".local/share")
-            };
-            let mut dbs = discover_opencode_dbs(&PathBuf::from(join_native(&xdg_data, "opencode")));
-            merge_user_opencode_db_paths(&mut dbs, &scanner_settings.opencode_db_paths);
-            dbs
+            discover_all_opencode_dbs(home_dir, use_env_roots, &scanner_settings.opencode_db_paths)
         };
         crate::sessions::opencode_claude_agent::drop_claimed_claude_paths(
             result.get_mut(ClientId::Claude),
@@ -11991,5 +12055,237 @@ mod tests {
             fs::canonicalize(&first.get(ClientId::Codex)[0]).unwrap(),
             fs::canonicalize(&real).unwrap()
         );
+    }
+
+    #[test]
+    fn test_discover_all_opencode_dbs_unions_xdg_and_orca_accounts_and_dedups_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let xdg_opencode = home.join(".local/share/opencode");
+        fs::create_dir_all(&xdg_opencode).unwrap();
+        let xdg_db = xdg_opencode.join("opencode.db");
+        fs::write(&xdg_db, b"").unwrap();
+        fs::write(xdg_opencode.join("opencode.db-wal"), b"").unwrap();
+
+        let acct1_dir = home.join(
+            "Library/Application Support/orca/managed-data-accounts/opencode/acct-1/data/opencode",
+        );
+        fs::create_dir_all(&acct1_dir).unwrap();
+        let orca_db = acct1_dir.join("opencode.db");
+        let orca_channel_db = acct1_dir.join("opencode-nightly.db");
+        fs::write(&orca_db, b"").unwrap();
+        fs::write(&orca_channel_db, b"").unwrap();
+        fs::write(acct1_dir.join("opencode.db-shm"), b"").unwrap();
+
+        // Symlinked Orca mirror under `.config/orca` aliases acct-1 and must collapse.
+        let config_accounts = home.join(".config/orca/managed-data-accounts/opencode");
+        fs::create_dir_all(&config_accounts).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            home.join("Library/Application Support/orca/managed-data-accounts/opencode/acct-1"),
+            config_accounts.join("acct-symlink"),
+        )
+        .unwrap();
+
+        let outside_dir = TempDir::new().unwrap();
+        let extra_db = outside_dir.path().join("opencode-stable.db");
+        fs::write(&extra_db, b"").unwrap();
+
+        let dbs = discover_all_opencode_dbs(
+            home.to_str().unwrap(),
+            false,
+            &[extra_db.clone(), orca_db.clone()],
+        );
+        let canonical_set: HashSet<PathBuf> =
+            dbs.iter().map(|p| fs::canonicalize(p).unwrap()).collect();
+
+        assert_eq!(dbs.len(), 4);
+        assert!(canonical_set.contains(&fs::canonicalize(&xdg_db).unwrap()));
+        assert!(canonical_set.contains(&fs::canonicalize(&orca_db).unwrap()));
+        assert!(canonical_set.contains(&fs::canonicalize(&orca_channel_db).unwrap()));
+        assert!(canonical_set.contains(&fs::canonicalize(&extra_db).unwrap()));
+    }
+
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_claude_drops_orca_opencode_claimed_transcripts() {
+        let mut env = EnvGuard::capture(&[
+            "TOKSCALE_CONFIG_DIR",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "CLAUDE_CONFIG_DIR",
+        ]);
+        let config_dir = TempDir::new().unwrap();
+        env.set("TOKSCALE_CONFIG_DIR", config_dir.path());
+        env.remove("XDG_DATA_HOME");
+        env.remove("XDG_CONFIG_HOME");
+        env.remove("CLAUDE_CONFIG_DIR");
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let claude_project = home.join(".claude/projects/proj-a");
+        fs::create_dir_all(&claude_project).unwrap();
+        let claimed = claude_project.join("claimed-sess.jsonl");
+        let unclaimed = claude_project.join("unclaimed-sess.jsonl");
+        fs::write(&claimed, b"{}\n").unwrap();
+        fs::write(&unclaimed, b"{}\n").unwrap();
+
+        let orca_db_dir = home.join(
+            "Library/Application Support/orca/managed-data-accounts/opencode/acct-1/data/opencode",
+        );
+        fs::create_dir_all(&orca_db_dir).unwrap();
+        let orca_db = orca_db_dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&orca_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, data TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "msg-claim",
+                "ses-1",
+                "assistant",
+                r#"{"model":{"id":"opus","providerID":"claude-agent"},"content":[{"type":"text","text":"ok","native":{"sessionID":"claimed-sess","messageID":"m1"}}],"tokens":{"input":10,"output":5,"cache":{"read":0,"write":0}},"time":{"created":1700000000000}}"#,
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["claude".to_string()],
+            false,
+            &ScannerSettings::default(),
+        );
+        assert_eq!(result.get(ClientId::Claude), &[unclaimed]);
+    }
+
+    #[test]
+    fn test_scan_all_clients_antigravity_discovers_orca_acp_and_ide_databases() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let expected_cli_dbs = [
+            home.join(".gemini/antigravity-cli/conversations/cli.db"),
+            home.join(".gemini/antigravity-acp/conversations/acp.db"),
+            home.join("Library/Application Support/orca/agy-sessions/sess-1/conversations/agy.db"),
+            home.join(
+                "Library/Application Support/orca/antigravity-chat/slot-1/conversations/chat.db",
+            ),
+        ];
+        for path in &expected_cli_dbs {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap();
+        }
+
+        let expected_ext_dbs = [
+            home.join(".gemini/antigravity/conversations/ext.db"),
+            home.join(".gemini/antigravity-ide/conversations/ide.db"),
+            home.join(".gemini/antigravity-insiders/conversations/ins.db"),
+        ];
+        for path in &expected_ext_dbs {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap();
+        }
+
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &[
+                "antigravity-cli".to_string(),
+                "antigravity-extension".to_string(),
+            ],
+            false,
+            &ScannerSettings::default(),
+        );
+
+        let cli_db_set: HashSet<PathBuf> = result
+            .get(ClientId::AntigravityCli)
+            .iter()
+            .cloned()
+            .collect();
+        for expected in &expected_cli_dbs {
+            assert!(
+                cli_db_set.contains(expected),
+                "missing CLI db: {expected:?}"
+            );
+        }
+        assert_eq!(cli_db_set.len(), expected_cli_dbs.len());
+
+        let ext_db_set: HashSet<PathBuf> = result
+            .get(ClientId::AntigravityExtension)
+            .iter()
+            .cloned()
+            .collect();
+        for expected in &expected_ext_dbs {
+            assert!(
+                ext_db_set.contains(expected),
+                "missing Ext db: {expected:?}"
+            );
+        }
+        assert_eq!(ext_db_set.len(), expected_ext_dbs.len());
+    }
+
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_copilot_honors_copilot_home_when_env_roots_enabled() {
+        let mut env = EnvGuard::capture(&["COPILOT_HOME", "COPILOT_OTEL_FILE_EXPORTER_PATH"]);
+        env.remove("COPILOT_OTEL_FILE_EXPORTER_PATH");
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let default_copilot = home.join(".copilot");
+        let default_store = default_copilot.join("session-store.db");
+        let default_otel = default_copilot.join("otel/default.jsonl");
+        fs::create_dir_all(default_otel.parent().unwrap()).unwrap();
+        File::create(&default_store).unwrap();
+        File::create(&default_otel).unwrap();
+
+        let custom_copilot = TempDir::new().unwrap();
+        let custom_store = custom_copilot.path().join("session-store.db");
+        let custom_desktop = custom_copilot.path().join("data.db");
+        let custom_state = custom_copilot
+            .path()
+            .join("session-state/sess-1/events.jsonl");
+        let custom_otel = custom_copilot.path().join("otel/trace.jsonl");
+        fs::create_dir_all(custom_state.parent().unwrap()).unwrap();
+        fs::create_dir_all(custom_otel.parent().unwrap()).unwrap();
+        File::create(&custom_store).unwrap();
+        File::create(&custom_desktop).unwrap();
+        File::create(&custom_state).unwrap();
+        File::create(&custom_otel).unwrap();
+
+        env.set("COPILOT_HOME", custom_copilot.path());
+
+        let with_env = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["copilot".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        assert_eq!(
+            with_env.copilot_session_store_db.as_ref(),
+            Some(&custom_store)
+        );
+        assert_eq!(with_env.copilot_desktop_db.as_ref(), Some(&custom_desktop));
+        assert_eq!(with_env.copilot_session_state_files, vec![custom_state]);
+        assert_eq!(with_env.get(ClientId::Copilot), &[custom_otel]);
+
+        let without_env = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["copilot".to_string()],
+            false,
+            &ScannerSettings::default(),
+        );
+        assert_eq!(
+            without_env.copilot_session_store_db.as_ref(),
+            Some(&default_store)
+        );
+        assert!(without_env.copilot_desktop_db.is_none());
+        assert!(without_env.copilot_session_state_files.is_empty());
+        assert_eq!(without_env.get(ClientId::Copilot), &[default_otel]);
     }
 }

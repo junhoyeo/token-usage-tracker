@@ -2172,7 +2172,7 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         name: "opencode schema",
         base: crate::sessions::opencode_schema::OPENCODE_SCHEMA_PARSER_BASE_VERSION,
         members: &[
-            // +2 for OpenCode's independent history. v1 -> v2: the parser
+            // +3 for OpenCode's independent history. v1 -> v2: the parser
             // now prefers `session_v2` metadata over the legacy `session`
             // join for workspace and title; a database that carries both
             // tables is byte-identical before and after, so only the bump
@@ -2182,7 +2182,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // stem; the source bytes and fingerprint do not change, so
             // invalidate cached v2 rows to make same-named files in
             // different sessions survive (#1198).
-            (ClientId::OpenCode, 2),
+            // v3 -> v4: invalidate warm aggregates for Orca-managed account discovery.
+            (ClientId::OpenCode, 3),
             // +2 for MiMo Code's independent history. v1 retained MiMo's
             // embedded `cost` value but did not preserve its
             // provider-reported provenance; reparse cached rows so strict
@@ -9535,7 +9536,7 @@ mod tests {
     fn test_opencode_path_identity_parser_version_invalidates_v2_entries() {
         // An id-less JSON file does not change on disk when its fallback key
         // becomes path-scoped, so only this bump retires the colliding v2 key.
-        assert_eq!(parser_version(ClientId::OpenCode), 3);
+        assert_eq!(parser_version(ClientId::OpenCode), 4);
     }
 
     #[test]
@@ -9553,7 +9554,7 @@ mod tests {
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::OpenCode);
-        assert_eq!(current_identity.parser_version, 3);
+        assert_eq!(current_identity.parser_version, 4);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
             parser_version: 2,
@@ -9620,7 +9621,7 @@ mod tests {
 
         let warm = SourceMessageCache::load();
         let cached = warm.get(current_identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 3);
+        assert_eq!(cached.parser_version, 4);
         assert_eq!(cached.messages, rebuilt);
     }
 
@@ -12074,7 +12075,7 @@ mod tests {
             (
                 "opencode schema",
                 &[
-                    (ClientId::OpenCode, 2),
+                    (ClientId::OpenCode, 3),
                     (ClientId::MiMoCode, 5),
                     (ClientId::MiMoDesktop, 5),
                     (ClientId::Kilo, 1),

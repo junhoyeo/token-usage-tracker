@@ -615,8 +615,11 @@ define_clients!(
     Copilot = 17 => {
         id: "copilot",
         display: "Copilot CLI",
-        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::Home,
-        relative: ".copilot/otel",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::EnvVar {
+            var: "COPILOT_HOME",
+            fallback_relative: ".copilot",
+        },
+        relative: "otel",
         pattern: "*.jsonl",
         headless: false,
         parse_local: true,
