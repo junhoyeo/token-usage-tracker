@@ -1074,7 +1074,7 @@ fn main() -> Result<()> {
             importer,
         }) => {
             reject_unsupported_home_override(&cli.home, "import")?;
-            run_import_command(file, format, output, dry_run, submit, importer)
+            run_import_command(file, format, output, dry_run, submit, importer, cli.debug)
         }
         Some(Commands::Tui { clients, date }) => {
             // Argument validation first: an unsupported `--home` is actionable
@@ -1122,14 +1122,17 @@ fn main() -> Result<()> {
                 since,
                 until,
                 year,
-                dry_run,
-                SubmitMode::Interactive,
                 cursor_timeout,
+                SubmitRunOptions {
+                    dry_run,
+                    mode: SubmitMode::Interactive,
+                    debug: cli.debug,
+                },
             )
         }
         Some(Commands::Autosubmit { subcommand }) => {
             reject_unsupported_home_override(&cli.home, "autosubmit")?;
-            run_autosubmit_command(subcommand)
+            run_autosubmit_command(subcommand, cli.debug)
         }
         Some(Commands::Headless {
             source,
@@ -6857,6 +6860,7 @@ fn run_import_command(
     dry_run: bool,
     submit: bool,
     importer: Option<String>,
+    debug: bool,
 ) -> Result<()> {
     use colored::Colorize;
 
@@ -7115,7 +7119,7 @@ fn run_import_command(
             eprintln!("{}", "\n  Dry run - not submitting.\n".yellow());
             return Ok(());
         }
-        return submit_imported_graph(&payload);
+        return submit_imported_graph(&payload, debug);
     }
 
     if dry_run {
@@ -7165,7 +7169,7 @@ fn run_import_command(
 /// by, this machine's scanned device; that is why the caller first drops what
 /// this machine's scan covers. No scan scope, so it never establishes or
 /// advances a parser high-water.
-fn submit_imported_graph(payload: &TsTokenContributionData) -> Result<()> {
+fn submit_imported_graph(payload: &TsTokenContributionData, debug: bool) -> Result<()> {
     use colored::Colorize;
 
     let auth_token = auth::resolve_api_token().ok_or_else(|| {
@@ -7173,7 +7177,15 @@ fn submit_imported_graph(payload: &TsTokenContributionData) -> Result<()> {
     })?;
     eprintln!("{}", "\n  Submitting as imported history...".bright_black());
     let rt = tokio::runtime::Runtime::new()?;
-    post_submission(&rt, &auth_token, payload, SubmitMode::Interactive, || true).map(|_| ())
+    post_submission(
+        &rt,
+        &auth_token,
+        payload,
+        SubmitMode::Interactive,
+        || true,
+        debug,
+    )
+    .map(|_| ())
 }
 
 /// Drop the rows of an imported graph that this machine's own scan also
@@ -7705,7 +7717,10 @@ enum SubmitMode {
     Autosubmit,
 }
 
-fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand) -> Result<()> {
+fn run_autosubmit_command(
+    subcommand: commands::autosubmit::AutosubmitSubcommand,
+    debug: bool,
+) -> Result<()> {
     use commands::autosubmit::{AutosubmitRunDecision, AutosubmitSubcommand};
 
     match subcommand {
@@ -7741,9 +7756,12 @@ fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand
                 since,
                 until,
                 year,
-                false,
-                SubmitMode::Autosubmit,
                 None,
+                SubmitRunOptions {
+                    dry_run: false,
+                    mode: SubmitMode::Autosubmit,
+                    debug,
+                },
             ) {
                 Ok(()) => {
                     commands::autosubmit::record_run_success(now_ms)?;
@@ -7775,14 +7793,19 @@ fn recheck_factory_submission_scope(
     true
 }
 
+struct SubmitRunOptions {
+    dry_run: bool,
+    mode: SubmitMode,
+    debug: bool,
+}
+
 fn run_submit_command(
     clients: Option<Vec<String>>,
     since: Option<String>,
     until: Option<String>,
     year: Option<String>,
-    dry_run: bool,
-    mode: SubmitMode,
     cursor_timeout: Option<std::time::Duration>,
+    options: SubmitRunOptions,
 ) -> Result<()> {
     use colored::Colorize;
     use std::io::IsTerminal;
@@ -7791,6 +7814,11 @@ fn run_submit_command(
         generate_submission_graph_v2_with_factory_session, GroupBy, ReportOptions,
     };
 
+    let SubmitRunOptions {
+        dry_run,
+        mode,
+        debug,
+    } = options;
     let auth_token = match auth::resolve_api_token() {
         Some(token) => token,
         None => {
@@ -8198,16 +8226,23 @@ fn run_submit_command(
             to_ts_token_contribution_data(&graph_result, Some(&submit_device), scan_scope);
         // Recheck after reqwest has serialized the request, just before it
         // can send it. If the scope changed, rebuild and show corrected totals.
-        let sent = post_submission(&rt, &auth_token, &submit_payload, mode, || {
-            let allowed = recheck_factory_submission_scope(
-                &mut factory_session,
-                factory_cloud::verified_local_subscription_identity,
-            );
-            if allowed {
-                println!("{}", "  Submitting to server...".bright_black());
-            }
-            allowed
-        })?;
+        let sent = post_submission(
+            &rt,
+            &auth_token,
+            &submit_payload,
+            mode,
+            || {
+                let allowed = recheck_factory_submission_scope(
+                    &mut factory_session,
+                    factory_cloud::verified_local_subscription_identity,
+                );
+                if allowed {
+                    println!("{}", "  Submitting to server...".bright_black());
+                }
+                allowed
+            },
+            debug,
+        )?;
         if sent {
             break;
         }
@@ -8232,6 +8267,7 @@ fn post_submission(
     submit_payload: &TsTokenContributionData,
     mode: SubmitMode,
     ready_to_send: impl FnOnce() -> bool,
+    debug: bool,
 ) -> Result<bool> {
     use colored::Colorize;
 
@@ -8340,7 +8376,7 @@ fn post_submission(
             if let Some(warnings) = body.warnings {
                 if !warnings.is_empty() {
                     println!("{}", "  Warnings:".yellow());
-                    for line in submission_warnings::compact(&warnings) {
+                    for line in submission_warnings::compact(&warnings, debug) {
                         println!("{}", format!("    {line}").bright_black());
                     }
                     println!();
