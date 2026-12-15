@@ -911,6 +911,27 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                             .parent()
                             .is_some_and(|dir| dir.join("updates.jsonl").is_file())
                 }
+                "grok-home-root" => {
+                    let under_legacy_sessions = path
+                        .strip_prefix(Path::new(root))
+                        .ok()
+                        .and_then(|rel| rel.components().next())
+                        .is_some_and(|first| {
+                            matches!(
+                                first,
+                                std::path::Component::Normal(name)
+                                    if name
+                                        .to_str()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case("sessions"))
+                            )
+                        });
+                    file_name == "updates.jsonl"
+                        || (file_name == "usage.json"
+                            && !under_legacy_sessions
+                            && !path
+                                .parent()
+                                .is_some_and(|dir| dir.join("updates.jsonl").is_file()))
+                }
                 "updates.jsonl|usage.json" => {
                     file_name == "updates.jsonl"
                         || (file_name == "usage.json"
@@ -2335,7 +2356,7 @@ fn push_unique_scan_task_with_pattern(
     }
 
     let key = std::fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
-    // Grok registers distinct file patterns (`updates.jsonl`,
+    // Grok registers distinct file patterns (`updates.jsonl`, `grok-home-root`,
     // `updates.jsonl|usage.json`, `usage.json`, `unified.jsonl`) that can
     // share one canonical path, so its roots stay unique per pattern. Every
     // other client keeps the one-walk-per-root dedup.
@@ -2422,18 +2443,27 @@ pub fn grok_extra_root_scans_agent_host_sessions(root: &Path, grok_home: &Path) 
             })
 }
 
-fn is_grok_legacy_sessions_root(root: &Path, grok_home: &Path) -> bool {
+fn is_grok_legacy_sessions_path(root: &Path, grok_home: &Path) -> bool {
     let canonical_or_self = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let canonical_root = canonical_or_self(root);
     if canonical_root == canonical_or_self(grok_home) {
         return false;
     }
-    canonical_root == canonical_or_self(&grok_home.join("sessions"))
-        || (root.parent() == Some(grok_home)
-            && root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("sessions")))
+    if canonical_root.starts_with(canonical_or_self(&grok_home.join("sessions"))) {
+        return true;
+    }
+    root.strip_prefix(grok_home)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .is_some_and(|first| {
+            matches!(
+                first,
+                std::path::Component::Normal(name)
+                    if name
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("sessions"))
+            )
+        })
 }
 
 /// Register the multi-source scan tasks for one Grok root.
@@ -2441,10 +2471,11 @@ fn is_grok_legacy_sessions_root(root: &Path, grok_home: &Path) -> bool {
 /// A Grok root contributes legacy per-session rollups
 /// (`sessions/**/updates.jsonl`), agent-host per-session usage snapshots
 /// (`agent-host/sessions/**/usage.json`), and per-inference token breakdowns
-/// (`logs/unified.jsonl`). Legacy `<home>/sessions` roots are registered for
-/// `updates.jsonl` only so Grok 1.x companion `usage.json` files under
-/// `sessions/` are not parsed as agent-host snapshots. Arbitrary
-/// `extraScanPaths` roots are registered for `updates.jsonl|usage.json`
+/// (`logs/unified.jsonl`). Legacy `<home>/sessions` roots and any nested paths
+/// inside them are registered for `updates.jsonl` only, and `<home>` roots use
+/// `grok-home-root` to ignore `usage.json` under `<home>/sessions/**`, so Grok
+/// 1.x companion `usage.json` files are never parsed as agent-host snapshots.
+/// Other `extraScanPaths` roots are registered for `updates.jsonl|usage.json`
 /// (skipping any `usage.json` with a sibling `updates.jsonl`), while sibling
 /// `<home>/logs/unified.jsonl` and `<home>/agent-host/sessions` tasks are
 /// derived via [`grok_home_from_scan_root`].
@@ -2458,11 +2489,14 @@ fn push_grok_scan_tasks(
     root: &Path,
     known_home: Option<&Path>,
 ) {
+    let canonical_or_self = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let grok_home = known_home
         .map(Path::to_path_buf)
         .unwrap_or_else(|| grok_home_from_scan_root(root));
-    let root_pattern = if known_home.is_some() || is_grok_legacy_sessions_root(root, &grok_home) {
+    let root_pattern = if known_home.is_some() || is_grok_legacy_sessions_path(root, &grok_home) {
         "updates.jsonl"
+    } else if canonical_or_self(root) == canonical_or_self(&grok_home) {
+        "grok-home-root"
     } else {
         "updates.jsonl|usage.json"
     };
@@ -6032,8 +6066,14 @@ mod tests {
             .iter()
             .any(|p| p.ends_with("sess-alt-legacy/usage.json")));
 
-        // (c) Direct `<alt_home>/agent-host/sessions` is not classified as a legacy
-        // sessions root and still discovers its `usage.json`.
+        // (c) Direct `<alt_home>/agent-host` and `<alt_home>/agent-host/sessions`
+        // are not classified as legacy sessions roots and still discover `usage.json`.
+        let from_direct_ah = scan_extra(&alt_home.path().join("agent-host"));
+        assert_eq!(from_direct_ah.len(), 1, "{from_direct_ah:?}");
+        assert!(from_direct_ah
+            .iter()
+            .any(|p| p.ends_with("sess-alt-ah/usage.json")));
+
         let from_direct_ah_sessions = scan_extra(&alt_home.path().join("agent-host/sessions"));
         assert_eq!(
             from_direct_ah_sessions.len(),
@@ -6044,7 +6084,10 @@ mod tests {
             .iter()
             .any(|p| p.ends_with("sess-alt-ah/usage.json")));
 
-        // (d) Scoped legacy session directory and direct legacy `usage.json` file.
+        // (d) Scoped legacy session directories and direct legacy `usage.json` files
+        // skip both paired and `usage.json`-only legacy directories, and `<home>`
+        // itself also skips `usage.json`-only legacy directories under `sessions/`
+        // and `Sessions/`.
         let from_scoped = scan_extra(&alt_legacy);
         assert_eq!(from_scoped.len(), 1, "{from_scoped:?}");
         assert!(from_scoped
@@ -6057,11 +6100,40 @@ mod tests {
             "{from_direct_legacy_usage:?}"
         );
 
-        // (e) Custom Grok home literally named `sessions`: via `GROK_HOME`, legacy
-        // `sessions/**/usage.json` (even without `updates.jsonl`) is skipped while
-        // `agent-host/sessions/**/usage.json` is kept; via `extraScanPaths`, paired
-        // companion `usage.json` is skipped while `updates.jsonl` and agent-host
-        // `usage.json` are both kept.
+        let from_sessions_home = scan_extra(sessions_home.path());
+        assert_eq!(from_sessions_home.len(), 1, "{from_sessions_home:?}");
+        assert!(from_sessions_home
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_sessions_home
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        let from_case_home = scan_extra(case_home.path());
+        assert_eq!(from_case_home.len(), 1, "{from_case_home:?}");
+        assert!(from_case_home
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_case_home
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        assert!(
+            scan_extra(&sessions_only_usage).is_empty(),
+            "nested usage.json-only dir under <home>/sessions must be skipped"
+        );
+        assert!(
+            scan_extra(&sessions_only_usage.join("usage.json")).is_empty(),
+            "direct usage.json under <home>/sessions must be skipped"
+        );
+        assert!(
+            scan_extra(&case_only_usage).is_empty(),
+            "nested usage.json-only dir under <home>/Sessions must be skipped"
+        );
+
+        // (e) Custom Grok home literally named `sessions`: via both `GROK_HOME` and
+        // `extraScanPaths`, legacy `sessions/**/usage.json` (paired or `usage.json`-only)
+        // is skipped while `updates.jsonl` and `agent-host/sessions/**/usage.json` are kept.
         let custom_parent = TempDir::new().unwrap();
         let custom_home = custom_parent.path().join("sessions");
         let custom_paired = custom_home.join("sessions/%2Ftmp%2Fproj/sess-paired");
@@ -6101,11 +6173,15 @@ mod tests {
         let custom_extra_parent = TempDir::new().unwrap();
         let custom_extra_home = custom_extra_parent.path().join("sessions");
         let custom_extra_paired = custom_extra_home.join("sessions/%2Ftmp%2Fproj/sess-paired");
+        let custom_extra_only_usage =
+            custom_extra_home.join("sessions/%2Ftmp%2Fproj/sess-only-usage");
         let custom_extra_ah = custom_extra_home.join("agent-host/sessions/sess-custom-ah");
         fs::create_dir_all(&custom_extra_paired).unwrap();
+        fs::create_dir_all(&custom_extra_only_usage).unwrap();
         fs::create_dir_all(&custom_extra_ah).unwrap();
         File::create(custom_extra_paired.join("updates.jsonl")).unwrap();
         File::create(custom_extra_paired.join("usage.json")).unwrap();
+        File::create(custom_extra_only_usage.join("usage.json")).unwrap();
         File::create(custom_extra_ah.join("usage.json")).unwrap();
 
         let from_custom_extra = scan_extra(&custom_extra_home);
@@ -6119,6 +6195,9 @@ mod tests {
         assert!(!from_custom_extra
             .iter()
             .any(|p| p.ends_with("sess-paired/usage.json")));
+        assert!(!from_custom_extra
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
 
         // (f) Standalone exported `usage.json` directory without sibling `updates.jsonl`
         // is still discovered.
