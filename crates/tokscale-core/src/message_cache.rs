@@ -5180,7 +5180,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<DroidWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<DroidWireEntry>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
