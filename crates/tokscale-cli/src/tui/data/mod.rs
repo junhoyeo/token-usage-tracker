@@ -2107,6 +2107,7 @@ mod tests {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
