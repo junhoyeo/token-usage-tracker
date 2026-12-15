@@ -4442,10 +4442,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
-    let grok_messages = sessions::grok::select_latest_agent_host_snapshots(grok_files);
-    // When a unified row replaces a legacy usage record, the record's
-    // provider-reported cost is split across the unified rows by their
-    // list-price estimates, priced once the selector has attributed a model.
+    let mut grok_seen: HashSet<String> = HashSet::new();
+    let grok_messages: Vec<UnifiedMessage> =
+        sessions::grok::select_latest_agent_host_snapshots(grok_files)
+            .into_iter()
+            .filter(|message| should_keep_deduped_message(&mut grok_seen, message))
+            .collect();
+    // When a unified row replaces a legacy usage record or agent-host snapshot,
+    // the reported cost is split across the unified rows by their list-price
+    // estimates once the selector has attributed a model.
     let mut selected_grok_messages =
         sessions::grok::prefer_unified_log_messages_with_estimates(grok_messages, |message| {
             apply_pricing_to_messages(std::slice::from_mut(message), pricing)
@@ -9949,13 +9954,17 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::WorkBuddy, workbuddy_count);
     messages.extend(workbuddy_msgs);
 
-    let grok_messages = sessions::grok::select_latest_agent_host_snapshots(
+    let mut grok_seen: HashSet<String> = HashSet::new();
+    let grok_messages: Vec<UnifiedMessage> = sessions::grok::select_latest_agent_host_snapshots(
         scan_result
             .get(ClientId::Grok)
             .par_iter()
             .map(|path| sessions::grok::parse_grok_file(path))
             .collect(),
-    );
+    )
+    .into_iter()
+    .filter(|message| should_keep_deduped_message(&mut grok_seen, message))
+    .collect();
     let grok_msgs: Vec<ParsedMessage> = sessions::grok::prefer_unified_log_messages(grok_messages)
         .into_iter()
         .map(|msg| unified_to_parsed(&msg))
@@ -18132,6 +18141,87 @@ mod tests {
             local.messages.iter().map(|m| m.message_count).sum::<i32>(),
             4
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_all_messages_grok_deduplicates_mirrored_unified_and_legacy_copies() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let backup_root = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+
+        let unified_line = concat!(
+            r#"{"ts":"2026-12-04T13:04:59Z","pid":7,"sid":"s-mirror","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"completion_tokens":10}}"#,
+            "\n"
+        );
+        let usage_json = r#"{"sessionId":"s-mirror","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7","costUsdTicks":5000000000},"turns":[{"turnId":"t1","endedAt":"2026-12-04T13:05:00Z","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7","costUsdTicks":5000000000}]}"#;
+        let legacy_line = concat!(
+            r#"{"ts":"2026-12-04T14:00:00Z","params":{"update":{"sessionUpdate":"turn_completed","promptId":"p1","usage":{"inputTokens":200,"outputTokens":20,"totalTokens":220,"modelCalls":1,"costUsdTicks":2500000000},"modelId":"grok-4.7"}}}"#,
+            "\n"
+        );
+
+        for root in [
+            source_home.path().join(".grok"),
+            backup_root.path().to_path_buf(),
+        ] {
+            std::fs::create_dir_all(root.join("logs")).unwrap();
+            std::fs::create_dir_all(root.join("agent-host/sessions/s-mirror")).unwrap();
+            std::fs::create_dir_all(root.join("sessions/%2Ftmp%2Fproj/s-legacy")).unwrap();
+            std::fs::write(root.join("logs/unified.jsonl"), unified_line).unwrap();
+            std::fs::write(
+                root.join("agent-host/sessions/s-mirror/usage.json"),
+                usage_json,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("sessions/%2Ftmp%2Fproj/s-legacy/updates.jsonl"),
+                legacy_line,
+            )
+            .unwrap();
+        }
+
+        let scanner_settings: scanner::ScannerSettings =
+            serde_json::from_value(serde_json::json!({
+                "extraScanPaths": { "grok": [backup_root.path()] }
+            }))
+            .unwrap();
+        for _ in ["cold", "warm"] {
+            let msgs = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["grok".to_string()],
+                None,
+                false,
+                &scanner_settings,
+            );
+            assert_eq!(msgs.len(), 2, "{msgs:?}");
+            assert_eq!(msgs.iter().map(|m| m.tokens.total()).sum::<i64>(), 330);
+            assert_eq!(msgs.iter().map(|m| m.message_count).sum::<i32>(), 2);
+            assert!((msgs.iter().map(|m| m.cost).sum::<f64>() - 0.75).abs() < 1e-12);
+        }
+
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(vec!["grok".to_string()]),
+            scanner_settings,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(local.messages.len(), 2, "{:?}", local.messages);
+        assert_eq!(
+            local
+                .messages
+                .iter()
+                .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
+                .sum::<i64>(),
+            330
+        );
+        assert_eq!(
+            local.messages.iter().map(|m| m.message_count).sum::<i32>(),
+            2
+        );
+        assert!((local.messages.iter().map(|m| m.cost).sum::<f64>() - 0.75).abs() < 1e-12);
     }
 
     #[test]

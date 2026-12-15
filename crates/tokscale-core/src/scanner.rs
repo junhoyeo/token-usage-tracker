@@ -912,18 +912,24 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                             .is_some_and(|dir| dir.join("updates.jsonl").is_file())
                 }
                 "grok-home-root" => {
-                    let under_legacy_sessions = path
-                        .strip_prefix(Path::new(root))
-                        .ok()
-                        .and_then(|rel| rel.components().next())
-                        .is_some_and(|first| {
-                            matches!(
-                                first,
-                                std::path::Component::Normal(name)
-                                    if name
-                                        .to_str()
-                                        .is_some_and(|s| s.eq_ignore_ascii_case("sessions"))
-                            )
+                    let under_legacy_sessions =
+                        path.strip_prefix(Path::new(root)).ok().is_some_and(|rel| {
+                            let mut prev_is_agent_host = false;
+                            for comp in rel.components() {
+                                if let std::path::Component::Normal(name) = comp {
+                                    let Some(s) = name.to_str() else {
+                                        prev_is_agent_host = false;
+                                        continue;
+                                    };
+                                    if s.eq_ignore_ascii_case("sessions") && !prev_is_agent_host {
+                                        return true;
+                                    }
+                                    prev_is_agent_host = s.eq_ignore_ascii_case("agent-host");
+                                } else {
+                                    prev_is_agent_host = false;
+                                }
+                            }
+                            false
                         });
                     file_name == "updates.jsonl"
                         || (file_name == "usage.json"
@@ -6111,6 +6117,28 @@ mod tests {
 
         let from_case_home = scan_extra(case_home.path());
         assert_eq!(from_case_home.len(), 1, "{from_case_home:?}");
+
+        // (e) Multi-home archive root skips nested `<machine>/.grok/sessions/**/usage.json`
+        // while keeping `<machine>/.grok/agent-host/sessions/**/usage.json`.
+        let archive_root = TempDir::new().unwrap();
+        let archive_legacy = archive_root
+            .path()
+            .join("mac/.grok/sessions/%2Ftmp%2Fproj/sess-legacy-only");
+        let archive_ah = archive_root
+            .path()
+            .join("mac/.grok/agent-host/sessions/sess-ah");
+        fs::create_dir_all(&archive_legacy).unwrap();
+        fs::create_dir_all(&archive_ah).unwrap();
+        File::create(archive_legacy.join("usage.json")).unwrap();
+        File::create(archive_ah.join("usage.json")).unwrap();
+        let from_archive = scan_extra(archive_root.path());
+        assert_eq!(from_archive.len(), 1, "{from_archive:?}");
+        assert!(from_archive
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_archive
+            .iter()
+            .any(|p| p.ends_with("sess-legacy-only/usage.json")));
         assert!(from_case_home
             .iter()
             .any(|p| p.ends_with("sess-ah/usage.json")));
