@@ -2,16 +2,14 @@
 //!
 //! Parses JSON files from ~/.factory/sessions/
 
-use super::utils::{
-    file_modified_timestamp_ms_opt, lossy_lines, parse_timestamp_value, read_file_or_none,
-};
+use super::utils::{file_modified_timestamp_ms_opt, parse_timestamp_value, read_file_or_none};
 use super::UnifiedMessage;
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 /// Droid settings.json structure
@@ -208,15 +206,18 @@ fn extract_model_from_jsonl(jsonl_path: &Path) -> Option<String> {
         Ok(meta) if meta.len() <= MAX_TRANSCRIPT_BYTES => MAX_TRANSCRIPT_BYTES,
         _ => SAMPLE_WINDOW_BYTES,
     };
-    let reader = BufReader::new(file.take(byte_limit));
-
-    // Scan more lines for parity with TypeScript which reads entire file
-    // Cap at 500 lines to avoid performance issues with very large files.
-    //
-    // `lossy_lines` rather than `lines()`: the latter ends the iteration on the
-    // first line that is not valid UTF-8, and `line.ok()?` abandoned model
-    // extraction for the whole file at that point.
-    for line in lossy_lines(reader).take(500) {
+    let mut reader = BufReader::new(file.take(byte_limit));
+    let mut bytes = Vec::new();
+    for _ in 0..500 {
+        let record = read_transcript_record(&mut reader, &mut bytes).ok()?;
+        if record.len == 0 {
+            break;
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        // An invalid UTF-8 line must not stop the search.
+        let line = String::from_utf8_lossy(&bytes);
         // Look for Model: pattern in system-reminder
         if let Some(pos) = line.find("Model:") {
             let after_model = &line[pos + 6..];
@@ -313,7 +314,7 @@ struct TranscriptTurn {
 pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
 const SAMPLE_WINDOW_BYTES: u64 = 1024 * 1024;
 mod transcript_samples;
-use transcript_samples::sample_transcript_turns;
+use transcript_samples::{read_transcript_record, sample_transcript_turns};
 
 /// Ceiling on the records one session contributes.
 ///
@@ -365,25 +366,33 @@ fn transcript_turns_bounded(
     let mut offset = 0;
     let mut complete_offset = 0;
     while offset < declared_bytes {
-        bytes.clear();
-        let len = reader.read_until(b'\n', &mut bytes).ok()?;
-        if len == 0 {
+        let record = read_transcript_record(&mut reader, &mut bytes).ok()?;
+        if record.len == 0 {
             // A short read is not the snapshot described by the fingerprint.
             return None;
         }
-        let delimited = bytes.ends_with(b"\n");
+        let line_start = offset;
+        offset += record.len;
+        if record.delimited {
+            complete_offset = offset;
+        }
+        if bytes.is_empty() {
+            // The record exceeded the buffer cap. Keep its context weight but
+            // don't credit a reply or validate its EOF without a delimiter.
+            context_bytes = context_bytes.saturating_add(record.len as u128);
+            continue;
+        }
         let mut line = bytes
             .strip_suffix(b"\r\n")
             .or_else(|| bytes.strip_suffix(b"\n"))
             .unwrap_or(&bytes);
-        if offset == 0 {
+        if line_start == 0 {
             line = line.strip_prefix("\u{feff}".as_bytes()).unwrap_or(line);
         }
-        offset += len as u64;
         let line = String::from_utf8_lossy(line);
         let line_bytes = line.len() as u128;
         let record = serde_json::from_str::<Value>(&line);
-        if delimited || record.is_ok() {
+        if record.is_ok() {
             complete_offset = offset;
         }
         let Ok(record) = record else {
@@ -734,11 +743,16 @@ pub(crate) struct DroidCheckpoint {
     pub pending_messages: usize,
 }
 
-pub(crate) fn recover_v10_checkpoint(settings_path: &Path, size: u64) -> Option<DroidCheckpoint> {
+pub(crate) fn recover_v10_checkpoint(
+    settings_path: &Path,
+    size: u64,
+    message_count: usize,
+) -> Option<DroidCheckpoint> {
     let path = droid_jsonl_path(settings_path)?;
+    let complete = transcript_samples::last_record_boundary(&path, size)? == size;
     Some(DroidCheckpoint {
-        accrued_offset: transcript_samples::last_record_boundary(&path, size)?,
-        pending_messages: 0,
+        accrued_offset: if complete { size } else { 0 },
+        pending_messages: if complete { 0 } else { message_count },
     })
 }
 
@@ -878,9 +892,7 @@ pub(crate) fn parse_droid_snapshot(
                     )
                 };
                 match parsed {
-                    Some((turns, offset))
-                        if size > MAX_TRANSCRIPT_BYTES && offset < size && !turns.is_empty() =>
-                    {
+                    Some((_, offset)) if offset < size => {
                         // A cold snapshot has no paid prefix to keep. The
                         // partial tail may already be included in the totals,
                         // so defer the whole split and resample from zero.
@@ -1386,6 +1398,13 @@ mod tests {
             .unwrap()
             .set_len(MAX_TRANSCRIPT_BYTES + 1)
             .unwrap();
+        let mut tail = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&jsonl)
+            .unwrap();
+        // A complete opaque snapshot keeps its settings-only baseline even
+        // if later replies arrive before a new counter update.
+        writeln!(tail).unwrap();
         let cold = parse_droid_snapshot(&settings, TranscriptSize::Discover, None).unwrap();
         assert_eq!(cold.messages.len(), 1);
         assert_eq!(
@@ -1393,11 +1412,6 @@ mod tests {
             file_modified_timestamp_ms_opt(&settings).unwrap()
         );
         assert_eq!(cold.messages[0].tokens, totals);
-        let mut tail = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&jsonl)
-            .unwrap();
-        writeln!(tail).unwrap();
         write_reply(&mut tail, last, "claude-sonnet-4");
         let updated = parse_droid_snapshot(
             &settings,
@@ -1480,6 +1494,49 @@ mod tests {
         assert_eq!(
             parse(Some((&settled.messages, checkpoint))).messages,
             settled.messages
+        );
+    }
+
+    #[test]
+    fn droid_partial_small_snapshot_reconciles_across_oversized_handoff() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = write_session(dir.path(), "handoff", r#"{"inputTokens":42}"#, &[]);
+        let path = droid_jsonl_path(&settings).unwrap();
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            assistant_with_model("2026-08-07T09:00:00Z", 20, "gpt-4o")
+        )
+        .unwrap();
+        let reply = assistant_with_model("2026-08-09T11:00:00Z", 20, "claude-sonnet-4");
+        let (head, tail) = reply.split_at(reply.len() - 1);
+        write!(file, "{head}").unwrap();
+        let first = parse_droid_snapshot(&settings, TranscriptSize::Discover, None).unwrap();
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(first.messages[0].tokens.input, 42);
+
+        writeln!(file, "{tail}").unwrap();
+        file.seek(SeekFrom::Start(MAX_TRANSCRIPT_BYTES)).unwrap();
+        writeln!(file).unwrap();
+        let second = parse_droid_snapshot(
+            &settings,
+            TranscriptSize::Discover,
+            Some((&first.messages, first.checkpoint.unwrap())),
+        )
+        .unwrap();
+        let rows: Vec<_> = second
+            .messages
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.tokens.input))
+            .collect();
+        assert_eq!(rows, [("gpt-4o", 21), ("claude-sonnet-4", 21)]);
+        assert_eq!(second.checkpoint.unwrap().pending_messages, 0);
+        assert_eq!(
+            second.checkpoint.unwrap().accrued_offset,
+            file.metadata().unwrap().len()
         );
     }
 

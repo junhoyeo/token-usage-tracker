@@ -968,7 +968,15 @@ impl SourceFingerprint {
         path: &Path,
         cached: Option<&Self>,
     ) -> Option<FingerprintStatus> {
-        Self::check_droid_path_with_mode(path, cached, ContentHashMode::SamplesOnly)
+        let status = Self::check_droid_path_with_mode(path, cached, ContentHashMode::SamplesOnly)?;
+        if cached.and_then(Self::droid_transcript_size).is_some()
+            && matches!(&status, FingerprintStatus::Changed(current) if current.droid_transcript_size().is_none())
+        {
+            // The settings still exist, but the previously observed sidecar
+            // is absent. Preserve the prior allocation until it reappears.
+            return None;
+        }
+        Some(status)
     }
 
     fn check_droid_path_with_mode(

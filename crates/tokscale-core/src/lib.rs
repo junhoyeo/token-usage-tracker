@@ -4619,6 +4619,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                 sessions::droid::recover_v10_checkpoint(
                                     path,
                                     entry.fingerprint.droid_transcript_size()?,
+                                    entry.messages.len(),
                                 )
                             });
                             Some(checkpoint.map_or_else(SourceParse::default, |checkpoint| {
@@ -23267,6 +23268,19 @@ mod tests {
         assert_eq!(rebuilt.summary.total_tokens, 195 * 15);
         assert!(rebuilt.summary.models.contains(&"gpt-4x".into()));
         assert_ne!(rebuilt.contributions[0].token_breakdown.input, 100);
+
+        // A temporarily missing transcript must not retire its dated cache.
+        drop(file);
+        let parked = transcript.with_extension("parked");
+        std::fs::rename(&transcript, &parked).unwrap();
+        let missing = report(None);
+        assert_eq!(missing.summary.total_tokens, 195 * 15);
+        assert_eq!(missing.summary.models, rebuilt.summary.models);
+        assert_eq!(missing.contributions.len(), rebuilt.contributions.len());
+        std::fs::rename(&parked, &transcript).unwrap();
+        let restored = report(None);
+        assert_eq!(restored.summary.models, rebuilt.summary.models);
+        assert_eq!(restored.contributions.len(), rebuilt.contributions.len());
     }
 
     #[test]

@@ -4,11 +4,56 @@ use super::{
 };
 use serde_json::Value;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const SAMPLE_WINDOWS: u64 = 8;
+const MAX_RECORD_BYTES: u64 = SAMPLE_WINDOW_BYTES * SAMPLE_WINDOWS;
 const UTF8_BOM: &[u8] = "\u{feff}".as_bytes();
+
+pub(super) struct RecordRead {
+    pub len: u64,
+    pub delimited: bool,
+}
+
+/// Consume a whole physical line; discard bytes past the record cap but
+/// continue to its real delimiter. An empty buffer with nonzero length is
+/// an oversized record, not EOF.
+pub(super) fn read_transcript_record(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> io::Result<RecordRead> {
+    line.clear();
+    let mut len = 0;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(RecordRead {
+                len,
+                delimited: false,
+            });
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = newline.map_or(available.len(), |i| i + 1);
+        len += take as u64;
+        if len <= MAX_RECORD_BYTES {
+            let needed = len as usize;
+            if line.capacity() < needed {
+                line.reserve_exact(needed.next_power_of_two() - line.len());
+            }
+            line.extend_from_slice(&available[..take]);
+        } else {
+            line.clear();
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(RecordRead {
+                len,
+                delimited: true,
+            });
+        }
+    }
+}
 
 /// Read a bounded amount from the head, middle and tail of the requested
 /// range. A cold oversized snapshot estimates the split across its observed
@@ -25,7 +70,7 @@ pub(super) fn sample_transcript_turns(
         return Some((Vec::new(), start));
     }
     let mut file = File::open(jsonl).ok()?;
-    let (windows, window_len) = if length <= SAMPLE_WINDOW_BYTES * SAMPLE_WINDOWS {
+    let (windows, window_len) = if length <= MAX_RECORD_BYTES {
         (1, length)
     } else {
         (SAMPLE_WINDOWS, SAMPLE_WINDOW_BYTES)
@@ -110,7 +155,6 @@ pub(super) fn last_record_boundary(jsonl: &Path, size: u64) -> Option<u64> {
 
     let mut end = size;
     let mut bytes = Vec::new();
-    let mut reversed_tail = Vec::new();
     loop {
         let start = end.saturating_sub(SAMPLE_WINDOW_BYTES);
         bytes.resize((end - start) as usize, 0);
@@ -120,12 +164,16 @@ pub(super) fn last_record_boundary(jsonl: &Path, size: u64) -> Option<u64> {
         if newline.is_some() || start == 0 {
             let tail_start = newline.map_or(0, |index| index + 1);
             let boundary = start + tail_start as u64;
-            let tail = if reversed_tail.is_empty() {
+            if size - boundary > MAX_RECORD_BYTES {
+                return Some(boundary);
+            }
+            let tail = if end == size {
                 &bytes[tail_start..]
             } else {
-                reversed_tail.extend(bytes[tail_start..].iter().rev().copied());
-                reversed_tail.reverse();
-                &reversed_tail
+                bytes.resize((size - boundary) as usize, 0);
+                file.seek(SeekFrom::Start(boundary)).ok()?;
+                file.read_exact(&mut bytes).ok()?;
+                &bytes
             };
             let valid = serde_json::from_str::<Value>(&String::from_utf8_lossy(if boundary == 0 {
                 tail.strip_prefix(UTF8_BOM).unwrap_or(tail)
@@ -135,9 +183,6 @@ pub(super) fn last_record_boundary(jsonl: &Path, size: u64) -> Option<u64> {
             .is_ok();
             return Some(if valid { size } else { boundary });
         }
-        // Each byte is read at most once in the backward pass. Reverse the
-        // accumulated suffix only once we know where the last record began.
-        reversed_tail.extend(bytes.iter().rev().copied());
         end = start;
     }
 }
@@ -146,6 +191,39 @@ pub(super) fn last_record_boundary(jsonl: &Path, size: u64) -> Option<u64> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn droid_large_record_does_not_advance_at_unvalidated_eof() {
+        let mut transcript = tempfile::NamedTempFile::new().unwrap();
+        writeln!(transcript, "{{}}").unwrap();
+        let previous_end = transcript.as_file().metadata().unwrap().len();
+        write!(transcript, r#"{{"content":""#).unwrap();
+        transcript
+            .write_all(&vec![b'x'; (SAMPLE_WINDOW_BYTES * SAMPLE_WINDOWS) as usize])
+            .unwrap();
+        write!(transcript, r#""}}"#).unwrap();
+        let unvalidated_eof = transcript.as_file().metadata().unwrap().len();
+        writeln!(transcript).unwrap();
+        let delimited_end = transcript.as_file().metadata().unwrap().len();
+
+        for (size, expected) in [
+            (unvalidated_eof, previous_end),
+            (delimited_end, delimited_end),
+        ] {
+            assert_eq!(
+                last_record_boundary(transcript.path(), size),
+                Some(expected)
+            );
+            let (_, actual) = super::super::transcript_turns_bounded(
+                transcript.path(),
+                MAX_TRANSCRIPT_BYTES,
+                MAX_TURNS_PER_SESSION,
+                Some(size),
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn long_unterminated_record_never_sets_a_guessed_checkpoint() {
