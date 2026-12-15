@@ -1707,7 +1707,7 @@ fn compute_msg_cost(msg: &ParsedMessage, pricing: Option<&PricingService>) -> f6
         return msg.cost;
     }
     let Some(pricing) = pricing else {
-        tokscale_core::pricing::warn_incomplete_pricing();
+        tokscale_core::pricing::warn_incomplete_pricing(&msg.model_id);
         return 0.0;
     };
     // Preserve Gemini headless and Grok turn aggregate scope when repricing.
