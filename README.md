@@ -1815,7 +1815,7 @@ If you launched opencode with `OPENCODE_DB` pointing at a file outside `~/.local
 }
 ```
 
-Paths are merged with auto-discovery, deduped by canonical path, and non-existent entries are silently skipped (so stale config never breaks a scan). Auto-discovery includes Orca-managed accounts under `orca/managed-data-accounts/opencode/<account>/data/opencode` in the platform app-data directory. `opencode.db-wal`, `opencode.db-shm`, and other SQLite sidecars are rejected.
+Paths are merged with auto-discovery, deduped by canonical path, and non-existent entries are silently skipped (so stale config never breaks a scan). Auto-discovery checks `managed-data-accounts/opencode/<account>/data/opencode` under the Orca roots `~/Library/Application Support/orca`, `~/.config/orca`, and `~/AppData/Roaming/orca`. It also checks `$XDG_CONFIG_HOME/orca` on Linux or `%APPDATA%/orca` on Windows when that override is an absolute path; an explicit `--home` ignores these environment overrides. `opencode.db-wal`, `opencode.db-shm`, and other SQLite sidecars are rejected.
 
 If you keep sessions outside Tokscale's default home-root locations, you can also persist extra scan roots per client:
 
