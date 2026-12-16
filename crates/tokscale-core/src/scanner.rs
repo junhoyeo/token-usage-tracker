@@ -174,6 +174,14 @@ pub struct ScanResult {
     /// Qoder Desktop session migration ledgers (`sessionMigration.sqlite`)
     /// discovered under Electron userData directories (`com.qoder.*` / `com.qodercn.*`).
     pub qoder_migration_dbs: Vec<PathBuf>,
+    /// Antigravity CLI per-conversation JSONL transcripts
+    /// (`brain/<conv>/.system_generated/logs/transcript.jsonl`), used as a
+    /// fallback when a conversation has no `gen_metadata` database rows.
+    pub antigravity_cli_transcripts: Vec<PathBuf>,
+    /// Antigravity IDE extension per-conversation JSONL transcripts
+    /// (`brain/<conv>/.system_generated/logs/transcript.jsonl`), used as a
+    /// fallback when a conversation has no `gen_metadata` database rows.
+    pub antigravity_extension_transcripts: Vec<PathBuf>,
 }
 
 impl Default for ScanResult {
@@ -203,6 +211,8 @@ impl Default for ScanResult {
             copilot_vscode_sessions: Vec::new(),
             bb_dbs: Vec::new(),
             qoder_migration_dbs: Vec::new(),
+            antigravity_cli_transcripts: Vec::new(),
+            antigravity_extension_transcripts: Vec::new(),
         }
     }
 }
@@ -1103,17 +1113,8 @@ fn additional_antigravity_extension_conversation_roots(
     roots
 }
 
-/// Discover Antigravity CLI conversations held in T3 Code's isolated
-/// per-provider homes.
-///
-/// The standard client location derives from `GEMINI_CLI_HOME`, but T3 starts
-/// differently named providers with their own roots. Restrict discovery to the
-/// single provider-home level and its known conversations directory, rather
-/// than recursing through the much larger brain/transcript trees underneath.
-fn discover_t3_antigravity_cli_conversation_roots(
-    home_dir: &str,
-    use_env_roots: bool,
-) -> Vec<PathBuf> {
+/// Discover T3 Code Antigravity ACP provider directories (`antigravity-acp`).
+fn discover_t3_antigravity_cli_parent_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let t3_home = if use_env_roots {
         std::env::var("T3CODE_HOME")
             .ok()
@@ -1131,11 +1132,29 @@ fn discover_t3_antigravity_cli_conversation_roots(
     let mut roots = providers
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| join_native_path(&entry.path(), "antigravity-acp/conversations"))
+        .map(|entry| join_native_path(&entry.path(), "antigravity-acp"))
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
     roots.sort_unstable();
     roots
+}
+
+/// Discover Antigravity CLI conversations held in T3 Code's isolated
+/// per-provider homes.
+///
+/// The standard client location derives from `GEMINI_CLI_HOME`, but T3 starts
+/// differently named providers with their own roots. Restrict discovery to the
+/// single provider-home level and its known conversations directory, rather
+/// than recursing through the much larger brain/transcript trees underneath.
+fn discover_t3_antigravity_cli_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    discover_t3_antigravity_cli_parent_roots(home_dir, use_env_roots)
+        .into_iter()
+        .map(|parent| parent.join("conversations"))
+        .filter(|path| path.is_dir())
+        .collect()
 }
 
 /// Electron's userData location varies by platform. Check the conventional
@@ -1165,29 +1184,101 @@ fn orca_app_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
 pub(crate) const ORCA_ANTIGRAVITY_SESSION_CONTAINERS: [&str; 2] =
     ["agy-sessions", "antigravity-chat"];
 
-fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+fn orca_antigravity_agent_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
         for container in ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
             let Ok(entries) = std::fs::read_dir(orca_dir.join(container)) else {
                 continue;
             };
             for agent in entries.flatten() {
-                if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                let conversations = agent.path().join("conversations");
-                if conversations
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.is_dir())
-                {
-                    roots.push(conversations);
+                if agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    dirs.push(agent.path());
                 }
             }
         }
     }
+    dirs.sort_unstable();
+    dirs
+}
+
+fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = orca_antigravity_agent_dirs(home_dir, use_env_roots)
+        .into_iter()
+        .map(|agent| agent.join("conversations"))
+        .filter(|conversations| {
+            conversations
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+        })
+        .collect();
     roots.sort_unstable();
     roots
+}
+
+fn discover_antigravity_cli_parent_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let gemini_home = PathBuf::from(
+        ClientId::AntigravityCli
+            .data()
+            .root
+            .resolve_with_env_strategy(home_dir, use_env_roots),
+    );
+    let mut candidates = vec![
+        gemini_home.join("antigravity-cli"),
+        gemini_home.join("antigravity-acp"),
+    ];
+    candidates.extend(discover_t3_antigravity_cli_parent_roots(
+        home_dir,
+        use_env_roots,
+    ));
+    candidates.extend(orca_antigravity_agent_dirs(home_dir, use_env_roots));
+    dedup_dbs_by_canonical_path(candidates.into_iter().filter(|dir| dir.is_dir()))
+}
+
+fn discover_antigravity_extension_parent_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let default_gemini_home = join_native_path(Path::new(home_dir), ".gemini");
+    let mut candidates = vec![default_gemini_home.join("antigravity")];
+    candidates.extend(
+        additional_antigravity_extension_conversation_roots(home_dir, use_env_roots)
+            .into_iter()
+            .filter_map(|conv_dir| conv_dir.parent().map(Path::to_path_buf)),
+    );
+    dedup_dbs_by_canonical_path(candidates.into_iter().filter(|dir| dir.is_dir()))
+}
+
+fn antigravity_parent_from_extra_path(path: &Path) -> Option<PathBuf> {
+    let parent = match path.file_name().and_then(|name| name.to_str()) {
+        Some("conversations" | "brain") => path.parent()?.to_path_buf(),
+        _ => path.to_path_buf(),
+    };
+    parent.is_dir().then_some(parent)
+}
+
+fn discover_antigravity_transcripts(parent_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut transcripts = Vec::new();
+    for root in parent_roots {
+        let brain_dir = root.join("brain");
+        let Ok(convs) = std::fs::read_dir(brain_dir) else {
+            continue;
+        };
+        for conv in convs.filter_map(Result::ok) {
+            let conv_path = conv.path();
+            if !conv_path.is_dir() {
+                continue;
+            }
+            let transcript = conv_path
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if transcript.is_file() {
+                transcripts.push(transcript);
+            }
+        }
+    }
+    dedup_dbs_by_canonical_path(transcripts)
 }
 
 pub fn built_in_extra_scan_paths_for(
@@ -3002,6 +3093,8 @@ fn scan_all_clients_with_env_strategy_inner(
     // Every OpenClaw agents root the scan covers; each is also searched for
     // per-agent SQLite transcript databases once the roots are settled.
     let mut openclaw_agent_roots: Vec<PathBuf> = Vec::new();
+    let mut antigravity_cli_extra_parents: Vec<PathBuf> = Vec::new();
+    let mut antigravity_extension_extra_parents: Vec<PathBuf> = Vec::new();
 
     for client_id in &enabled {
         if matches!(
@@ -3103,6 +3196,14 @@ fn scan_all_clients_with_env_strategy_inner(
         } else {
             if client_id == ClientId::OpenClaw {
                 openclaw_agent_roots.push(path.clone());
+            } else if client_id == ClientId::AntigravityCli {
+                if let Some(parent) = antigravity_parent_from_extra_path(&path) {
+                    antigravity_cli_extra_parents.push(parent);
+                }
+            } else if client_id == ClientId::AntigravityExtension {
+                if let Some(parent) = antigravity_parent_from_extra_path(&path) {
+                    antigravity_extension_extra_parents.push(parent);
+                }
             }
             push_unique_scan_task(&mut tasks, &mut seen_scan_roots, client_id, path);
         }
@@ -3223,8 +3324,17 @@ fn scan_all_clients_with_env_strategy_inner(
             } else if client_id == ClientId::Grok {
                 push_grok_scan_tasks(&mut tasks, &mut seen_scan_roots, &PathBuf::from(path), None);
             } else {
+                let extra_path = PathBuf::from(&path);
                 if client_id == ClientId::OpenClaw {
-                    openclaw_agent_roots.push(PathBuf::from(&path));
+                    openclaw_agent_roots.push(extra_path);
+                } else if client_id == ClientId::AntigravityCli {
+                    if let Some(parent) = antigravity_parent_from_extra_path(&extra_path) {
+                        antigravity_cli_extra_parents.push(parent);
+                    }
+                } else if client_id == ClientId::AntigravityExtension {
+                    if let Some(parent) = antigravity_parent_from_extra_path(&extra_path) {
+                        antigravity_extension_extra_parents.push(parent);
+                    }
                 }
                 push_unique_scan_task(&mut tasks, &mut seen_scan_roots, client_id, path);
             }
@@ -4139,6 +4249,18 @@ fn scan_all_clients_with_env_strategy_inner(
             result.get_mut(ClientId::Claude),
             &opencode_dbs,
         );
+    }
+
+    if enabled.contains(&ClientId::AntigravityCli) {
+        let mut parent_roots = discover_antigravity_cli_parent_roots(home_dir, use_env_roots);
+        parent_roots.extend(antigravity_cli_extra_parents);
+        result.antigravity_cli_transcripts = discover_antigravity_transcripts(&parent_roots);
+    }
+
+    if enabled.contains(&ClientId::AntigravityExtension) {
+        let mut parent_roots = discover_antigravity_extension_parent_roots(home_dir, use_env_roots);
+        parent_roots.extend(antigravity_extension_extra_parents);
+        result.antigravity_extension_transcripts = discover_antigravity_transcripts(&parent_roots);
     }
 
     result
@@ -12287,5 +12409,38 @@ mod tests {
         assert!(without_env.copilot_desktop_db.is_none());
         assert!(without_env.copilot_session_state_files.is_empty());
         assert_eq!(without_env.get(ClientId::Copilot), &[default_otel]);
+    }
+
+    #[test]
+    fn test_scan_all_clients_antigravity_discovers_transcripts_including_dbless_orca() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let cli_tr_1 = home.join(
+            "Library/Application Support/orca/agy-sessions/sess-dbless/brain/conv-dbless/.system_generated/logs/transcript.jsonl",
+        );
+        let cli_tr_2 = home
+            .join(".gemini/antigravity-cli/brain/conv-cli/.system_generated/logs/transcript.jsonl");
+        let ext_tr_1 = home
+            .join(".gemini/antigravity-ide/brain/conv-ide/.system_generated/logs/transcript.jsonl");
+        for path in [&cli_tr_1, &cli_tr_2, &ext_tr_1] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}\n").unwrap();
+        }
+
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &[
+                "antigravity-cli".to_string(),
+                "antigravity-extension".to_string(),
+            ],
+            false,
+            &ScannerSettings::default(),
+        );
+
+        let cli_tr_set: HashSet<PathBuf> =
+            result.antigravity_cli_transcripts.iter().cloned().collect();
+        assert_eq!(cli_tr_set, HashSet::from([cli_tr_1, cli_tr_2]));
+        assert_eq!(result.antigravity_extension_transcripts, vec![ext_tr_1]);
     }
 }

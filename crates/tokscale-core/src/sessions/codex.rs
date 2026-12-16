@@ -12,7 +12,7 @@
 
 use super::utils::{
     extract_i64, extract_string, file_modified_timestamp_ms, is_zst_path, parse_timestamp_value,
-    session_id_from_path,
+    read_bounded_jsonl_line, session_id_from_path, BoundedJsonlRead,
 };
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
@@ -1027,99 +1027,6 @@ struct PendingCodexMessage {
     message: UnifiedMessage,
     used_fallback_timestamp: bool,
     fallback_dedup: Option<CodexFallbackDedupIdentity>,
-}
-
-enum BoundedJsonlRead {
-    Eof,
-    Line(u64),
-    Oversized(u64),
-}
-
-/// Reads one JSONL record without allowing it to grow `line` beyond `max_bytes`.
-/// An oversized record is consumed through its newline in fixed-size BufRead chunks.
-fn read_bounded_jsonl_line<R: BufRead>(
-    reader: &mut R,
-    line: &mut String,
-    max_bytes: usize,
-) -> std::io::Result<BoundedJsonlRead> {
-    line.clear();
-    let mut consumed = 0_u64;
-    let mut oversized = false;
-    let mut utf8_tail = Vec::with_capacity(3);
-    loop {
-        let (take, has_newline) = {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                if !oversized && !utf8_tail.is_empty() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "incomplete UTF-8 at end of JSONL record",
-                    ));
-                }
-                return Ok(if consumed == 0 {
-                    BoundedJsonlRead::Eof
-                } else if oversized {
-                    BoundedJsonlRead::Oversized(consumed)
-                } else {
-                    BoundedJsonlRead::Line(consumed)
-                });
-            }
-            let take = available
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |index| index + 1);
-            if !oversized {
-                if line
-                    .len()
-                    .saturating_add(utf8_tail.len())
-                    .saturating_add(take)
-                    > max_bytes
-                {
-                    oversized = true;
-                } else {
-                    let mut utf8 = Vec::with_capacity(utf8_tail.len() + take);
-                    utf8.extend_from_slice(&utf8_tail);
-                    utf8.extend_from_slice(&available[..take]);
-                    match std::str::from_utf8(&utf8) {
-                        Ok(chunk) => {
-                            line.push_str(chunk);
-                            utf8_tail.clear();
-                        }
-                        Err(error) if error.error_len().is_none() => {
-                            let valid_up_to = error.valid_up_to();
-                            // A BufRead boundary may bisect a valid multi-byte character.
-                            let chunk = std::str::from_utf8(&utf8[..valid_up_to]).unwrap();
-                            line.push_str(chunk);
-                            utf8_tail.clear();
-                            utf8_tail.extend_from_slice(&utf8[valid_up_to..]);
-                        }
-                        Err(error) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                error,
-                            ));
-                        }
-                    }
-                }
-            }
-            (take, take < available.len() || available[take - 1] == b'\n')
-        };
-        reader.consume(take);
-        consumed += take as u64;
-        if has_newline {
-            if !oversized && !utf8_tail.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "incomplete UTF-8 at end of JSONL record",
-                ));
-            }
-            return Ok(if oversized {
-                BoundedJsonlRead::Oversized(consumed)
-            } else {
-                BoundedJsonlRead::Line(consumed)
-            });
-        }
-    }
 }
 
 #[cfg(test)]

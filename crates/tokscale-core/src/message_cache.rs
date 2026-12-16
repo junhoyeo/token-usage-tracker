@@ -13622,15 +13622,15 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 4);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 3);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 5);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 4);
 
-        for stale_version in [1, 2, 3] {
+        for stale_version in [1, 2, 3, 4] {
             let stale_generation = parser_generation_for_versions(
                 ClientId::ALL.iter().copied().map(|c| {
-                    if c == ClientId::Antigravity
-                        || c == ClientId::AntigravityCli
-                        || c == ClientId::AntigravityExtension
+                    if (c == ClientId::Antigravity && stale_version < 3)
+                        || (c == ClientId::AntigravityCli && stale_version < 5)
+                        || (c == ClientId::AntigravityExtension && stale_version < 4)
                     {
                         stale_version
                     } else {
@@ -13643,8 +13643,8 @@ mod tests {
             assert_ne!(
                 parser_generation(),
                 stale_generation,
-                "the current Antigravity family must invalidate v{stale_version} parser_generation(), \
-                 preventing stale warm caches from reusing pre-Orca totals"
+                "bumping Antigravity DB family to base v4 must invalidate v{stale_version} parser_generation(), \
+                 preventing stale warm caches from reusing pre-transcript totals"
             );
         }
     }

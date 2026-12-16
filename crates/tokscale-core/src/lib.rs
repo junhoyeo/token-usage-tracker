@@ -10442,12 +10442,110 @@ fn parse_antigravity_family_messages(
         db_messages.extend(source_messages);
     }
 
+    let covered_session_ids: HashSet<SharedStr> = antigravity_authoritative
+        .iter()
+        .chain(db_messages.iter())
+        .chain(antigravity_fallback.iter())
+        .map(|message| message.session_id.clone())
+        .collect();
+    let transcript_fallback = parse_uncovered_antigravity_transcripts(
+        scan_result,
+        covered_session_ids,
+        pricing,
+        machine_labeler,
+        false,
+    );
+
     let mut messages = Vec::new();
     messages.extend(antigravity_authoritative);
     messages.extend(db_messages);
+    messages.extend(transcript_fallback.messages);
     messages.extend(antigravity_fallback);
 
     dedupe_antigravity_family_messages(messages)
+}
+
+struct AntigravityTranscriptFallback {
+    messages: Vec<UnifiedMessage>,
+    v1_messages: Vec<UnifiedMessage>,
+    client_reads: Vec<(ClientId, usize, usize)>,
+}
+
+fn parse_uncovered_antigravity_transcripts(
+    scan_result: &scanner::ScanResult,
+    mut covered_session_ids: HashSet<SharedStr>,
+    pricing: Option<&pricing::PricingService>,
+    machine_labeler: &machine_label::MachineLabeler,
+    with_v1: bool,
+) -> AntigravityTranscriptFallback {
+    let mut all_messages = Vec::new();
+    let mut all_v1_messages = Vec::new();
+    let mut client_reads = Vec::new();
+
+    for (client, transcript_paths) in [
+        (
+            ClientId::AntigravityCli,
+            &scan_result.antigravity_cli_transcripts,
+        ),
+        (
+            ClientId::AntigravityExtension,
+            &scan_result.antigravity_extension_transcripts,
+        ),
+    ] {
+        let uncovered_paths: Vec<&PathBuf> = transcript_paths
+            .iter()
+            .filter(|path| {
+                sessions::antigravity_cli::antigravity_transcript_session_id(path)
+                    .is_none_or(|id| !covered_session_ids.contains(id.as_str()))
+            })
+            .collect();
+        if uncovered_paths.is_empty() {
+            continue;
+        }
+        let parsed_transcripts: Vec<(Vec<UnifiedMessage>, bool)> = uncovered_paths
+            .par_iter()
+            .map(|path| {
+                let (mut msgs, ok) = sessions::antigravity_cli::parse_antigravity_transcript_file(
+                    path,
+                    client.as_str(),
+                );
+                machine_labeler.label_messages(path, &mut msgs);
+                (msgs, ok)
+            })
+            .collect();
+        let failed = parsed_transcripts.iter().filter(|(_, ok)| !*ok).count();
+        client_reads.push((client, uncovered_paths.len(), failed));
+
+        let mut source_messages = Vec::new();
+        for (msgs, _) in parsed_transcripts {
+            source_messages.extend(msgs);
+        }
+        let mut source_v1 = if with_v1 {
+            source_messages.clone()
+        } else {
+            Vec::new()
+        };
+        if let Some(pricing) = pricing {
+            for message in &mut source_messages {
+                apply_pricing_if_available(message, Some(pricing));
+            }
+            for message in &mut source_v1 {
+                apply_pricing_if_available(message, Some(pricing));
+                let _ = pricing.take_cost_estimate_source(message);
+            }
+        }
+        for message in &source_messages {
+            covered_session_ids.insert(message.session_id.clone());
+        }
+        all_messages.extend(source_messages);
+        all_v1_messages.extend(source_v1);
+    }
+
+    AntigravityTranscriptFallback {
+        messages: all_messages,
+        v1_messages: all_v1_messages,
+        client_reads,
+    }
 }
 
 fn parse_antigravity_family_messages_with_recount_proofs(
@@ -10565,14 +10663,44 @@ fn parse_antigravity_family_messages_with_recount_proofs(
         db_v1_messages.extend(source_v1_messages);
     }
 
+    let covered_session_ids: HashSet<SharedStr> = antigravity_authoritative
+        .iter()
+        .chain(db_messages.iter())
+        .chain(antigravity_fallback.iter())
+        .map(|message| message.session_id.clone())
+        .collect();
+    let transcript_fallback = parse_uncovered_antigravity_transcripts(
+        scan_result,
+        covered_session_ids,
+        pricing,
+        machine_labeler,
+        true,
+    );
+    for (client, discovered, failed) in transcript_fallback.client_reads {
+        let summary = source_reads
+            .entry(client.as_str().to_string())
+            .or_insert_with(|| SourceReadSummary {
+                discovered: 0,
+                unreadable: 0,
+            });
+        summary.discovered += discovered;
+        summary.unreadable += failed;
+        let read_ok = client_read_ok
+            .entry(client.as_str().to_string())
+            .or_insert(true);
+        *read_ok &= failed == 0;
+    }
+
     let mut messages = Vec::new();
     messages.extend(antigravity_authoritative);
     messages.extend(db_messages);
+    messages.extend(transcript_fallback.messages);
     messages.extend(antigravity_fallback);
 
     let mut v1_messages = Vec::new();
     v1_messages.extend(antigravity_v1);
     v1_messages.extend(db_v1_messages);
+    v1_messages.extend(transcript_fallback.v1_messages);
 
     let messages = dedupe_antigravity_family_messages(messages);
     let v1_messages = dedupe_antigravity_family_messages(v1_messages);
@@ -10980,6 +11108,166 @@ mod tests {
         assert_eq!(partial.len(), report.len());
         assert_eq!(reads["antigravity-cli"].unreadable, 1);
         assert!(!proofs.contains_key("antigravity-cli"));
+    }
+
+    #[test]
+    fn antigravity_transcript_fallback_covers_missing_and_empty_dbs_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fn enc_varint(field: u64, mut value: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tag = field << 3;
+            while tag >= 0x80 {
+                out.push((tag as u8 & 0x7f) | 0x80);
+                tag >>= 7;
+            }
+            out.push(tag as u8);
+            while value >= 0x80 {
+                out.push((value as u8 & 0x7f) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+            out
+        }
+
+        fn enc_len(field: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tag = (field << 3) | 2;
+            while tag >= 0x80 {
+                out.push((tag as u8 & 0x7f) | 0x80);
+                tag >>= 7;
+            }
+            out.push(tag as u8);
+            let mut len = payload.len();
+            while len >= 0x80 {
+                out.push((len as u8 & 0x7f) | 0x80);
+                len >>= 7;
+            }
+            out.push(len as u8);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Conv A: DB has gen_metadata row AND transcript exists -> DB wins cleanly.
+        let db_a = root.join("conversations/conv-a.db");
+        std::fs::create_dir_all(db_a.parent().unwrap()).unwrap();
+        {
+            let mut usage = Vec::new();
+            usage.extend(enc_varint(2, 100));
+            usage.extend(enc_varint(9, 20));
+            usage.extend(enc_varint(10, 20));
+            usage.extend(enc_len(11, b"resp-a"));
+            let mut chat_model = Vec::new();
+            chat_model.extend(enc_len(4, &usage));
+            chat_model.extend(enc_len(19, b"gemini-4-neon"));
+            let outer = enc_len(1, &chat_model);
+            let conn = rusqlite::Connection::open(&db_a).unwrap();
+            conn.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, size integer);")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
+                rusqlite::params![outer],
+            )
+            .unwrap();
+        }
+        let tr_a = root.join("brain/conv-a/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_a.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_a,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T05:00:00Z","model":"gemini-4-neon","input_tokens":100,"cache_read_tokens":0,"output_tokens":50}"#,
+        )
+        .unwrap();
+
+        // Conv B: empty DB (0 gen_metadata rows) -> falls back to transcript.
+        let db_b = root.join("conversations/conv-b.db");
+        {
+            let conn = rusqlite::Connection::open(&db_b).unwrap();
+            conn.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, size integer);")
+                .unwrap();
+        }
+        let tr_b = root.join("brain/conv-b/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_b.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_b,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T06:00:00Z","model":"gemini-4-neon","input_tokens":200,"cache_read_tokens":20,"output_tokens":30}"#,
+        )
+        .unwrap();
+
+        // Conv C: no DB at all -> falls back to transcript.
+        let tr_c = root.join("brain/conv-c/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_c.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_c,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T07:00:00Z","model":"gemini-3.5-flash-lite","input_tokens":300,"cache_read_tokens":0,"output_tokens":40}"#,
+        )
+        .unwrap();
+
+        // Conv D: covered by antigravity-cache -> cache wins, transcript skipped.
+        let cache_d = root.join("cache-d.jsonl");
+        std::fs::write(
+            &cache_d,
+            r#"{"type":"usage","sessionId":"conv-d","modelId":"claude-sonnet-4.6","timestamp":1711200000000,"input":400,"output":60,"reasoning":0,"responseId":"resp-d"}"#,
+        )
+        .unwrap();
+        let tr_d = root.join("brain/conv-d/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_d.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_d,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T08:00:00Z","model":"claude-sonnet-4.6","input_tokens":400,"cache_read_tokens":0,"output_tokens":60}"#,
+        )
+        .unwrap();
+
+        let mut scan_result = scanner::ScanResult::default();
+        scan_result.get_mut(ClientId::Antigravity).push(cache_d);
+        scan_result.get_mut(ClientId::AntigravityCli).push(db_a);
+        scan_result.get_mut(ClientId::AntigravityCli).push(db_b);
+        scan_result.antigravity_cli_transcripts = vec![tr_a, tr_b, tr_c, tr_d];
+
+        let machine_labeler = machine_label::MachineLabeler::default();
+        let direct = parse_antigravity_family_messages(&scan_result, None, &machine_labeler);
+        assert_eq!(direct.len(), 4);
+        let direct_inputs: i64 = direct.iter().map(|m| m.tokens.input).sum();
+        assert_eq!(direct_inputs, 100 + 200 + 300 + 400);
+
+        let flush_context = FlushContext {
+            pricing: None,
+            include_all: true,
+            requested: HashSet::new(),
+            include_synthetic: true,
+            timezone: Some(crate::bucket_tz::BucketTimezone::Local),
+            local_machine_label: None,
+        };
+        let mut source_reads = BTreeMap::new();
+        let (recount_msgs, proofs) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan_result,
+            None,
+            &machine_labeler,
+            &flush_context,
+            &mut source_reads,
+        );
+        assert_eq!(recount_msgs.len(), 4);
+        assert_eq!(
+            recount_msgs.iter().map(|m| m.tokens.input).sum::<i64>(),
+            100 + 200 + 300 + 400
+        );
+        assert!(!proofs.contains_key("antigravity-cli"));
+        assert_eq!(source_reads["antigravity-cli"].discovered, 4);
+        assert_eq!(source_reads["antigravity-cli"].unreadable, 0);
+
+        // Missing transcript propagates unreadable count into source_reads.
+        let tr_missing = root.join("brain/conv-missing/.system_generated/logs/transcript.jsonl");
+        scan_result.antigravity_cli_transcripts.push(tr_missing);
+        let mut reads_with_missing = BTreeMap::new();
+        let _ = parse_antigravity_family_messages_with_recount_proofs(
+            &scan_result,
+            None,
+            &machine_labeler,
+            &flush_context,
+            &mut reads_with_missing,
+        );
+        assert_eq!(reads_with_missing["antigravity-cli"].discovered, 5);
+        assert_eq!(reads_with_missing["antigravity-cli"].unreadable, 1);
     }
 
     #[test]
