@@ -248,16 +248,17 @@ fn parse_usage_record(
 
     let cache_read = cache_read_tokens.max(0);
     let cache_write = cache_write_tokens.max(0);
+    let (output, reasoning) = split_inclusive_reasoning(output_tokens, reasoning_tokens);
     let tokens = TokenBreakdown {
         input: input_tokens
             .saturating_sub(cache_read)
             .saturating_sub(cache_write)
             .max(0),
-        output: output_tokens.max(0),
+        output,
         cache_read,
         cache_write,
         cache_write_1h: 0,
-        reasoning: reasoning_tokens.max(0),
+        reasoning,
     };
 
     let total_nano_aiu = usage
@@ -319,6 +320,12 @@ fn parse_usage_record(
     Some(message)
 }
 
+pub(super) fn split_inclusive_reasoning(raw_output: i64, raw_reasoning: i64) -> (i64, i64) {
+    let raw_output = raw_output.max(0);
+    let reasoning = raw_reasoning.max(0).min(raw_output);
+    (raw_output - reasoning, reasoning)
+}
+
 fn shutdown_to_message(
     session_id: &str,
     workspace_key: Option<&str>,
@@ -334,17 +341,18 @@ fn shutdown_to_message(
 
     let cache_read = delta.cache_read.max(0);
     let cache_write = delta.cache_write.max(0);
+    let (output, reasoning) = split_inclusive_reasoning(delta.output, delta.reasoning);
     let tokens = TokenBreakdown {
         input: delta
             .input
             .saturating_sub(cache_read)
             .saturating_sub(cache_write)
             .max(0),
-        output: delta.output.max(0),
+        output,
         cache_read,
         cache_write,
         cache_write_1h: 0,
-        reasoning: delta.reasoning.max(0),
+        reasoning,
     };
 
     if tokens.total() == 0 {
@@ -491,7 +499,7 @@ mod tests {
         // Record 2: gpt-6-luna
         assert_eq!(msgs[1].model_id, "gpt-6-luna");
         assert_eq!(msgs[1].tokens.input, 3); // 21363 - 20623 - 737
-        assert_eq!(msgs[1].tokens.output, 179);
+        assert_eq!(msgs[1].tokens.output, 60); // 179 - 119
         assert_eq!(msgs[1].tokens.reasoning, 119);
         assert_eq!(msgs[1].tokens.cache_read, 20623);
         assert_eq!(msgs[1].tokens.cache_write, 737);
@@ -514,9 +522,10 @@ mod tests {
         assert_eq!(msgs[0].session_id, "sess-legacy");
         assert_eq!(msgs[0].model_id, "gpt-6.1-sol");
         assert_eq!(msgs[0].tokens.input, 500); // 1000 - 500
-        assert_eq!(msgs[0].tokens.output, 100);
+        assert_eq!(msgs[0].tokens.output, 90); // 100 - 10
         assert_eq!(msgs[0].tokens.cache_read, 500);
         assert_eq!(msgs[0].tokens.reasoning, 10);
+        assert_eq!(msgs[0].tokens.total(), 1_100);
     }
 
     /// A shutdown under an `auto` tracker key that also names the concrete
@@ -584,5 +593,44 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].cost, 0.0);
         assert_eq!(msgs[0].cost_source, crate::CostSource::Unknown);
+    }
+
+    #[test]
+    fn clamps_output_and_reasoning_when_reasoning_exceeds_output_in_state_events() {
+        let dir = tempdir().unwrap();
+        let session_dir = dir.path().join("sess-clamp");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let events_path = session_dir.join("events.jsonl");
+        let content = r#"{"type":"session.start","data":{"sessionId":"sess-clamp"},"id":"start-1","timestamp":"2026-11-01T10:00:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-5.4","inputTokens":100,"outputTokens":5,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":10}},"id":"ev-1","timestamp":"2026-11-01T10:01:00.000Z"}
+"#;
+        std::fs::write(&events_path, content).unwrap();
+
+        let msgs = parse_copilot_session_state_file(&events_path);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].tokens.output, 0);
+        assert_eq!(msgs[0].tokens.reasoning, 5);
+        assert_eq!(msgs[0].tokens.total(), 105);
+
+        let shutdown_msg = shutdown_to_message(
+            "sess-clamp",
+            None,
+            None,
+            ShutdownUsage {
+                event_id: "shut-clamp".to_string(),
+                timestamp_ms: 1_762_000_000_000,
+                model: "gpt-5.4".to_string(),
+                attributed_model: None,
+                input: 100,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(shutdown_msg.tokens.output, 0);
+        assert_eq!(shutdown_msg.tokens.reasoning, 5);
+        assert_eq!(shutdown_msg.tokens.total(), 105);
     }
 }

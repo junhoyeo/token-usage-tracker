@@ -2380,7 +2380,10 @@ fn parser_version(client: ClientId) -> u32 {
         // v12->v13: attribute OTEL usage to workspaces.
         // v13->v14: record whether OTEL has the input counts needed for cache hit rate.
         // v14->v15: recover cache hit rates from complete duplicate OTEL snapshots.
-        ClientId::Copilot => 15,
+        // v15->v16: subtract inclusive reasoning_tokens from output_tokens in
+        // Copilot session-store.db and session-state events so reasoning tokens are
+        // not double-counted.
+        ClientId::Copilot => 16,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -8391,7 +8394,7 @@ mod tests {
 
     #[test]
     fn test_copilot_parser_version_invalidates_pre_coverage_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 15);
+        assert_eq!(parser_version(ClientId::Copilot), 16);
     }
 
     #[test]

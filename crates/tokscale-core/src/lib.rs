@@ -12611,10 +12611,11 @@ mod tests {
             .collect();
         assert_eq!(a_msgs.len(), 2);
         assert_eq!(a_msgs[0].tokens.input, 300);
-        assert_eq!(a_msgs[0].tokens.output, 100);
+        assert_eq!(a_msgs[0].tokens.output, 50); // 100 - 50 reasoning
         assert_eq!(a_msgs[0].tokens.reasoning, 50);
         assert_eq!(a_msgs[1].tokens.input, 300);
-        assert_eq!(a_msgs[1].tokens.output, 50);
+        assert_eq!(a_msgs[1].tokens.output, 40); // 50 - 10 reasoning
+        assert_eq!(a_msgs[1].tokens.reasoning, 10);
 
         let b_msgs: Vec<_> = messages
             .iter()

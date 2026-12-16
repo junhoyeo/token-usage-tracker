@@ -86,17 +86,21 @@ fn usage_event_to_message(event: UsageEvent) -> Option<UnifiedMessage> {
 
     let cache_read = event.cache_read_tokens.max(0);
     let cache_write = event.cache_write_tokens.max(0);
+    let (output, reasoning) = super::copilot_session_state::split_inclusive_reasoning(
+        event.output_tokens,
+        event.reasoning_tokens,
+    );
     let tokens = TokenBreakdown {
         input: event
             .input_tokens
             .saturating_sub(cache_read)
             .saturating_sub(cache_write)
             .max(0),
-        output: event.output_tokens.max(0),
+        output,
         cache_read,
         cache_write,
         cache_write_1h: 0,
-        reasoning: event.reasoning_tokens.max(0),
+        reasoning,
     };
 
     let model_id = preferred_model(event.copilot_usage_model.as_deref(), event.model.as_deref());
@@ -453,5 +457,54 @@ mod tests {
         let messages = parse_copilot_session_store_db(&db_path);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].timestamp, 1_782_909_296_000);
+    }
+
+    #[test]
+    fn parse_copilot_session_store_db_subtracts_inclusive_reasoning_from_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("session-store.db");
+        let conn = create_session_store_db(&db_path);
+        insert_usage_event(
+            &conn,
+            "session-1",
+            Some("gpt-5.4"),
+            None,
+            21_363,
+            179,
+            20_623,
+            737,
+            119,
+            27_170_850,
+            None,
+            "2026-11-02 10:02:00",
+        );
+        insert_usage_event(
+            &conn,
+            "session-2",
+            Some("gpt-5.4"),
+            None,
+            100,
+            5,
+            0,
+            0,
+            10,
+            1,
+            None,
+            "2026-11-02 10:03:00",
+        );
+        drop(conn);
+
+        let messages = parse_copilot_session_store_db(&db_path);
+        assert_eq!(messages.len(), 2);
+
+        assert_eq!(messages[0].tokens.input, 3);
+        assert_eq!(messages[0].tokens.output, 60);
+        assert_eq!(messages[0].tokens.reasoning, 119);
+        assert_eq!(messages[0].tokens.total(), 21_542);
+
+        // Reasoning exceeding raw output is capped so total never exceeds reported input + output.
+        assert_eq!(messages[1].tokens.output, 0);
+        assert_eq!(messages[1].tokens.reasoning, 5);
+        assert_eq!(messages[1].tokens.total(), 105);
     }
 }
