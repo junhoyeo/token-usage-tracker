@@ -7,6 +7,7 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 const APP_SERVER_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIALIZE_REQUEST_ID: i64 = 1;
@@ -74,6 +75,44 @@ struct AppServerDailyUsageBucket {
     tokens: u64,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadActivitySnapshot {
+    status: CodexAccountActivityStatus,
+    source: &'static str,
+    thread_id: String,
+    groups: Option<Vec<ThreadUsageGroup>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fetched_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+// Keep the provider's group boundaries. Cached and net-new input can already
+// be included in inputTokens, and absent counters are unknown.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadUsageGroup {
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    speed: Option<String>,
+    net_new_input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+}
+
+impl ThreadUsageGroup {
+    fn has_tokens(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.total_tokens.is_some()
+            || self.net_new_input_tokens.is_some()
+            || self.cached_input_tokens.is_some()
+    }
+}
+
 #[derive(Debug)]
 enum ActivityFetchError {
     UnsupportedCli,
@@ -82,8 +121,8 @@ enum ActivityFetchError {
 }
 
 impl ActivityFetchError {
-    fn snapshot(self) -> CodexAccountActivitySnapshot {
-        let (status, message) = match self {
+    fn details(self) -> (CodexAccountActivityStatus, String) {
+        match self {
             Self::UnsupportedCli => (
                 CodexAccountActivityStatus::UnsupportedCli,
                 "The installed Codex CLI does not support account activity.".to_string(),
@@ -94,8 +133,11 @@ impl ActivityFetchError {
                     .to_string(),
             ),
             Self::Unavailable(message) => (CodexAccountActivityStatus::Unavailable, message.into()),
-        };
+        }
+    }
 
+    fn snapshot(self) -> CodexAccountActivitySnapshot {
+        let (status, message) = self.details();
         CodexAccountActivitySnapshot {
             status,
             source: APP_SERVER_SOURCE,
@@ -354,15 +396,18 @@ fn initialized_notification() -> Value {
     })
 }
 
-fn activity_request() -> Value {
-    serde_json::json!({
+fn activity_request(thread: Option<Uuid>) -> Value {
+    let mut request = serde_json::json!({
         "id": ACTIVITY_REQUEST_ID,
         "method": "account/usage/read"
-    })
+    });
+    if let Some(id) = thread {
+        request["params"] = serde_json::json!({ "threadId": id.to_string() });
+    }
+    request
 }
 
-fn fetch_activity_from_app_server(
-) -> std::result::Result<CodexAccountActivitySnapshot, ActivityFetchError> {
+fn fetch_activity_from_app_server(thread: Option<Uuid>) -> Result<Value, ActivityFetchError> {
     let mut transport = AppServerTransport::spawn()?;
     let deadline = Instant::now() + APP_SERVER_TIMEOUT;
 
@@ -376,18 +421,17 @@ fn fetch_activity_from_app_server(
     }
 
     transport.write_message(&initialized_notification())?;
-    transport.write_message(&activity_request())?;
-    let activity_response = transport.wait_for_response(ACTIVITY_REQUEST_ID, deadline)?;
+    transport.write_message(&activity_request(thread))?;
+    let mut activity_response = transport.wait_for_response(ACTIVITY_REQUEST_ID, deadline)?;
     if activity_response.get("error").is_some() {
         return Err(classify_rpc_error(&activity_response));
     }
-    let result = activity_response
-        .get("result")
+    activity_response
+        .get_mut("result")
+        .map(Value::take)
         .ok_or(ActivityFetchError::Unavailable(
             "Codex app-server returned an invalid account activity response.",
-        ))?;
-
-    parse_activity_result(result)
+        ))
 }
 
 fn classify_rpc_error(response: &Value) -> ActivityFetchError {
@@ -467,8 +511,78 @@ fn parse_activity_result(
     })
 }
 
-pub fn run(json: bool) -> Result<()> {
-    let activity = match fetch_activity_from_app_server() {
+fn parse_thread_groups(
+    result: &Value,
+    id: Uuid,
+) -> Result<Vec<ThreadUsageGroup>, ActivityFetchError> {
+    // Older app-servers can ignore threadId and return an account summary.
+    // Never use it as a fallback, even when the lookup itself succeeded.
+    let usage = result.get("threadUsage").filter(|v| !v.is_null()).ok_or(
+        ActivityFetchError::Unavailable(
+            "Thread usage is unavailable. Check the Codex version, active workspace, and plan.",
+        ),
+    )?;
+    let returned_id = usage
+        .get("threadId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    if returned_id != Some(id) {
+        return Err(ActivityFetchError::Unavailable(
+            "Codex app-server did not return the requested thread ID.",
+        ));
+    }
+    let groups = Vec::<ThreadUsageGroup>::deserialize(&usage["groups"]).map_err(|_| {
+        ActivityFetchError::Unavailable("Codex app-server returned invalid thread usage.")
+    })?;
+    if !groups.iter().any(ThreadUsageGroup::has_tokens) {
+        return Err(ActivityFetchError::Unavailable(
+            "Codex returned no token counts for this thread.",
+        ));
+    }
+    Ok(groups)
+}
+
+fn thread_snapshot(id: Uuid, result: Result<Value, ActivityFetchError>) -> ThreadActivitySnapshot {
+    let mut snapshot = ThreadActivitySnapshot {
+        status: CodexAccountActivityStatus::Available,
+        source: APP_SERVER_SOURCE,
+        thread_id: id.to_string(),
+        groups: None,
+        fetched_at: None,
+        message: None,
+    };
+    match result.and_then(|value| parse_thread_groups(&value, id)) {
+        Ok(groups) => {
+            snapshot.groups = Some(groups);
+            snapshot.fetched_at = Some(Utc::now().to_rfc3339());
+        }
+        Err(error) => {
+            let (status, message) = error.details();
+            snapshot.status = status;
+            snapshot.message = Some(message);
+        }
+    }
+    snapshot
+}
+
+pub fn run(thread: Option<Uuid>, json: bool) -> Result<()> {
+    let result = fetch_activity_from_app_server(thread);
+    if let Some(id) = thread {
+        let snapshot = thread_snapshot(id, result);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"codexThreadActivity": snapshot})
+                )?
+            );
+        } else {
+            render_thread_activity(&snapshot);
+        }
+        return Ok(());
+    }
+
+    let activity = match result.and_then(|value| parse_activity_result(&value)) {
         Ok(activity) => activity,
         Err(error) => error.snapshot(),
     };
@@ -489,6 +603,42 @@ fn activity_json(activity: &CodexAccountActivitySnapshot) -> Value {
     serde_json::json!({
         "codexAccountActivity": activity,
     })
+}
+
+fn render_thread_activity(activity: &ThreadActivitySnapshot) {
+    use colored::Colorize;
+
+    println!("\n  {}\n", "Codex - Thread activity (supplemental)".cyan());
+    println!("  Thread: {}", activity.thread_id);
+    if let Some(message) = &activity.message {
+        println!("  {}", message.yellow());
+    }
+    if let Some(fetched_at) = &activity.fetched_at {
+        println!("  Fetched: {fetched_at}");
+    }
+    for group in activity.groups.iter().flatten() {
+        let label =
+            |value: &Option<String>| value.as_deref().unwrap_or("N/A").escape_debug().to_string();
+        println!(
+            "\n  Model: {}  Reasoning: {}  Speed: {}",
+            label(&group.model),
+            label(&group.reasoning_effort),
+            label(&group.speed)
+        );
+        for (name, count) in [
+            ("Input", group.input_tokens),
+            ("Net new input", group.net_new_input_tokens),
+            ("Cached input", group.cached_input_tokens),
+            ("Output", group.output_tokens),
+            ("Total", group.total_tokens),
+        ] {
+            println!(
+                "    {name}: {}",
+                count.map_or_else(|| "N/A".into(), |n| n.to_string())
+            );
+        }
+    }
+    println!("\n  Not included in local totals, reports, exports, or submissions.\n");
 }
 
 fn render_activity(activity: &CodexAccountActivitySnapshot) {
@@ -663,7 +813,8 @@ mod tests {
     fn protocol_messages_follow_the_required_handshake() {
         let initialize = initialize_request();
         let initialized = initialized_notification();
-        let activity = activity_request();
+        let activity = activity_request(None);
+        assert!(activity.get("params").is_none());
 
         assert_eq!(initialize.get("id").and_then(Value::as_i64), Some(1));
         assert_eq!(initialize["method"], "initialize");
@@ -672,6 +823,26 @@ mod tests {
         assert_eq!(activity.get("id").and_then(Value::as_i64), Some(2));
         assert_eq!(activity["method"], "account/usage/read");
         assert!(initialize.get("jsonrpc").is_none());
+    }
+
+    #[test]
+    fn thread_lookup_never_falls_back_to_account_or_unverified_usage() {
+        let id = Uuid::new_v4();
+        let id_str = id.to_string();
+        for result in [
+            serde_json::json!({"summary": {"lifetimeTokens": 123}}),
+            serde_json::json!({"threadUsage": null}),
+            serde_json::json!({"threadUsage": {"threadId": Uuid::new_v4().to_string(), "groups": [{"totalTokens": 99}]}}),
+            serde_json::json!({"threadUsage": {"threadId": id_str, "groups": []}}),
+            serde_json::json!({"threadUsage": {"threadId": id_str, "groups": [{"estimatedUsageCreditsMicros": 99, "totalTokens": null}]}}),
+            serde_json::json!({"threadUsage": {"threadId": id_str, "groups": [{"inputTokens": -1}]}}),
+        ] {
+            let snapshot = thread_snapshot(id, Ok(result));
+            assert_eq!(snapshot.status, CodexAccountActivityStatus::Unavailable);
+            assert!(snapshot.groups.is_none());
+            assert!(snapshot.fetched_at.is_none());
+            assert!(snapshot.message.is_some());
+        }
     }
 
     #[test]

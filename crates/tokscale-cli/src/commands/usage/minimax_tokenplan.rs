@@ -167,16 +167,19 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
             let resp = match fetch_site(&client, site, &key).await {
                 Ok(r) => r,
                 Err(e) => {
-                    eprintln!("MiniMax Token Plan ({}): {e}", site.label);
+                    tokscale_core::tui_signal::emit_or_defer_stderr(format!(
+                        "MiniMax Token Plan ({}): {e}",
+                        site.label
+                    ));
                     continue;
                 }
             };
 
             if is_auth_error(&resp) {
-                eprintln!(
+                tokscale_core::tui_signal::emit_or_defer_stderr(format!(
                     "MiniMax Token Plan ({}): session expired; check your API key",
                     site.label
-                );
+                ));
                 continue;
             }
             if is_api_error(&resp) {
@@ -185,7 +188,10 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
                     .as_ref()
                     .and_then(|b| b.status_msg.clone())
                     .unwrap_or_else(|| "unknown error".into());
-                eprintln!("MiniMax Token Plan ({}): {msg}", site.label);
+                tokscale_core::tui_signal::emit_or_defer_stderr(format!(
+                    "MiniMax Token Plan ({}): {msg}",
+                    site.label
+                ));
                 continue;
             }
 

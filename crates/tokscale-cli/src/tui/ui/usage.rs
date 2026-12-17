@@ -90,10 +90,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     if outputs.is_empty() {
         if app.is_fetching_usage() {
             render_fetching(frame, app, content);
-        } else if app.usage_fetch_attempted {
-            render_empty(frame, app, content);
+        } else if let Some(diagnostic) = app.usage_fetch_diagnostics.first() {
+            render_usage_issue(frame, app, content, diagnostic);
         } else {
-            render_ready(frame, app, content);
+            render_empty(frame, app, content);
         }
     } else {
         render_loaded(frame, app, content, &outputs);
@@ -113,14 +113,13 @@ fn status_label(app: &App) -> String {
     let inventory = usage_inventory(&app.subscription_usage);
     let issue_count = app.usage_issue_count();
 
-    if inventory.providers == 0 && app.usage_fetch_attempted {
-        if issue_count == 0 {
-            tr(lang, MessageKey::StatusNoData).to_string()
-        } else {
+    if inventory.providers == 0 {
+        if issue_count > 0 {
             usage_issue_count_label(lang, issue_count)
+        } else {
+            // The empty state already describes this below the action bar.
+            String::new()
         }
-    } else if inventory.providers == 0 {
-        tr(lang, MessageKey::StatusNotLoaded).to_string()
     } else {
         let providers_str = match lang {
             TuiLanguage::En => format!("{} providers", inventory.providers),
@@ -817,92 +816,81 @@ fn render_fetching(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, center);
 }
 
-fn render_ready(frame: &mut Frame, app: &App, area: Rect) {
+fn render_empty(frame: &mut Frame, app: &App, area: Rect) {
     let lang = app.settings.tui_language;
-    let center = centered_rect(area, 4);
-    let lines = if area.width < 40 {
-        vec![Line::from(Span::styled(
-            tr(lang, MessageKey::UsageEmptyNoData),
-            Style::default()
-                .fg(app.theme.foreground)
-                .add_modifier(Modifier::BOLD),
-        ))]
+    let center = centered_rect(area, 4).inner(Margin {
+        horizontal: 1,
+        vertical: 0,
+    });
+    let (title, compact_title) = if app.usage_fetch_attempted {
+        (
+            MessageKey::UsageEmptyNoSubscriptionData,
+            MessageKey::UsageEmptyNoData,
+        )
     } else {
-        vec![
-            Line::from(Span::styled(
-                tr(lang, MessageKey::UsageEmptyNotLoadedTitle),
-                Style::default()
-                    .fg(app.theme.foreground)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                tr(lang, MessageKey::UsageEmptyNotLoadedHint),
-                Style::default().fg(app.theme.muted),
-            )),
-        ]
+        (
+            MessageKey::UsageEmptyNotLoadedTitle,
+            MessageKey::StatusNotLoaded,
+        )
     };
+    let title = tr(lang, title);
+    let width = usize::from(center.width);
+    let title = if display_width(title) <= width {
+        title
+    } else {
+        tr(lang, compact_title)
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        title,
+        Style::default()
+            .fg(app.theme.foreground)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    if center.height > 1 && !tokscale_core::network::is_offline() {
+        let hints: &[_] = if app.usage_fetch_attempted {
+            &[MessageKey::UsageEmptyRefreshHint]
+        } else {
+            &[
+                MessageKey::UsageEmptyNotLoadedHint,
+                MessageKey::UsageEmptyRefreshHint,
+            ]
+        };
+        if let Some(hint) = hints
+            .iter()
+            .map(|&key| tr(lang, key))
+            .find(|hint| display_width(hint) <= width)
+        {
+            lines.push(Line::from(Span::styled(
+                hint,
+                app.theme.subtle_text_style(),
+            )));
+        }
+    }
     let paragraph = Paragraph::new(lines).alignment(Alignment::Center);
     frame.render_widget(paragraph, center);
 }
 
-fn render_empty(frame: &mut Frame, app: &App, area: Rect) {
+fn render_usage_issue(frame: &mut Frame, app: &App, area: Rect, diagnostic: &UsageFetchDiagnostic) {
     let lang = app.settings.tui_language;
     let center = centered_rect(area, 4);
-    let lines = if let Some(diagnostic) = app.usage_fetch_diagnostics.first() {
-        if area.width < 40 {
-            vec![
-                Line::from(Span::styled(
-                    tr(lang, MessageKey::UsageFetchFailed),
-                    Style::default().fg(app.theme.muted),
-                )),
-                Line::from(Span::styled(
-                    truncate_string(
-                        &diagnostic.display_name(),
-                        area.width as usize,
-                        app.glyphs.ellipsis,
-                    ),
-                    Style::default().fg(diagnostic_severity_color(diagnostic.severity)),
-                )),
-            ]
-        } else {
-            vec![
-                Line::from(Span::styled(
-                    tr(lang, MessageKey::UsageFetchFailed),
-                    Style::default()
-                        .fg(app.theme.foreground)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    truncate_string(
-                        &diagnostic.display_name(),
-                        area.width as usize,
-                        app.glyphs.ellipsis,
-                    ),
-                    Style::default().fg(diagnostic_severity_color(diagnostic.severity)),
-                )),
-                Line::from(Span::styled(
-                    truncate_string(
-                        &diagnostic.message,
-                        area.width as usize,
-                        app.glyphs.ellipsis,
-                    ),
-                    Style::default().fg(app.theme.muted),
-                )),
-            ]
-        }
-    } else if area.width < 40 {
-        vec![Line::from(Span::styled(
-            tr(lang, MessageKey::UsageEmptyNoData),
-            Style::default().fg(app.theme.muted),
-        ))]
-    } else {
-        vec![Line::from(Span::styled(
-            tr(lang, MessageKey::UsageEmptyNoSubscriptionData),
-            Style::default().fg(app.theme.muted),
-        ))]
-    };
-    let paragraph = Paragraph::new(lines).alignment(Alignment::Center);
-    frame.render_widget(paragraph, center);
+    let width = usize::from(center.width);
+    let lines = vec![
+        Line::from(Span::styled(
+            tr(lang, MessageKey::UsageFetchFailed),
+            Style::default()
+                .fg(app.theme.foreground)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            truncate_string(&diagnostic.display_name(), width, app.glyphs.ellipsis),
+            Style::default().fg(diagnostic_severity_color(diagnostic.severity)),
+        )),
+        Line::from(Span::styled(
+            truncate_string(&diagnostic.message, width, app.glyphs.ellipsis),
+            app.theme.subtle_text_style(),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), center);
 }
 
 fn centered_rect(area: Rect, height: u16) -> Rect {
@@ -3562,10 +3550,10 @@ mod tests {
     #[test]
     fn usage_status_distinguishes_not_loaded_from_empty_results() {
         let mut app = make_app();
-        assert_eq!(status_label(&app), "Not loaded");
+        assert!(status_label(&app).is_empty());
 
         app.usage_fetch_attempted = true;
-        assert_eq!(status_label(&app), "No data");
+        assert!(status_label(&app).is_empty());
     }
 
     #[test]
@@ -4810,7 +4798,8 @@ mod tests {
 
         assert!(body.contains("r Refresh"), "{body}");
         assert!(body.contains("a Add"), "{body}");
-        assert!(body.contains("No usage data"), "{body}");
+        assert_eq!(body.matches("Not loaded").count(), 1, "{body}");
+        assert!(body.contains("Press r to refresh"), "{body}");
         assert!(!body.contains("Add Codex"), "{body}");
         assert!(!body.contains("No subscription data load"), "{body}");
     }
@@ -5079,6 +5068,48 @@ mod tests {
             ),
             "{body}"
         );
+    }
+
+    #[test]
+    fn the_ready_empty_state_shortens_instructions_to_fit_the_terminal() {
+        for lang in TuiLanguage::ALL {
+            let mut app = make_app();
+            app.settings.tui_language = lang;
+            let compact = render_body_compacted(&mut app, 34, 16);
+            assert!(
+                compact.contains(tr(lang, MessageKey::UsageEmptyRefreshHint)),
+                "{lang:?}\n{compact}"
+            );
+            assert!(
+                !compact.contains(tr(lang, MessageKey::UsageEmptyNotLoadedHint)),
+                "{lang:?}\n{compact}"
+            );
+            assert!(app
+                .click_areas
+                .iter()
+                .any(|area| matches!(area.action, ClickAction::UsageRefresh)));
+            assert!(app
+                .click_areas
+                .iter()
+                .any(|area| matches!(area.action, ClickAction::CodexStartLogin)));
+        }
+    }
+
+    #[test]
+    fn empty_usage_after_refresh_keeps_status_and_error_details_at_narrow_widths() {
+        let mut app = make_app();
+        app.usage_fetch_attempted = true;
+        let empty = render_body(&mut app, 28, 16);
+        assert!(empty.contains("No usage data"), "{empty}");
+        assert!(empty.contains("Press r to refresh"), "{empty}");
+
+        app.usage_fetch_diagnostics = vec![UsageFetchDiagnostic::new(
+            "Codex",
+            None,
+            "Sign in again to refresh usage",
+        )];
+        let failed = render_body(&mut app, 28, 16);
+        assert!(failed.contains("Sign in again"), "{failed}");
     }
 
     /// The loaded Usage screen's readiness vocabulary, K/V labels and

@@ -7,6 +7,7 @@
 use super::utils::{
     estimate_tokens, extract_cache_write_1h, extract_i64, extract_string,
     file_modified_timestamp_ms, parse_timestamp_value, read_file_or_none, AnthropicUsage,
+    MAX_ARCHIVE_BYTES,
 };
 use super::{
     normalize_agent_name, normalize_workspace_key, workspace_label_from_key, UnifiedMessage,
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 type ParentSubagentTypeCache = HashMap<PathBuf, HashMap<String, String>>;
@@ -95,7 +96,7 @@ fn resolve_subagent_name(
     entry_agent_id: Option<&str>,
     parent_cache: &mut ParentSubagentTypeCache,
 ) -> String {
-    let stem = match path.file_stem().and_then(|s| s.to_str()) {
+    let stem = match transcript_stem(path) {
         Some(s) => s,
         None => return normalize_agent_name("claude-code-subagent"),
     };
@@ -142,7 +143,10 @@ fn resolve_subagent_name(
 /// (not `user`/`assistant`) so they currently parse to zero usage, but we drop it
 /// explicitly so a future journal schema can't silently leak token-like fields.
 fn is_workflow_journal(path: &Path) -> bool {
-    if path.file_name().and_then(|n| n.to_str()) != Some("journal.jsonl") {
+    if !matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("journal.jsonl" | "journal.jsonl.zst")
+    ) {
         return false;
     }
     path.ancestors()
@@ -189,6 +193,10 @@ fn parent_session_paths(sidechain_path: &Path, parent_session_id: &str) -> Vec<P
 fn find_parent_session_path(sidechain_path: &Path, parent_session_id: &str) -> Option<PathBuf> {
     parent_session_paths(sidechain_path, parent_session_id)
         .into_iter()
+        .flat_map(|plain| {
+            let archive = plain.with_extension("jsonl.zst");
+            [plain, archive]
+        })
         .find(|path| path.exists())
 }
 
@@ -222,28 +230,30 @@ fn parent_session_paths_for_cache_bounded(
     let likely_nested = sidechain_path
         .ancestors()
         .any(|ancestor| ancestor.file_name().and_then(|name| name.to_str()) == Some("subagents"));
-    let likely_flat = sidechain_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.starts_with("agent-"));
+    let likely_flat =
+        transcript_stem(sidechain_path).is_some_and(|stem| stem.starts_with("agent-"));
     if !likely_nested && !likely_flat {
         return Vec::new();
     }
 
-    let Ok(file) = std::fs::File::open(sidechain_path) else {
+    let Ok(mut reader) = open_transcript(sidechain_path) else {
         return Vec::new();
     };
-    let mut reader = BufReader::new(file);
+    let line_limit =
+        is_compressed_transcript(sidechain_path).then_some(MAX_CLAUDE_ARCHIVE_LINE_BYTES);
     let mut consumed: u64 = 0;
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let read = match reader.read_line(&mut line) {
+        let read = match read_transcript_line(&mut reader, &mut line, line_limit) {
             Ok(0) => break,
             Ok(read) => read,
             Err(_) => break,
         };
         consumed = consumed.saturating_add(read as u64);
+        let Ok(line) = std::str::from_utf8(&line) else {
+            break;
+        };
         if let Ok(entry) = serde_json::from_str::<ClaudeEntry>(line.trim_end()) {
             if entry.is_sidechain {
                 if let Some(parent_session_id) = entry
@@ -288,18 +298,25 @@ fn lookup_subagent_type_in_parent(
 }
 
 fn build_parent_subagent_type_lookup(parent_path: &Path) -> Option<HashMap<String, String>> {
-    let file = std::fs::File::open(parent_path).ok()?;
-    let reader = BufReader::new(file);
+    let mut reader = open_transcript(parent_path).ok()?;
+    let line_limit = is_compressed_transcript(parent_path).then_some(MAX_CLAUDE_ARCHIVE_LINE_BYTES);
 
     // tool_use.id → subagent_type
     let mut tool_use_types: HashMap<String, String> = HashMap::new();
     // tool_use_id → agentId (from tool_result text)
     let mut agent_id_links: HashMap<String, String> = HashMap::new();
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match read_transcript_line(&mut reader, &mut line, line_limit) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) if line_limit.is_some() => return None,
             Err(_) => continue,
+        }
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -436,9 +453,11 @@ pub fn parse_claude_file_with_cache_and_home(
 
 /// One parse of a transcript, plus the point a later parse can continue from
 /// if the file only grows in the meantime.
+#[derive(Default)]
 pub(crate) struct ClaudeParse {
     pub messages: Vec<UnifiedMessage>,
     pub checkpoint: Option<ClaudeCheckpoint>,
+    pub cacheable: bool,
 }
 
 /// Where a parse of a transcript stopped, and enough to prove that a later
@@ -563,11 +582,7 @@ impl ClaudeFileContext {
             .map(CcMirrorVariantMetadata::client_id)
             .unwrap_or_else(|| "claude".to_string());
         let metadata_provider_hint = cc_mirror_metadata.and_then(|metadata| metadata.provider_id);
-        let file_session_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
+        let file_session_id = transcript_stem(path).unwrap_or("unknown").to_string();
         Self {
             workspace_key,
             workspace_label,
@@ -603,6 +618,85 @@ struct ClaudeParseStart {
 }
 
 const CLAUDE_READ_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_CLAUDE_ARCHIVE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+struct ClaudeArchiveReader<R> {
+    decoder: R,
+    remaining_bytes: u64,
+}
+
+impl<R: Read> Read for ClaudeArchiveReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let limit = buf.len().min((self.remaining_bytes + 1) as usize);
+        let count = self.decoder.read(&mut buf[..limit])?;
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(count as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decoded Claude transcript exceeds archive limit",
+                )
+            })?;
+
+        Ok(count)
+    }
+}
+
+// An oversized record is consumed with an empty buffer, leaving the next
+// record intact. Decoder errors and the total archive limit still propagate.
+fn read_transcript_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: Option<usize>,
+) -> io::Result<usize> {
+    let Some(limit) = limit else {
+        return reader.read_until(b'\n', line);
+    };
+    let read = (&mut *reader).take(limit as u64).read_until(b'\n', line)?;
+    if read < limit || line.last() == Some(&b'\n') {
+        return Ok(read);
+    }
+    let skipped = reader.skip_until(b'\n')?;
+    if skipped != 0 {
+        line.clear();
+    }
+    Ok(read + skipped)
+}
+
+fn is_compressed_transcript(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+pub(crate) fn transcript_stem(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    if is_compressed_transcript(path) {
+        stem.strip_suffix(".jsonl")
+    } else {
+        Some(stem)
+    }
+}
+
+fn open_transcript(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let file = std::fs::File::open(path)?;
+    if is_compressed_transcript(path) {
+        let mut decoder = zstd::stream::read::Decoder::new(file)?;
+        decoder.window_log_max(26)?;
+        return Ok(Box::new(BufReader::with_capacity(
+            CLAUDE_READ_BUFFER_BYTES,
+            ClaudeArchiveReader {
+                decoder,
+                remaining_bytes: MAX_ARCHIVE_BYTES,
+            },
+        )));
+    }
+    Ok(Box::new(BufReader::with_capacity(
+        CLAUDE_READ_BUFFER_BYTES,
+        file,
+    )))
+}
 
 /// Parse a transcript from its first byte, ending in a checkpoint when one is
 /// safe to take.
@@ -628,7 +722,7 @@ pub(crate) fn resume_claude_file(
     checkpoint: &ClaudeCheckpoint,
     cached_messages: &[UnifiedMessage],
 ) -> Option<ClaudeParse> {
-    if is_workflow_journal(path) {
+    if is_workflow_journal(path) || is_compressed_transcript(path) {
         return None;
     }
     let context = ClaudeFileContext::new(path, home_dir);
@@ -701,6 +795,7 @@ fn parse_claude_file_internal(
         return ClaudeParse {
             messages: Vec::new(),
             checkpoint: None,
+            cacheable: true,
         };
     }
 
@@ -724,16 +819,18 @@ fn parse_claude_file_internal(
             return ClaudeParse {
                 messages: json_messages,
                 checkpoint: None,
+                cacheable: true,
             };
         }
     }
 
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
+    let compressed = is_compressed_transcript(path);
+    let reader = match open_transcript(path) {
+        Ok(reader) => reader,
         Err(_) => {
             return ClaudeParse {
-                messages: Vec::new(),
-                checkpoint: None,
+                cacheable: !compressed,
+                ..ClaudeParse::default()
             }
         }
     };
@@ -741,9 +838,9 @@ fn parse_claude_file_internal(
     parse_claude_lines(
         path,
         &context,
-        BufReader::with_capacity(CLAUDE_READ_BUFFER_BYTES, file),
+        reader,
         ClaudeParseStart {
-            prefix_hasher: capture_checkpoint.then(Sha256::new),
+            prefix_hasher: (capture_checkpoint && !compressed).then(Sha256::new),
             consumed_offset: 0,
             messages: Vec::with_capacity(64),
             state: ClaudeParseState {
@@ -809,7 +906,7 @@ fn claude_message_digest(messages: &[UnifiedMessage]) -> Option<[u8; 32]> {
 fn parse_claude_lines(
     path: &Path,
     context: &ClaudeFileContext,
-    mut reader: BufReader<std::fs::File>,
+    mut reader: impl BufRead,
     start: ClaudeParseStart,
     parent_cache: &mut ParentSubagentTypeCache,
 ) -> ClaudeParse {
@@ -879,10 +976,12 @@ fn parse_claude_lines(
     // current offset: a message stamped with the file's mtime (which moves as
     // the file grows), a headless message, or a read error.
     let mut checkpoint_blocked = context.is_json;
+    let compressed = is_compressed_transcript(path);
+    let line_limit = compressed.then_some(MAX_CLAUDE_ARCHIVE_LINE_BYTES);
 
     loop {
         raw_line.clear();
-        match reader.read_until(b'\n', &mut raw_line) {
+        match read_transcript_line(&mut reader, &mut raw_line, line_limit) {
             Ok(0) => break,
             Ok(read) => {
                 if let Some(prefix_hasher) = prefix_hasher.as_mut() {
@@ -891,6 +990,7 @@ fn parse_claude_lines(
                 consumed_offset += read as u64;
                 ends_with_newline = raw_line.last() == Some(&b'\n');
             }
+            Err(_) if compressed => return ClaudeParse::default(),
             Err(_) => {
                 checkpoint_blocked = true;
                 continue;
@@ -1355,6 +1455,7 @@ fn parse_claude_lines(
     ClaudeParse {
         messages,
         checkpoint,
+        cacheable: true,
     }
 }
 
@@ -2524,6 +2625,83 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
 
     #[test]
+    fn compressed_transcript_reader_enforces_total_limit() {
+        for (data, is_valid) in [(&b"a\nb"[..], true), (&b"a\nb\n"[..], false)] {
+            let mut reader = ClaudeArchiveReader {
+                decoder: data,
+                remaining_bytes: 3,
+            };
+            let mut output = Vec::new();
+            let result = reader.read_to_end(&mut output);
+            if is_valid {
+                assert_eq!(result.unwrap(), 3);
+                assert_eq!(output, data);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_transcript_line_limit_recovers_across_chunks() {
+        for capacity in [1, 32] {
+            let mut reader = BufReader::with_capacity(capacity, &b"one\noversized\nlast"[..]);
+            let mut line = Vec::new();
+            assert_eq!(
+                read_transcript_line(&mut reader, &mut line, Some(4)).unwrap(),
+                4
+            );
+            assert_eq!(line, b"one\n");
+            line.clear();
+            assert_eq!(
+                read_transcript_line(&mut reader, &mut line, Some(4)).unwrap(),
+                10
+            );
+            assert!(line.is_empty());
+            assert_eq!(
+                read_transcript_line(&mut reader, &mut line, Some(4)).unwrap(),
+                4
+            );
+            assert_eq!(line, b"last");
+        }
+    }
+
+    #[test]
+    fn compressed_transcript_keeps_usage_around_an_oversized_record() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("conversation.jsonl.zst");
+        let mut archive = zstd::Encoder::new(std::fs::File::create(&path).unwrap(), 0).unwrap();
+        let first = r#"{"type":"assistant","timestamp":"2026-09-21T10:00:00Z","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}"#;
+        let last = r#"{"type":"assistant","timestamp":"2026-09-21T10:00:01Z","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":40,"output_tokens":10}}}"#;
+        writeln!(archive, "{first}").unwrap();
+        write!(archive, r#"{{"type":"user","message":{{"content":""#).unwrap();
+        io::copy(
+            &mut io::repeat(b'x').take(MAX_CLAUDE_ARCHIVE_LINE_BYTES as u64),
+            &mut archive,
+        )
+        .unwrap();
+        writeln!(archive, "\"}}}}").unwrap();
+        writeln!(archive, "{last}").unwrap();
+        archive.finish().unwrap();
+
+        let parsed = parse_claude_file_with_checkpoint(&path, None);
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].tokens.output, 50);
+        assert_eq!(parsed.messages[1].tokens.output, 10);
+        assert!(parsed.cacheable);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"not a zstd frame").unwrap();
+        drop(file);
+        let corrupt = parse_claude_file_with_checkpoint(&path, None);
+        assert!(corrupt.messages.is_empty());
+        assert!(!corrupt.cacheable);
+    }
+
+    #[test]
     fn rows_keep_the_last_entry_uuid_of_their_turn() {
         use crate::sessions::ClaudeEntryUuid;
         let dir = TempDir::new().unwrap();
@@ -3488,6 +3666,21 @@ mod tests {
     }
 
     #[test]
+    fn test_nodecode_model_infers_nodecode_provider_over_default_anthropic_hint() {
+        let content = r#"{"type":"assistant","timestamp":"2026-12-10T09:00:00.000Z","message":{"model":"nodecode-cyber-v1","usage":{"input_tokens":100,"output_tokens":10}}}
+{"type":"assistant","provider":"anthropic","timestamp":"2026-12-10T09:00:01.000Z","message":{"model":"nodecode-cyber-v1","usage":{"input_tokens":200,"output_tokens":20}}}"#;
+
+        let file = create_test_file(content);
+        let messages = parse_claude_file(file.path());
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].model_id, "nodecode-cyber-v1");
+        assert_eq!(messages[0].provider_id, "nodecode");
+        assert_eq!(messages[1].model_id, "nodecode-cyber-v1");
+        assert_eq!(messages[1].provider_id, "nodecode");
+    }
+
+    #[test]
     fn test_multi_provider_models_preserve_reseller_provider_hint() {
         let content = r#"{"type":"assistant","timestamp":"2026-02-18T10:00:00.000Z","message":{"provider":"openrouter/anthropic","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":10}}}"#;
 
@@ -4238,6 +4431,20 @@ mod tests {
             "Tier 2 should recover agent name from parent tool_use"
         );
         assert_eq!(messages[0].session_id, parent_session_id);
+
+        for path in [&parent_path, &sidechain_path] {
+            let data = std::fs::read(path).unwrap();
+            std::fs::write(
+                path.with_extension("jsonl.zst"),
+                zstd::encode_all(data.as_slice(), 0).unwrap(),
+            )
+            .unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+        let compressed = parse_claude_file(&sidechain_path.with_extension("jsonl.zst"));
+        assert_eq!(compressed.len(), 1);
+        assert_eq!(compressed[0].agent, messages[0].agent);
+        assert_eq!(compressed[0].session_id, parent_session_id);
     }
 
     #[test]

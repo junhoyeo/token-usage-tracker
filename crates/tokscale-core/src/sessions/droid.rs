@@ -2,15 +2,14 @@
 //!
 //! Parses JSON files from ~/.factory/sessions/
 
-use super::utils::{
-    file_modified_timestamp_ms_opt, lossy_lines, parse_timestamp_value, read_file_or_none,
-};
+use super::utils::{file_modified_timestamp_ms_opt, parse_timestamp_value, read_file_or_none};
 use super::UnifiedMessage;
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufReader, Seek};
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 /// Droid settings.json structure
@@ -142,7 +141,10 @@ fn provider_for_resolved_model(model: &str, lock: Option<&str>) -> String {
 /// wins over this fallback for every session, including an explicit
 /// `settings.model`. Droid rewrites that field to whatever is selected *now*,
 /// so it is only the label for calls the transcript never named.
-fn session_model_and_router(settings: &DroidSettingsJson, path: &Path) -> (String, bool, String) {
+fn session_model_and_router(
+    settings: &DroidSettingsJson,
+    jsonl: Option<&Path>,
+) -> (String, bool, String) {
     match settings.model.as_deref() {
         Some(raw) => {
             let normalized = normalize_model_name(raw);
@@ -157,9 +159,8 @@ fn session_model_and_router(settings: &DroidSettingsJson, path: &Path) -> (Strin
             {
                 return (routed, true, pricing_raw);
             }
-            if let Some((from_jsonl, pricing_raw)) = droid_jsonl_path(path)
-                .as_ref()
-                .and_then(|jsonl| extract_model_from_jsonl(jsonl))
+            if let Some((from_jsonl, pricing_raw)) = jsonl
+                .and_then(extract_model_from_jsonl)
                 .as_deref()
                 .and_then(concrete_model)
             {
@@ -169,16 +170,13 @@ fn session_model_and_router(settings: &DroidSettingsJson, path: &Path) -> (Strin
         }
         None => {
             let provider = settings.provider_lock.as_deref().unwrap_or("");
-            let pricing_raw = droid_jsonl_path(path)
-                .as_ref()
-                .and_then(|jsonl| extract_model_from_jsonl(jsonl))
-                .unwrap_or_else(|| {
-                    get_default_model_from_provider(if provider.is_empty() {
-                        "unknown"
-                    } else {
-                        provider
-                    })
-                });
+            let pricing_raw = jsonl.and_then(extract_model_from_jsonl).unwrap_or_else(|| {
+                get_default_model_from_provider(if provider.is_empty() {
+                    "unknown"
+                } else {
+                    provider
+                })
+            });
             (normalize_model_name(&pricing_raw), false, pricing_raw)
         }
     }
@@ -201,16 +199,25 @@ fn get_default_model_from_provider(provider: &str) -> String {
 /// Try to extract model name from JSONL file's system-reminder
 /// Looks for pattern: "Model: Claude Opus 4.5 Thinking [Anthropic]"
 fn extract_model_from_jsonl(jsonl_path: &Path) -> Option<String> {
-    let file = std::fs::File::open(jsonl_path).ok()?;
-    let reader = BufReader::new(file);
-
-    // Scan more lines for parity with TypeScript which reads entire file
-    // Cap at 500 lines to avoid performance issues with very large files.
-    //
-    // `lossy_lines` rather than `lines()`: the latter ends the iteration on the
-    // first line that is not valid UTF-8, and `line.ok()?` abandoned model
-    // extraction for the whole file at that point.
-    for line in lossy_lines(reader).take(500) {
+    let file = File::open(jsonl_path).ok()?;
+    // For oversized transcripts, look for the reminder only in the first
+    // sample window (1 MiB), even if fewer than 500 records fit there.
+    let byte_limit = match file.metadata() {
+        Ok(meta) if meta.len() <= MAX_TRANSCRIPT_BYTES => MAX_TRANSCRIPT_BYTES,
+        _ => SAMPLE_WINDOW_BYTES,
+    };
+    let mut reader = BufReader::new(file.take(byte_limit));
+    let mut bytes = Vec::new();
+    for _ in 0..500 {
+        let record = read_transcript_record(&mut reader, &mut bytes).ok()?;
+        if record.len == 0 {
+            break;
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        // An invalid UTF-8 line must not stop the search.
+        let line = String::from_utf8_lossy(&bytes);
         // Look for Model: pattern in system-reminder
         if let Some(pos) = line.find("Model:") {
             let after_model = &line[pos + 6..];
@@ -302,22 +309,12 @@ struct TranscriptTurn {
     model_raw: Option<String>,
 }
 
-/// Ceiling on the transcript bytes read to shape one session's spend.
-///
-/// Apportioning is a refinement, not a correctness requirement: the fallback
-/// emits one record carrying the identical total, so declining to read an
-/// oversized transcript costs attribution detail and nothing else. Cost grows
-/// linearly with transcript size and is paid again on every scan while the
-/// session is live, because the growing transcript keeps invalidating the
-/// cached parse (measured on a 104.7 MB transcript: 148 ms per parse in
-/// release, 1.28 s in debug, ~1.4 ms/MB). This ceiling bounds that per-session
-/// work at roughly 45 ms in release for the original 32 MB bound.
-///
-/// The bound is 128 MB. A switched session past 32 MB used to skip this
-/// split and stamp the whole cumulative total with `settings.model`, which
-/// is the last model the user selected. 128 MB is about 180 ms at the
-/// measured 1.4 ms/MB, and it still refuses a pathological transcript.
-const MAX_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
+/// Transcripts exceeding this limit use bounded samples instead of the full
+/// context-weighted parse.
+pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
+const SAMPLE_WINDOW_BYTES: u64 = 1024 * 1024;
+mod transcript_samples;
+use transcript_samples::{read_transcript_record, sample_transcript_turns};
 
 /// Ceiling on the records one session contributes.
 ///
@@ -345,31 +342,60 @@ const MAX_TURNS_PER_SESSION: usize = 1024;
 /// resets the running context because it discards the transcript the following
 /// calls would otherwise re-read.
 ///
-/// Returns no turns for a transcript past `max_bytes`, or for one that could
-/// not be read whole, which sends the session down the single-record fallback
-/// rather than paying an unbounded read or splitting on partial evidence.
-fn transcript_turns_bounded(jsonl: &Path, max_bytes: u64, max_turns: usize) -> Vec<TranscriptTurn> {
-    let Ok(file) = std::fs::File::open(jsonl) else {
-        return Vec::new();
-    };
-    // Fail closed. A metadata call that does not answer says nothing about the
-    // size of what follows, and treating that silence as zero would license
-    // exactly the unbounded read this ceiling exists to prevent. The session
-    // still reports its identical total through the single-record fallback.
-    let Ok(declared_bytes) = file.metadata().map(|meta| meta.len()) else {
-        return Vec::new();
-    };
+/// Also return the exact byte offset through the last complete record of the
+/// bounded snapshot. A partial EOF line is left for the next parse.
+/// Returns `None` if the transcript cannot be read within `max_bytes`.
+fn transcript_turns_bounded(
+    jsonl: &Path,
+    max_bytes: u64,
+    max_turns: usize,
+    fingerprint_size: Option<u64>,
+) -> Option<(Vec<TranscriptTurn>, u64)> {
+    let file = File::open(jsonl).ok()?;
+    // Fail closed if metadata is unavailable; without a size there is no
+    // bounded snapshot to parse.
+    let declared_bytes = fingerprint_size.or_else(|| Some(file.metadata().ok()?.len()))?;
     if declared_bytes > max_bytes {
-        return Vec::new();
+        return None;
     }
 
     let mut turns = Vec::new();
     let mut context_bytes: u128 = 0;
-    let mut reader = BufReader::new(file);
-
-    for line in lossy_lines(&mut reader) {
+    let mut reader = BufReader::new(file.take(declared_bytes));
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    let mut complete_offset = 0;
+    while offset < declared_bytes {
+        let record = read_transcript_record(&mut reader, &mut bytes).ok()?;
+        if record.len == 0 {
+            // A short read is not the snapshot described by the fingerprint.
+            return None;
+        }
+        let line_start = offset;
+        offset += record.len;
+        if record.delimited {
+            complete_offset = offset;
+        }
+        if bytes.is_empty() {
+            // The record exceeded the buffer cap. Keep its context weight but
+            // don't credit a reply or validate its EOF without a delimiter.
+            context_bytes = context_bytes.saturating_add(record.len as u128);
+            continue;
+        }
+        let mut line = bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(&bytes);
+        if line_start == 0 {
+            line = line.strip_prefix("\u{feff}".as_bytes()).unwrap_or(line);
+        }
+        let line = String::from_utf8_lossy(line);
         let line_bytes = line.len() as u128;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let record = serde_json::from_str::<Value>(&line);
+        if record.is_ok() {
+            complete_offset = offset;
+        }
+        let Ok(record) = record else {
             // A malformed line still occupied context in the real conversation.
             context_bytes = context_bytes.saturating_add(line_bytes);
             continue;
@@ -388,82 +414,51 @@ fn transcript_turns_bounded(jsonl: &Path, max_bytes: u64, max_turns: usize) -> V
         let context_read = context_bytes;
         context_bytes = context_bytes.saturating_add(line_bytes);
 
-        if record_type != Some("message") {
-            continue;
+        if let Some(turn) = transcript_turn(&record, context_read, line_bytes) {
+            turns.push(turn);
         }
-        if record
-            .get("message")
-            .and_then(|message| message.get("role"))
-            .and_then(|role| role.as_str())
-            != Some("assistant")
-        {
-            continue;
-        }
-
-        // A non-positive timestamp is the parsers' "no usable time" sentinel,
-        // not an instant before 1970 — `rebucket_date` refuses to re-key one.
-        // The RFC3339 path has no such floor of its own, so a pre-epoch
-        // transcript timestamp would otherwise anchor a share of the session in
-        // 1969, where no date filter reaches it. Skipping the turn keeps its
-        // tokens in the session: apportioning runs over the turns that remain.
-        let Some(timestamp) = record
-            .get("timestamp")
-            .and_then(parse_timestamp_value)
-            .filter(|&ts| ts > 0)
-        else {
-            continue;
-        };
-
-        let model_raw = record
-            .get("message")
-            .and_then(|message| message.get("modelId"))
-            .and_then(|value| value.as_str())
-            .filter(|raw| concrete_model(raw).is_some())
-            .map(str::to_string);
-
-        turns.push(TranscriptTurn {
-            timestamp,
-            // The first reply in a session reads a context of zero bytes but
-            // still cost something, so every turn carries at least one unit.
-            context_weight: context_read.max(1),
-            output_weight: line_bytes.max(1),
-            replies: 1,
-            model_raw,
-        });
     }
 
-    // `lossy_lines` ends silently on a hard I/O failure (vanished network
-    // mount, EIO), so a prefix of the transcript is indistinguishable from the
-    // whole of it by the turn list alone. Apportioning the session's total over
-    // that prefix would move every token the unread tail earned onto the days
-    // the prefix covers, and the parse is cached under a fingerprint that a
-    // finished session never invalidates again, so the misattribution would
-    // stick. A short read is therefore no evidence at all: fall back.
-    // Reading past `declared_bytes` is normal — a live session appends while
-    // this runs — and only a read that stopped early disqualifies the split.
-    if reader.stream_position().unwrap_or(0) < declared_bytes {
-        return Vec::new();
+    Some((finish_turns(turns, max_turns), complete_offset))
+}
+
+fn transcript_turn(
+    record: &Value,
+    context_weight: u128,
+    output_weight: u128,
+) -> Option<TranscriptTurn> {
+    let message = record.get("message")?;
+    if record.get("type")?.as_str()? != "message" || message.get("role")?.as_str()? != "assistant" {
+        return None;
     }
 
-    // A real model call is the assistant record that carries `message.modelId`.
-    // Droid also writes `repl-tool-call:` rows (and other tool echoes) as
-    // assistant messages with no model. Counting those as calls hands them a
-    // share of the cumulative total, and the share falls through to
-    // `settings.model` — the model selected at the end of the session — so a
-    // switch rewrites the earlier spend. When the transcript names any call,
-    // keep only those calls. The dropped rows already advanced `context_bytes`,
-    // so the next real call still reads them. A transcript with no modelId at
-    // all keeps every assistant reply, which is the only shape older sessions
-    // have.
+    let timestamp = record.get("timestamp").and_then(parse_timestamp_value)?;
+    // rebucket_date treats nonpositive timestamps as unset.
+    if timestamp <= 0 {
+        return None;
+    }
+    let model_raw = message
+        .get("modelId")
+        .and_then(Value::as_str)
+        .filter(|raw| concrete_model(raw).is_some())
+        .map(str::to_string);
+
+    Some(TranscriptTurn {
+        timestamp,
+        context_weight: context_weight.max(1),
+        output_weight: output_weight.max(1),
+        replies: 1,
+        model_raw,
+    })
+}
+
+fn finish_turns(mut turns: Vec<TranscriptTurn>, max_turns: usize) -> Vec<TranscriptTurn> {
+    // In modern transcripts only a named assistant reply is a model call.
+    // Legacy transcripts without modelId use all of their assistant replies.
     if turns.iter().any(|turn| turn.model_raw.is_some()) {
         turns.retain(|turn| turn.model_raw.is_some());
     }
-
     coalesce_turns(turns, max_turns)
-}
-
-fn transcript_turns(jsonl: &Path) -> Vec<TranscriptTurn> {
-    transcript_turns_bounded(jsonl, MAX_TRANSCRIPT_BYTES, MAX_TURNS_PER_SESSION)
 }
 
 /// Fold consecutive turns into at most `max_turns` runs, summing their weights.
@@ -733,34 +728,199 @@ fn apportion(total: i64, weights: &[u128], total_weight: u128) -> Vec<i64> {
     parts
 }
 
-/// Parse a Droid settings.json file
+/// Parse a Droid settings.json file using the evidence on disk.
 pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
-    let Some(data) = read_file_or_none(path) else {
-        return Vec::new();
+    parse_droid_snapshot(path, TranscriptSize::Discover, None)
+        .map(|parsed| parsed.messages)
+        .unwrap_or_default()
+}
+
+/// The transcript prefix already paid for by the counters in this entry.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DroidCheckpoint {
+    /// End of a delimited line or of a validated EOF value, never a sample edge.
+    pub accrued_offset: u64,
+    pub pending_messages: usize,
+}
+
+pub(crate) fn recover_v10_checkpoint(
+    settings_path: &Path,
+    size: u64,
+    message_count: usize,
+) -> Option<DroidCheckpoint> {
+    let path = droid_jsonl_path(settings_path)?;
+    let complete = transcript_samples::last_record_boundary(&path, size)? == size;
+    Some(DroidCheckpoint {
+        accrued_offset: if complete { size } else { 0 },
+        pending_messages: if complete { 0 } else { message_count },
+    })
+}
+
+pub(crate) enum TranscriptSize {
+    /// The direct parser has not fingerprinted the transcript.
+    Discover,
+    /// The source-cache fingerprint has established the size or absence.
+    Fingerprinted(Option<u64>),
+}
+
+pub(crate) struct DroidParse {
+    pub messages: Vec<UnifiedMessage>,
+    pub checkpoint: Option<DroidCheckpoint>,
+    pub cacheable: bool,
+}
+
+/// Parse a cumulative snapshot using the last observed allocation when the
+/// cache has verified that the oversized transcript is still append-only.
+pub(crate) fn parse_droid_snapshot(
+    path: &Path,
+    transcript_size: TranscriptSize,
+    previous: Option<(&[UnifiedMessage], DroidCheckpoint)>,
+) -> Option<DroidParse> {
+    let mut bytes = read_file_or_none(path)?;
+    let settings: DroidSettingsJson = simd_json::from_slice(&mut bytes).ok()?;
+    let usage = settings.token_usage.as_ref()?;
+    let totals = TokenBreakdown {
+        input: usage.input_tokens.unwrap_or(0).max(0),
+        output: usage.output_tokens.unwrap_or(0).max(0),
+        cache_read: usage.cache_read_tokens.unwrap_or(0).max(0),
+        cache_write: usage.cache_creation_tokens.unwrap_or(0).max(0),
+        cache_write_1h: 0,
+        reasoning: usage.thinking_tokens.unwrap_or(0).max(0),
     };
 
-    let mut bytes = data;
-    let settings: DroidSettingsJson = match simd_json::from_slice(&mut bytes) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-
-    // Skip if no token usage data
-    let usage = match settings.token_usage.as_ref() {
-        Some(u) => u,
-        None => return Vec::new(),
-    };
-
-    // Calculate total tokens to check if any were used
-    let total_tokens = usage.input_tokens.unwrap_or(0)
-        + usage.output_tokens.unwrap_or(0)
-        + usage.cache_creation_tokens.unwrap_or(0)
-        + usage.cache_read_tokens.unwrap_or(0)
-        + usage.thinking_tokens.unwrap_or(0);
-
-    if total_tokens == 0 {
-        return Vec::new();
+    let mut cacheable = true;
+    if totals.total() == 0 {
+        return Some(DroidParse {
+            messages: Vec::new(),
+            checkpoint: None,
+            cacheable,
+        });
     }
+
+    let jsonl = droid_jsonl_path(path);
+    let size = match transcript_size {
+        TranscriptSize::Discover => jsonl
+            .as_ref()
+            .and_then(|path| path.metadata().ok())
+            .map(|meta| meta.len()),
+        TranscriptSize::Fingerprinted(size) => size,
+    };
+    let jsonl = jsonl.filter(|_| size.is_some());
+    let oversized = size.filter(|&size| size > MAX_TRANSCRIPT_BYTES);
+    let resumed = previous.and_then(|(messages, checkpoint)| {
+        let size = oversized?;
+        if messages.is_empty() || checkpoint.accrued_offset > size {
+            return None;
+        }
+        let confirmed_count = messages.len().checked_sub(checkpoint.pending_messages)?;
+        let mut accrued = TokenBreakdown::default();
+        for message in messages {
+            accrued += &message.tokens;
+        }
+        // A decreased category can indicate a reset, restore or correction.
+        // Rebuild the snapshot to match the settings' authoritative totals.
+        let delta = TokenBreakdown {
+            input: totals.input - accrued.input,
+            output: totals.output - accrued.output,
+            cache_read: totals.cache_read - accrued.cache_read,
+            cache_write: totals.cache_write - accrued.cache_write,
+            cache_write_1h: 0,
+            reasoning: totals.reasoning - accrued.reasoning,
+        };
+        (delta == delta.clamped_non_negative()).then_some((
+            messages,
+            checkpoint,
+            size,
+            confirmed_count,
+            delta,
+        ))
+    });
+    let (mut historical, usage, turns, checkpoint) =
+        if let Some((messages, mut checkpoint, size, confirmed_count, mut delta)) = resumed {
+            if delta.total() == 0 && checkpoint.pending_messages == 0 {
+                return Some(DroidParse {
+                    messages: messages.to_vec(),
+                    checkpoint: Some(checkpoint),
+                    cacheable,
+                });
+            }
+            let (turns, complete_offset) =
+                sample_transcript_turns(jsonl.as_deref()?, checkpoint.accrued_offset, size)?;
+            if turns.is_empty() || complete_offset < size {
+                // A partial tail can contain another reply already included
+                // in these counters. Keep the batch provisional until the
+                // writer completes that record.
+                if delta.total() == 0 {
+                    return Some(DroidParse {
+                        messages: messages.to_vec(),
+                        checkpoint: Some(checkpoint),
+                        cacheable,
+                    });
+                }
+                // Store the increase in one provisional settings-time row.
+                // When the batch is complete, replace that row and apportion
+                // the whole increase across all of its replies exactly once.
+                checkpoint.pending_messages += 1;
+                (messages.to_vec(), delta, Vec::new(), Some(checkpoint))
+            } else {
+                // Only provisional settings-first rows move when their late
+                // replies supply dates and models. Established rows stay put.
+                for message in &messages[confirmed_count..] {
+                    delta += &message.tokens;
+                }
+                checkpoint = DroidCheckpoint {
+                    accrued_offset: complete_offset,
+                    pending_messages: 0,
+                };
+                (
+                    messages[..confirmed_count].to_vec(),
+                    delta,
+                    turns,
+                    Some(checkpoint),
+                )
+            }
+        } else {
+            let (turns, checkpoint) = if let Some((jsonl, size)) = jsonl.as_deref().zip(size) {
+                let parsed = if size > MAX_TRANSCRIPT_BYTES {
+                    sample_transcript_turns(jsonl, 0, size)
+                } else {
+                    transcript_turns_bounded(
+                        jsonl,
+                        MAX_TRANSCRIPT_BYTES,
+                        MAX_TURNS_PER_SESSION,
+                        Some(size),
+                    )
+                };
+                match parsed {
+                    Some((_, offset)) if offset < size => {
+                        // A cold snapshot has no paid prefix to keep. The
+                        // partial tail may already be included in the totals,
+                        // so defer the whole split and resample from zero.
+                        (
+                            Vec::new(),
+                            Some(DroidCheckpoint {
+                                accrued_offset: 0,
+                                pending_messages: 1,
+                            }),
+                        )
+                    }
+                    Some((turns, offset)) => (
+                        turns,
+                        Some(DroidCheckpoint {
+                            accrued_offset: offset,
+                            pending_messages: 0,
+                        }),
+                    ),
+                    None => {
+                        cacheable = false;
+                        (Vec::new(), None)
+                    }
+                }
+            } else {
+                (Vec::new(), None)
+            };
+            (Vec::new(), totals, turns, checkpoint)
+        };
 
     // Extract session ID from filename (e.g., "uuid.settings.json" -> "uuid")
     let session_id = path
@@ -771,7 +931,7 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
         .replace(".settings", "");
 
     let (session_model, session_is_router, session_pricing_raw) =
-        session_model_and_router(&settings, path);
+        session_model_and_router(&settings, jsonl.as_deref());
     let billing_provider = settings.provider_lock.clone();
     let provider_lock = settings.provider_lock.as_deref();
     let session_provider = if session_is_router {
@@ -782,18 +942,6 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
             .unwrap_or_else(|| get_provider_from_model(&session_model).to_string())
     };
 
-    let totals = TokenBreakdown {
-        input: usage.input_tokens.unwrap_or(0).max(0),
-        output: usage.output_tokens.unwrap_or(0).max(0),
-        cache_read: usage.cache_read_tokens.unwrap_or(0).max(0),
-        cache_write: usage.cache_creation_tokens.unwrap_or(0).max(0),
-        cache_write_1h: 0,
-        reasoning: usage.thinking_tokens.unwrap_or(0).max(0),
-    };
-
-    let turns = droid_jsonl_path(path)
-        .map(|jsonl| transcript_turns(&jsonl))
-        .unwrap_or_default();
     // Read cost and write cost are apportioned on different weights. Input,
     // cache reads and cache writes are all charged for the conversation the
     // call had to send, so they follow the context standing before the reply.
@@ -808,54 +956,49 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
     // Every weight is `.max(1)`, so a non-empty turn list always has positive
     // weight in both columns and the apportioning below is well defined.
     if !turns.is_empty() {
-        let input = apportion(totals.input, &context_weights, total_context);
-        let cache_read = apportion(totals.cache_read, &context_weights, total_context);
-        let cache_write = apportion(totals.cache_write, &context_weights, total_context);
-        let output = apportion(totals.output, &output_weights, total_output);
-        let reasoning = apportion(totals.reasoning, &output_weights, total_output);
+        let input = apportion(usage.input, &context_weights, total_context);
+        let cache_read = apportion(usage.cache_read, &context_weights, total_context);
+        let cache_write = apportion(usage.cache_write, &context_weights, total_context);
+        let output = apportion(usage.output, &output_weights, total_output);
+        let reasoning = apportion(usage.reasoning, &output_weights, total_output);
 
-        let identities: Vec<(String, String, String)> = turns
-            .iter()
-            .map(|turn| {
-                resolve_turn_identity(
-                    turn,
-                    &session_model,
-                    provider_lock,
-                    &session_provider,
-                    &session_pricing_raw,
-                )
-            })
-            .collect();
-        return turns
-            .iter()
-            .enumerate()
-            .map(|(index, turn)| {
-                let (model, provider, pricing_raw) = identities[index].clone();
-                let mut message = UnifiedMessage::new(
-                    "droid",
-                    model,
-                    provider,
-                    session_id.clone(),
-                    turn.timestamp,
-                    TokenBreakdown {
-                        input: input[index],
-                        output: output[index],
-                        cache_read: cache_read[index],
-                        cache_write: cache_write[index],
-                        cache_write_1h: 0,
-                        reasoning: reasoning[index],
-                    },
-                    0.0,
-                )
-                .with_billing(
-                    billing_provider.as_deref(),
-                    super::BillingIdentityOrigin::ExplicitSession,
-                )
-                .with_pricing_model(&pricing_raw);
-                message.message_count = turn.replies;
-                message
-            })
-            .collect();
+        historical.extend(turns.iter().enumerate().map(|(index, turn)| {
+            let (model, provider, pricing_raw) = resolve_turn_identity(
+                turn,
+                &session_model,
+                provider_lock,
+                &session_provider,
+                &session_pricing_raw,
+            );
+            let mut message = UnifiedMessage::new(
+                "droid",
+                model,
+                provider,
+                session_id.clone(),
+                turn.timestamp,
+                TokenBreakdown {
+                    input: input[index],
+                    output: output[index],
+                    cache_read: cache_read[index],
+                    cache_write: cache_write[index],
+                    cache_write_1h: 0,
+                    reasoning: reasoning[index],
+                },
+                0.0,
+            )
+            .with_billing(
+                billing_provider.as_deref(),
+                super::BillingIdentityOrigin::ExplicitSession,
+            )
+            .with_pricing_model(&pricing_raw);
+            message.message_count = turn.replies;
+            message
+        }));
+        return Some(DroidParse {
+            messages: historical,
+            checkpoint,
+            cacheable,
+        });
     }
 
     // No usable transcript (missing, unreadable, or no assistant replies yet).
@@ -865,20 +1008,27 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
     let lock_timestamp = parse_lock_timestamp(settings.provider_lock_timestamp.as_deref());
     let timestamp = resolve_usage_timestamp(lock_timestamp, file_modified_timestamp_ms_opt(path));
 
-    vec![UnifiedMessage::new(
-        "droid",
-        session_model,
-        session_provider,
-        session_id,
-        timestamp,
-        totals,
-        0.0,
-    )
-    .with_billing(
-        billing_provider.as_deref(),
-        super::BillingIdentityOrigin::ExplicitSession,
-    )
-    .with_pricing_model(&session_pricing_raw)]
+    historical.push(
+        UnifiedMessage::new(
+            "droid",
+            session_model,
+            session_provider,
+            session_id,
+            timestamp,
+            usage,
+            0.0,
+        )
+        .with_billing(
+            billing_provider.as_deref(),
+            super::BillingIdentityOrigin::ExplicitSession,
+        )
+        .with_pricing_model(&session_pricing_raw),
+    );
+    Some(DroidParse {
+        messages: historical,
+        checkpoint,
+        cacheable,
+    })
 }
 
 fn resolve_turn_identity(
@@ -1185,7 +1335,234 @@ mod tests {
     }
 
     #[test]
-    fn test_oversized_transcript_takes_the_single_record_path() {
+    fn cold_oversized_snapshot_uses_bounded_head_and_tail_dates() {
+        use std::io::{Seek, Write};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = write_session(
+            dir.path(),
+            "sampled",
+            r#"{"inputTokens":400,"outputTokens":100,"cacheReadTokens":40,"cacheCreationTokens":10,"thinkingTokens":5}"#,
+            &[],
+        );
+        let jsonl = droid_jsonl_path(&settings).unwrap();
+        let mut transcript = File::create(&jsonl).unwrap();
+        let first = "2026-08-07T09:00:00Z";
+        let last = "2026-08-09T11:00:00Z";
+        let write_reply = |file: &mut File, time, model| {
+            writeln!(
+                file,
+                r#"{{"type":"message","timestamp":"{time}","message":{{"role":"assistant","modelId":"{model}"}}}}"#,
+            )
+            .unwrap();
+        };
+        write_reply(&mut transcript, first, "gpt-4o");
+        transcript
+            .seek(std::io::SeekFrom::Start(MAX_TRANSCRIPT_BYTES))
+            .unwrap();
+        writeln!(transcript).unwrap();
+        write_reply(&mut transcript, last, "claude-sonnet-4");
+
+        let messages = parse_droid_file(&settings);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].model_id, "gpt-4o");
+        assert_eq!(messages[1].model_id, "claude-sonnet-4");
+        for (message, date) in messages.iter().zip([first, last]) {
+            assert_eq!(
+                message.timestamp,
+                chrono::DateTime::parse_from_rfc3339(date)
+                    .unwrap()
+                    .timestamp_millis()
+            );
+            assert_eq!(message.tokens.input, 200);
+            assert_eq!(message.message_count, 1);
+        }
+        let mut totals = TokenBreakdown::default();
+        for message in messages {
+            totals += &message.tokens;
+        }
+        assert_eq!(
+            totals,
+            TokenBreakdown {
+                input: 400,
+                output: 100,
+                cache_read: 40,
+                cache_write: 10,
+                reasoning: 5,
+                ..Default::default()
+            }
+        );
+
+        // Without complete dated evidence, keep the settings-only fallback.
+        File::create(&jsonl)
+            .unwrap()
+            .set_len(MAX_TRANSCRIPT_BYTES + 1)
+            .unwrap();
+        let mut tail = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&jsonl)
+            .unwrap();
+        // A complete opaque snapshot keeps its settings-only baseline even
+        // if later replies arrive before a new counter update.
+        writeln!(tail).unwrap();
+        let cold = parse_droid_snapshot(&settings, TranscriptSize::Discover, None).unwrap();
+        assert_eq!(cold.messages.len(), 1);
+        assert_eq!(
+            cold.messages[0].timestamp,
+            file_modified_timestamp_ms_opt(&settings).unwrap()
+        );
+        assert_eq!(cold.messages[0].tokens, totals);
+        write_reply(&mut tail, last, "claude-sonnet-4");
+        let updated = parse_droid_snapshot(
+            &settings,
+            TranscriptSize::Fingerprinted(Some(tail.metadata().unwrap().len())),
+            Some((&cold.messages, cold.checkpoint.unwrap())),
+        )
+        .unwrap();
+        assert_eq!(updated.messages, cold.messages);
+    }
+
+    #[test]
+    fn cold_oversized_partial_tail_reconciles_without_counter_increase() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = write_session(
+            dir.path(),
+            "cold-partial-tail",
+            r#"{"inputTokens":400,"outputTokens":100,"cacheReadTokens":40,"cacheCreationTokens":10,"thinkingTokens":5}"#,
+            &[],
+        );
+        let jsonl = droid_jsonl_path(&settings).unwrap();
+        let mut file = File::create(&jsonl).unwrap();
+        let first = "2026-08-07T09:00:00Z";
+        let last = "2026-08-09T11:00:00Z";
+        writeln!(file, "{}", assistant_with_model(first, 20, "gpt-4o")).unwrap();
+        file.seek(SeekFrom::Start(MAX_TRANSCRIPT_BYTES)).unwrap();
+        writeln!(file).unwrap();
+        let reply = assistant_with_model(last, 20, "claude-sonnet-4");
+        let (head, tail) = reply.split_at(reply.len() - 1);
+        write!(file, "{head}").unwrap();
+        let parse = |previous| {
+            parse_droid_snapshot(
+                &settings,
+                TranscriptSize::Fingerprinted(Some(file.metadata().unwrap().len())),
+                previous,
+            )
+            .unwrap()
+        };
+        let cold = parse(None);
+        assert_eq!(cold.messages.len(), 1);
+        let totals = cold.messages[0].tokens.clone();
+        assert_eq!(totals.total(), 555);
+
+        // Append only the missing closing brace, with no newline or new settings.
+        write!(&file, "{tail}").unwrap();
+        let settled = parse(Some((&cold.messages, cold.checkpoint.unwrap())));
+        let observed: Vec<_> = settled
+            .messages
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.timestamp, m.message_count))
+            .collect();
+        let timestamp = |s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        assert_eq!(
+            observed,
+            [
+                ("gpt-4o", timestamp(first), 1),
+                ("claude-sonnet-4", timestamp(last), 1)
+            ]
+        );
+        let mut settled_totals = TokenBreakdown::default();
+        for message in &settled.messages {
+            settled_totals += &message.tokens;
+        }
+        assert_eq!(settled_totals, totals);
+        let checkpoint = settled.checkpoint.unwrap();
+        assert_eq!(checkpoint.accrued_offset, file.metadata().unwrap().len());
+        assert_eq!(checkpoint.pending_messages, 0);
+        let pending = cold.checkpoint.unwrap();
+        assert_eq!(pending.accrued_offset, 0);
+        assert_eq!(pending.pending_messages, 1);
+        assert_eq!(
+            cold.messages[0].timestamp,
+            file_modified_timestamp_ms_opt(&settings).unwrap()
+        );
+        assert_eq!(
+            parse(Some((&settled.messages, checkpoint))).messages,
+            settled.messages
+        );
+    }
+
+    #[test]
+    fn droid_partial_small_snapshot_reconciles_across_oversized_handoff() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = write_session(dir.path(), "handoff", r#"{"inputTokens":42}"#, &[]);
+        let path = droid_jsonl_path(&settings).unwrap();
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            assistant_with_model("2026-08-07T09:00:00Z", 20, "gpt-4o")
+        )
+        .unwrap();
+        let reply = assistant_with_model("2026-08-09T11:00:00Z", 20, "claude-sonnet-4");
+        let (head, tail) = reply.split_at(reply.len() - 1);
+        write!(file, "{head}").unwrap();
+        let first = parse_droid_snapshot(&settings, TranscriptSize::Discover, None).unwrap();
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(first.messages[0].tokens.input, 42);
+
+        writeln!(file, "{tail}").unwrap();
+        file.seek(SeekFrom::Start(MAX_TRANSCRIPT_BYTES)).unwrap();
+        writeln!(file).unwrap();
+        let second = parse_droid_snapshot(
+            &settings,
+            TranscriptSize::Discover,
+            Some((&first.messages, first.checkpoint.unwrap())),
+        )
+        .unwrap();
+        let rows: Vec<_> = second
+            .messages
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.tokens.input))
+            .collect();
+        assert_eq!(rows, [("gpt-4o", 21), ("claude-sonnet-4", 21)]);
+        assert_eq!(second.checkpoint.unwrap().pending_messages, 0);
+        assert_eq!(
+            second.checkpoint.unwrap().accrued_offset,
+            file.metadata().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn droid_does_not_checkpoint_a_transcript_that_appeared_after_fingerprinting() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let settings = write_session(
+            temp.path(),
+            "new-transcript",
+            r#"{"inputTokens":100}"#,
+            &[&assistant("2026-08-07T09:00:00Z", 0)],
+        );
+
+        let parsed =
+            parse_droid_snapshot(&settings, TranscriptSize::Fingerprinted(None), None).unwrap();
+        assert!(parsed.checkpoint.is_none());
+        assert!(parsed.cacheable);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(
+            parsed.messages[0].timestamp,
+            file_modified_timestamp_ms_opt(&settings).unwrap()
+        );
+    }
+
+    #[test]
+    fn full_transcript_reader_refuses_to_exceed_its_byte_limit() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let settings = write_session(
             temp_dir.path(),
@@ -1201,12 +1578,15 @@ mod tests {
 
         // Under the ceiling the transcript still shapes the session.
         assert_eq!(
-            transcript_turns_bounded(&jsonl, size, MAX_TURNS_PER_SESSION).len(),
+            transcript_turns_bounded(&jsonl, size, MAX_TURNS_PER_SESSION, None)
+                .unwrap()
+                .0
+                .len(),
             2
         );
         // Past it, no turns — which is what routes the session to the
         // mtime-anchored single record instead of an unbounded read.
-        assert!(transcript_turns_bounded(&jsonl, size - 1, MAX_TURNS_PER_SESSION).is_empty());
+        assert!(transcript_turns_bounded(&jsonl, size - 1, MAX_TURNS_PER_SESSION, None).is_none());
     }
 
     #[test]
@@ -1228,10 +1608,11 @@ mod tests {
         );
         let jsonl = droid_jsonl_path(&settings).unwrap();
 
-        let uncapped = transcript_turns_bounded(&jsonl, MAX_TRANSCRIPT_BYTES, usize::MAX);
+        let (uncapped, _) =
+            transcript_turns_bounded(&jsonl, MAX_TRANSCRIPT_BYTES, usize::MAX, None).unwrap();
         assert_eq!(uncapped.len(), 50);
 
-        let capped = transcript_turns_bounded(&jsonl, MAX_TRANSCRIPT_BYTES, 7);
+        let (capped, _) = transcript_turns_bounded(&jsonl, MAX_TRANSCRIPT_BYTES, 7, None).unwrap();
         assert!(capped.len() <= 7, "cap not honoured: {}", capped.len());
         // Coalescing folds weight rather than discarding it, so the session
         // still apportions the same total across the runs that remain.

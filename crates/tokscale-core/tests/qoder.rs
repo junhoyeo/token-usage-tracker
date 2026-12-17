@@ -308,3 +308,334 @@ async fn test_qoder_gist_representative_schema_periods() {
         .unwrap();
     assert_eq!(uncached.len(), 8);
 }
+
+fn create_migration_ledger(db_path: &Path) -> rusqlite::Connection {
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE migration_ledger (
+            source_product TEXT NOT NULL,
+            source_ref TEXT NOT NULL,
+            target_session_id TEXT NOT NULL,
+            target_jsonl_path TEXT NOT NULL,
+            imported_at INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            emitted_line_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source_product, source_ref)
+        );
+        "#,
+    )
+    .unwrap();
+    conn
+}
+
+#[tokio::test]
+async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_tail() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+
+    // 1. Original Codex rollout with authoritative token usage.
+    let codex_dir = home.join(".codex/sessions/2026/11/20");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("rollout-2026-11-20T10-00-00-codex-thread-1.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-11-20T10:00:00.000Z","type":"session_meta","payload":{"id":"codex-thread-1","cwd":"/work/demo"}}"#, "\n",
+            r#"{"timestamp":"2026-11-20T10:00:00.500Z","type":"turn_context","payload":{"model":"gpt-5.3-codex"}}"#, "\n",
+            r#"{"timestamp":"2026-11-20T10:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1700},"last_token_usage":{"input_tokens":1500,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1700}}}}"#, "\n"
+        ),
+    )
+    .unwrap();
+
+    let qoder_proj = home.join(".qoder/projects/demo");
+    std::fs::create_dir_all(&qoder_proj).unwrap();
+
+    let big_prompt = "x".repeat(4000);
+    let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+    // 2. Pure imported Codex session: 2 header lines + 3 emitted message lines + active-leaf footer.
+    // Physical line numbers (4, 5) exceed emitted_line_count (3). The trailing imported assistant
+    // intentionally omits `timestamp` and uses a unique message id so that counting physical lines
+    // instead of emitted message lines would fail this test rather than being masked by timestamp.
+    let pure_import_path = qoder_proj.join("qoder-imported-pure.jsonl");
+    std::fs::write(
+        &pure_import_path,
+        format!(
+            concat!(
+                r#"{{"type":"workspace-directories","sessionId":"qoder-imported-pure","directories":["/work/demo"]}}"#, "\n",
+                r#"{{"type":"runtime-config","sessionId":"qoder-imported-pure","model":"auto","reasoningEffort":null,"contextWindow":null,"timestamp":1795082400000}}"#, "\n",
+                r#"{{"type":"user","uuid":"imp-u1","sessionId":"qoder-imported-pure","cwd":"/work/demo","entrypoint":"cli","timestamp":"2026-11-20T10:00:00.000Z","message":{{"role":"user","content":"{big_prompt}"}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"imp-a1","parentUuid":"imp-u1","sessionId":"qoder-imported-pure","cwd":"/work/demo","entrypoint":"cli","timestamp":"2026-11-20T10:00:01.000Z","message":{{"id":"msg_imp_a1","type":"message","role":"assistant","model":"auto","content":[{{"type":"text","text":"done 1"}}]}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"imp-a2","parentUuid":"imp-a1","sessionId":"qoder-imported-pure","cwd":"/work/demo","entrypoint":"cli","message":{{"id":"msg_imp_a2","type":"message","role":"assistant","model":"auto","content":[{{"type":"text","text":"done 2"}}]}}}}"#, "\n",
+                r#"{{"type":"active-leaf","leafUuid":"imp-a2","explicit":false,"sessionId":"qoder-imported-pure"}}"#, "\n"
+            ),
+            big_prompt = big_prompt,
+        ),
+    )
+    .unwrap();
+
+    // 3. Imported Codex session (2 headers + 4 emitted message lines = physical lines 3..6)
+    // followed by two native Qoder turns (one authoritative, one managed-model missing usage)
+    // AND a native subagent spawned later.
+    let continued_path = qoder_proj.join("qoder-imported-continued.jsonl");
+    let native_prompt = "n".repeat(400);
+    let native_reply = "r".repeat(200);
+    std::fs::write(
+        &continued_path,
+        format!(
+            concat!(
+                r#"{{"type":"workspace-directories","sessionId":"qoder-imported-continued","directories":["/work/demo"]}}"#, "\n",
+                r#"{{"type":"runtime-config","sessionId":"qoder-imported-continued","model":"auto","timestamp":1795082400000}}"#, "\n",
+                r#"{{"type":"user","uuid":"c-u1","sessionId":"qoder-imported-continued","entrypoint":"cli","timestamp":"2026-11-20T10:00:00.000Z","message":{{"role":"user","content":"{big_prompt}"}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"c-a1","sessionId":"qoder-imported-continued","entrypoint":"cli","timestamp":"2026-11-20T10:00:01.000Z","message":{{"id":"msg_c_a1","role":"assistant","model":"auto","content":[{{"type":"text","text":"old 1"}}]}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"c-a2","sessionId":"qoder-imported-continued","entrypoint":"cli","timestamp":"2026-11-20T10:00:03.000Z","message":{{"id":"msg_c_a2","role":"assistant","model":"auto","content":[{{"type":"text","text":"old 2 beyond emitted_line_count"}}]}}}}"#, "\n",
+                r#"{{"type":"user","uuid":"c-u2","sessionId":"qoder-imported-continued","entrypoint":"cli","timestamp":"2026-11-20T10:00:04.000Z","message":{{"role":"user","content":"dangling imported prompt"}}}}"#, "\n",
+                r#"{{"type":"active-leaf","leafUuid":"c-u2","explicit":false,"sessionId":"qoder-imported-continued"}}"#, "\n",
+                r#"{{"type":"user","uuid":"nat-u1","sessionId":"qoder-imported-continued","businessModelKey":"qwen3.8-max","timestamp":"2026-11-25T10:05:00.000Z","message":{{"role":"user","content":"continue in qoder"}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"nat-a1","sessionId":"qoder-imported-continued","timestamp":"2026-11-25T10:05:05.000Z","message":{{"id":"msg_nat_1","role":"assistant","model":"auto","content":[{{"type":"text","text":"native authoritative"}}],"usage":{{"input_tokens":320,"output_tokens":45,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}"#, "\n",
+                r#"{{"type":"user","uuid":"nat-u2","sessionId":"qoder-imported-continued","businessModelKey":"qmodel_preview","timestamp":"2026-11-25T10:06:00.000Z","message":{{"role":"user","content":"{native_prompt}"}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"nat-a2","sessionId":"qoder-imported-continued","timestamp":"2026-11-25T10:06:04.000Z","message":{{"id":"msg_nat_2","role":"assistant","model":"auto","content":[{{"type":"text","text":"{native_reply}"}}]}}}}"#, "\n"
+            ),
+            big_prompt = big_prompt,
+            native_prompt = native_prompt,
+            native_reply = native_reply,
+        ),
+    )
+    .unwrap();
+
+    // Native subagent created after continuing the imported session must NOT be suppressed.
+    let subagent_dir = qoder_proj.join("qoder-imported-continued/subagents");
+    std::fs::create_dir_all(&subagent_dir).unwrap();
+    std::fs::write(
+        subagent_dir.join("agent-sub1.jsonl"),
+        concat!(
+            r#"{"type":"user","uuid":"sub-u1","sessionId":"qoder-imported-continued","isSidechain":true,"agentId":"sub1","timestamp":"2026-11-25T10:07:00.000Z","message":{"role":"user","content":"check tests"}}"#, "\n",
+            r#"{"type":"assistant","uuid":"sub-a1","sessionId":"qoder-imported-continued","isSidechain":true,"agentId":"sub1","timestamp":"2026-11-25T10:07:03.000Z","message":{"id":"msg_sub_1","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"subagent ok"}],"usage":{"input_tokens":90,"output_tokens":20}}}"#, "\n"
+        ),
+    )
+    .unwrap();
+
+    // 4. Qoder IDE Quest migration (same product family, not an external client): keep estimating.
+    let quest_path = qoder_proj.join("qoder-quest-migrated.jsonl");
+    std::fs::write(
+        &quest_path,
+        format!(
+            concat!(
+                r#"{{"type":"user","uuid":"q-u1","sessionId":"qoder-quest-migrated","timestamp":"2026-11-20T09:00:00.000Z","message":{{"role":"user","content":"{native_prompt}"}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"q-a1","sessionId":"qoder-quest-migrated","timestamp":"2026-11-20T09:00:02.000Z","message":{{"id":"msg_quest_1","role":"assistant","model":"auto","content":[{{"type":"text","text":"{native_reply}"}}]}}}}"#, "\n"
+            ),
+            native_prompt = native_prompt,
+            native_reply = native_reply,
+        ),
+    )
+    .unwrap();
+
+    // 5. Ordinary native Qoder session with missing usage (no ledger entry): keep estimating.
+    let ordinary_path = qoder_proj.join("qoder-ordinary-no-usage.jsonl");
+    std::fs::write(
+        &ordinary_path,
+        format!(
+            concat!(
+                r#"{{"type":"user","uuid":"o-u1","sessionId":"qoder-ordinary-no-usage","timestamp":"2026-11-21T08:00:00.000Z","message":{{"role":"user","content":"{native_prompt}"}}}}"#, "\n",
+                r#"{{"type":"assistant","uuid":"o-a1","sessionId":"qoder-ordinary-no-usage","timestamp":"2026-11-21T08:00:03.000Z","message":{{"id":"msg_ord_1","role":"assistant","model":"auto","content":[{{"type":"text","text":"{native_reply}"}}]}}}}"#, "\n"
+            ),
+            native_prompt = native_prompt,
+            native_reply = native_reply,
+        ),
+    )
+    .unwrap();
+
+    // Populate Windows-style AppData/Roaming migration ledger inside the temp home.
+    let ledger_db = home.join("AppData/Roaming/com.qoder.app.stable/sessionMigration.sqlite");
+    let conn = create_migration_ledger(&ledger_db);
+    conn.execute(
+        "INSERT INTO migration_ledger (source_product, source_ref, target_session_id, target_jsonl_path, imported_at, status, emitted_line_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'imported', ?6)",
+        rusqlite::params![
+            "codex",
+            "codex-thread-1",
+            "qoder-imported-pure",
+            pure_import_path.to_string_lossy().as_ref(),
+            imported_at_ms,
+            3_i64,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO migration_ledger (source_product, source_ref, target_session_id, target_jsonl_path, imported_at, status, emitted_line_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'imported', ?6)",
+        rusqlite::params![
+            "codex",
+            "codex-thread-2",
+            "qoder-imported-continued",
+            continued_path.to_string_lossy().as_ref(),
+            imported_at_ms,
+            4_i64,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO migration_ledger (source_product, source_ref, target_session_id, target_jsonl_path, imported_at, status, emitted_line_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'imported', ?6)",
+        rusqlite::params![
+            "quest",
+            "quest-thread-1",
+            "qoder-quest-migrated",
+            quest_path.to_string_lossy().as_ref(),
+            imported_at_ms,
+            2_i64,
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Combined Codex + Qoder report: Codex counted once, Qoder excludes imported Codex prefixes
+    // while keeping native tail turns, subagents, quest migration, and ordinary estimated sessions.
+    let combined_opts = LocalParseOptions {
+        home_dir: Some(home.to_str().unwrap().to_string()),
+        use_env_roots: false,
+        clients: Some(vec!["codex".to_string(), "qoder".to_string()]),
+        since: None,
+        until: None,
+        year: None,
+        scanner_settings: ScannerSettings::default(),
+    };
+    let parsed_combined = parse_local_clients(combined_opts.clone()).unwrap();
+    assert_eq!(parsed_combined.counts.get(ClientId::Codex), 1);
+    assert_eq!(parsed_combined.counts.get(ClientId::Qoder), 5);
+
+    let uncached_combined = parse_local_unified_messages_with_pricing_uncached(combined_opts, None)
+        .await
+        .unwrap();
+    let codex_msgs: Vec<_> = uncached_combined
+        .iter()
+        .filter(|m| m.client.as_ref() == "codex")
+        .collect();
+    assert_eq!(codex_msgs.len(), 1);
+    assert_eq!(codex_msgs[0].tokens.input, 1500);
+    assert_eq!(codex_msgs[0].tokens.output, 200);
+
+    let qoder_msgs: Vec<_> = uncached_combined
+        .iter()
+        .filter(|m| m.client.as_ref() == "qoder")
+        .collect();
+    assert_eq!(qoder_msgs.len(), 5);
+    assert!(
+        qoder_msgs
+            .iter()
+            .all(|m| m.session_id.as_ref() != "qoder-imported-pure"),
+        "pure Codex import must not produce estimated Qoder messages: {qoder_msgs:?}"
+    );
+    let mut continued_main: Vec<_> = qoder_msgs
+        .iter()
+        .filter(|m| m.session_id.as_ref() == "qoder-imported-continued")
+        .collect();
+    continued_main.sort_by_key(|m| m.timestamp);
+    assert_eq!(continued_main.len(), 2);
+    assert_eq!(continued_main[0].tokens.input, 320);
+    assert_eq!(continued_main[0].tokens.output, 45);
+    assert_eq!(continued_main[0].duration_ms, Some(5000));
+    assert_eq!(continued_main[1].model_id.as_ref(), "qmodel_preview");
+    assert_eq!(continued_main[1].tokens.output, 50);
+    assert!(
+        qoder_msgs
+            .iter()
+            .any(|m| m.session_id.as_ref() == "qoder-imported-continued:agent:sub1"),
+        "native subagent under an imported session must remain counted"
+    );
+    assert!(
+        qoder_msgs
+            .iter()
+            .any(|m| m.session_id.as_ref() == "qoder-quest-migrated"),
+        "Qoder Quest migration should still be counted"
+    );
+    assert!(
+        qoder_msgs
+            .iter()
+            .any(|m| m.session_id.as_ref() == "qoder-ordinary-no-usage"),
+        "ordinary Qoder session with missing usage should still be estimated"
+    );
+
+    // Qoder-only report must also exclude imported Codex history.
+    let qoder_only = parse_local_clients(qoder_options(home)).unwrap();
+    assert_eq!(qoder_only.counts.get(ClientId::Qoder), 5);
+}
+
+#[tokio::test]
+async fn test_qoder_migration_ledger_macos_layout_external_sources_and_minimal_schema() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+
+    let qoder_proj = home.join(".qoder/projects/automation-demo");
+    std::fs::create_dir_all(&qoder_proj).unwrap();
+
+    let imported_at_ms: i64 = 1_795_478_400_000;
+
+    // Imported Codex automation session with manifest + automation-run metadata lines
+    // (none of which are counted in emitted_line_count).
+    let auto_path = qoder_proj.join("qoder-auto-import.jsonl");
+    std::fs::write(
+        &auto_path,
+        concat!(
+            r#"{"type":"migration-automation-manifest","version":1}"#, "\n",
+            r#"{"type":"workspace-directories","sessionId":"qoder-auto-import","directories":["/work/auto"]}"#, "\n",
+            r#"{"type":"runtime-config","sessionId":"qoder-auto-import","model":"auto","timestamp":1795082400000}"#, "\n",
+            r#"{"type":"migration-automation-run","runId":"r1","targetMessageId":"u1"}"#, "\n",
+            r#"{"type":"user","uuid":"u1","sessionId":"qoder-auto-import","entrypoint":"cli","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"run nightly check"}}"#, "\n",
+            r#"{"type":"assistant","uuid":"a1","sessionId":"qoder-auto-import","entrypoint":"cli","timestamp":"2026-11-20T10:00:05.000Z","message":{"id":"msg_auto_1","role":"assistant","model":"auto","content":[{"type":"text","text":"all green"}]}}"#, "\n",
+            r#"{"type":"active-leaf","leafUuid":"a1","explicit":false,"sessionId":"qoder-auto-import"}"#, "\n"
+        ),
+    )
+    .unwrap();
+
+    // Imported Cursor session matched via target_session_id even when target_jsonl_path
+    // points to another host path.
+    let cursor_path = qoder_proj.join("qoder-cursor-import.jsonl");
+    std::fs::write(
+        &cursor_path,
+        concat!(
+            r#"{"type":"user","uuid":"cu1","sessionId":"qoder-cursor-import","entrypoint":"cli","timestamp":"2026-11-19T12:00:00.000Z","message":{"role":"user","content":"refactor auth"}}"#, "\n",
+            r#"{"type":"assistant","uuid":"ca1","sessionId":"qoder-cursor-import","entrypoint":"cli","timestamp":"2026-11-19T12:00:05.000Z","message":{"id":"msg_cur_1","role":"assistant","model":"auto","content":[{"type":"text","text":"done"}]}}"#, "\n"
+        ),
+    )
+    .unwrap();
+
+    // Minimal schema ledger under macOS Application Support (no status or emitted_line_count cols).
+    let macos_db =
+        home.join("Library/Application Support/com.qoder.app.stable/sessionMigration.sqlite");
+    std::fs::create_dir_all(macos_db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&macos_db).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE migration_ledger (
+            source_product TEXT NOT NULL,
+            source_ref TEXT NOT NULL,
+            target_session_id TEXT NOT NULL,
+            target_jsonl_path TEXT NOT NULL,
+            imported_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO migration_ledger VALUES ('codex', '[\"automationContext\",\"a\",\"b\"]', 'qoder-auto-import', ?1, ?2)",
+        rusqlite::params![auto_path.to_string_lossy().as_ref(), imported_at_ms],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO migration_ledger VALUES ('cursor', 'cursor-1', 'qoder-cursor-import', 'C:\\Users\\other\\.qoder\\projects\\p\\qoder-cursor-import.jsonl', ?1)",
+        rusqlite::params![imported_at_ms],
+    )
+    .unwrap();
+    drop(conn);
+
+    let parsed = parse_local_clients(qoder_options(home)).unwrap();
+    assert_eq!(parsed.counts.get(ClientId::Qoder), 0);
+    assert!(parsed.messages.is_empty());
+
+    let uncached = parse_local_unified_messages_with_pricing_uncached(qoder_options(home), None)
+        .await
+        .unwrap();
+    assert!(uncached.is_empty());
+}

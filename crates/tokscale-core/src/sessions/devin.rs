@@ -1040,7 +1040,7 @@ struct DevinDesktopEvent {
 
 #[derive(Debug, Default)]
 struct DevinDesktopAcpUsage {
-    input: i64,
+    input: Option<i64>,
     output: i64,
     cache_read: i64,
     cache_write: i64,
@@ -1245,7 +1245,7 @@ impl DevinDesktopAccumulator {
                 .acp_usage
                 .get_or_insert_with(DevinDesktopAcpUsage::default);
             if let Some(input) = input {
-                usage.input = input;
+                usage.input = Some(input);
             }
             if let Some(cache_read) = cache_read {
                 usage.cache_read = cache_read;
@@ -1330,14 +1330,26 @@ impl DevinDesktopAccumulator {
 
     fn finish(self, path: &Path, lookup: &DevinDesktopSessionLookup) -> Vec<UnifiedMessage> {
         if let Some(usage) = self.acp_usage {
+            let (input, cache_read) = match usage.input {
+                Some(raw_input) => {
+                    // ACP's inputTokens is the complete prompt, including the
+                    // cachedReadTokens subset. Tokscale stores uncached input
+                    // and cache reads separately, so bound the overlap against
+                    // the reported prompt before subtracting to avoid
+                    // underflowing below 0 when cachedReadTokens > inputTokens.
+                    let cache_read = usage.cache_read.min(raw_input);
+                    (raw_input - cache_read, cache_read)
+                }
+                // An isolated cache-read subset was not emitted by the
+                // released parser. Keep it out of Desktop ownership so it
+                // cannot displace CLI rows already credited for this session.
+                None if usage.output == 0 && usage.cache_write == 0 => return Vec::new(),
+                None => (0, usage.cache_read),
+            };
             let tokens = TokenBreakdown {
-                // ACP's inputTokens is the complete prompt, including the
-                // cachedReadTokens subset. Tokscale stores uncached input and
-                // cache reads separately, so subtract the overlap before totals
-                // and pricing add both fields.
-                input: usage.input.saturating_sub(usage.cache_read),
+                input,
                 output: usage.output,
-                cache_read: usage.cache_read,
+                cache_read,
                 cache_write: usage.cache_write,
                 cache_write_1h: 0,
                 reasoning: 0,
@@ -2613,5 +2625,75 @@ mod tests {
         assert_eq!(routing_msgs[0].provider_id, "anthropic");
         assert_eq!(routing_msgs[0].tokens.input, 150);
         assert_eq!(routing_msgs[0].tokens.output, 30);
+    }
+
+    #[test]
+    fn test_devin_desktop_ndjson_bounds_cached_read_tokens_to_input_tokens() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bounded-cache.ndjson");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"notification":{"sessionUpdate":"session_info_update","title":"Bounded cache"}}"#,
+                "\n",
+                r#"{"notification":{"sessionUpdate":"usage_update","_meta":{"cognition.ai/model":"claude-sonnet-4-6","cognition.ai/inputTokens":50,"cognition.ai/outputTokens":20,"cognition.ai/cachedReadTokens":120}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_devin_desktop_ndjson(&path);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].tokens.input, 0);
+        assert_eq!(msgs[0].tokens.cache_read, 50);
+        assert_eq!(msgs[0].tokens.output, 20);
+        assert_eq!(msgs[0].tokens.total(), 70);
+    }
+
+    #[test]
+    fn test_devin_desktop_ndjson_omitted_input_tokens_preserves_cache_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("omitted-input.ndjson");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"notification":{"sessionUpdate":"session_info_update","title":"Omitted input"}}"#,
+                "\n",
+                r#"{"notification":{"sessionUpdate":"usage_update","_meta":{"cognition.ai/model":"claude-sonnet-4-6","cognition.ai/outputTokens":15,"cognition.ai/cachedReadTokens":80}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_devin_desktop_ndjson(&path);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].tokens.input, 0);
+        assert_eq!(msgs[0].tokens.cache_read, 80);
+        assert_eq!(msgs[0].tokens.output, 15);
+        assert_eq!(msgs[0].tokens.total(), 95);
+    }
+
+    #[test]
+    fn test_devin_desktop_sqlite_bounds_cached_read_tokens_to_input_tokens() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_devin_desktop_db(
+            dir.path(),
+            "bounded-cache.db",
+            Some(r#"{"sessionId":"sess-bounded-cache","model":"claude-sonnet-4-6"}"#),
+            &[(
+                1,
+                Some("usage_update"),
+                Some(
+                    r#"{"_meta":{"cognition.ai/model":"claude-sonnet-4-6","cognition.ai/inputTokens":50,"cognition.ai/outputTokens":20,"cognition.ai/cachedReadTokens":120}}"#,
+                ),
+            )],
+        );
+
+        let msgs = parse_devin_desktop_sqlite(&db_path);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].tokens.input, 0);
+        assert_eq!(msgs[0].tokens.cache_read, 50);
+        assert_eq!(msgs[0].tokens.output, 20);
+        assert_eq!(msgs[0].tokens.total(), 70);
     }
 }

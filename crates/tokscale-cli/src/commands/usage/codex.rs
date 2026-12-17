@@ -602,7 +602,9 @@ fn persist_refreshed_tokens(source: &CredentialSource, tokens: &Tokens) {
         return;
     };
     if let Err(e) = update_account_tokens(account_id, tokens.clone()) {
-        eprintln!("warning: failed to save Codex account credentials: {e}");
+        tokscale_core::tui_signal::emit_or_defer_stderr(format!(
+            "warning: failed to save Codex account credentials: {e}"
+        ));
     }
 }
 

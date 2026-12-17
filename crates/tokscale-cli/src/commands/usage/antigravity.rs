@@ -304,19 +304,25 @@ async fn fetch_cli_quota_with_backoff(agy: &Path) -> Result<QuotaSummary> {
 
 async fn fetch_cli_quota(agy: &Path, timeout: Duration) -> Result<QuotaSummary> {
     let log_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut child = tokio::process::Command::new(agy)
-        .args([
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--log-file",
-            log_sink,
-        ])
-        .stdin(Stdio::null())
+    let mut cmd = tokio::process::Command::new(agy);
+    cmd.args([
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--log-file",
+        log_sink,
+    ]);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .spawn()
         .context("could not start agy for Antigravity quota")?;
 

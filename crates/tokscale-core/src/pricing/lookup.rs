@@ -35,6 +35,7 @@ const ORIGINAL_PROVIDER_PREFIXES: &[&str] = &[
     "cohere/",
     "perplexity/",
     "moonshotai/",
+    "nodecode/",
 ];
 
 const RESELLER_PROVIDER_PREFIXES: &[&str] = &[
@@ -7403,6 +7404,80 @@ mod tests {
         assert_eq!(result.source, "Models.dev");
         assert_eq!(result.matched_key, "orcarouter/openai/gpt-5.5");
         assert_eq!(result.pricing.input_cost_per_token, Some(8e-6));
+    }
+
+    #[test]
+    fn nodecode_hint_promotes_first_party_models_dev_row_to_submission_safe() {
+        let mut models_dev = HashMap::new();
+        models_dev.insert(
+            "nodecode/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.33e-6),
+                output_cost_per_token: Some(1.32e-6),
+                cache_read_input_token_cost: Some(0.009e-6),
+                ..Default::default()
+            },
+        );
+        models_dev.insert(
+            "orcarouter/nodecode/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.50e-6),
+                output_cost_per_token: Some(2.00e-6),
+                ..Default::default()
+            },
+        );
+        let lookup = PricingLookup::new_with_models_dev(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            models_dev,
+        );
+
+        let result = lookup
+            .lookup_with_provider("nodecode-cyber-v1", Some("nodecode"))
+            .unwrap();
+        assert_eq!(result.source, "Models.dev");
+        assert_eq!(result.matched_key, "nodecode/nodecode-cyber-v1");
+        assert_eq!(result.evidence.kind, ResolutionKind::ProviderScoped);
+        assert!(result.evidence.is_submission_safe());
+        assert_eq!(result.pricing.input_cost_per_token, Some(0.33e-6));
+    }
+
+    #[test]
+    fn nodecode_is_original_provider_and_wins_unhinted_model_part_tie_break() {
+        assert!(is_original_provider("nodecode/nodecode-cyber-v1"));
+        assert!(!is_reseller_provider("nodecode/nodecode-cyber-v1"));
+
+        let mut models_dev = HashMap::new();
+        models_dev.insert(
+            "ai/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.99e-6),
+                output_cost_per_token: Some(3.99e-6),
+                ..Default::default()
+            },
+        );
+        models_dev.insert(
+            "nodecode/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.33e-6),
+                output_cost_per_token: Some(1.32e-6),
+                ..Default::default()
+            },
+        );
+        let lookup = PricingLookup::new_with_models_dev(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            models_dev,
+        );
+
+        let result = lookup.lookup("nodecode-cyber-v1").unwrap();
+        assert_eq!(result.source, "Models.dev");
+        assert_eq!(result.matched_key, "nodecode/nodecode-cyber-v1");
+        assert_eq!(result.pricing.input_cost_per_token, Some(0.33e-6));
     }
 
     /// Regression (#707 review, cubic follow-up): the provider-hint pin must

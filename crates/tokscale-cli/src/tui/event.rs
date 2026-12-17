@@ -10,6 +10,7 @@ pub enum Event {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize(u16, u16),
+    FocusGained,
 }
 
 pub struct EventHandler {
@@ -49,8 +50,13 @@ impl EventHandler {
                             break;
                         }
                     }
+                    Ok(event::Event::FocusGained) => {
+                        if event_tx.send(Event::FocusGained).is_err() {
+                            break;
+                        }
+                    }
                     _ => {
-                        // Prevent event starvation from FocusGained/FocusLost bursts
+                        // Prevent event starvation from FocusLost bursts
                         if event_tx.send(Event::Tick).is_err() {
                             break;
                         }

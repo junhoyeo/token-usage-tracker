@@ -153,6 +153,10 @@ mod tests {
             for &tab in Tab::all() {
                 let mut app = App::new_with_cached_data(TuiConfig::default(), None).unwrap();
                 app.current_tab = tab;
+                if tab == Tab::Usage {
+                    // Exercise the localized empty state independently of the user's settings.
+                    app.settings.tui_language = crate::tui::i18n::TuiLanguage::ZhCn;
+                }
                 app.glyphs = glyphs;
                 app.terminal_width = 120;
                 app.terminal_height = 40;

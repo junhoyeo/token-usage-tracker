@@ -15,12 +15,13 @@
 //! - When using Qoder's managed models without token exposure enabled, Qoder
 //!   scrubs `message.usage` (either omitting `usage` or zeroing out the token
 //!   fields while retaining `credits` / `context_usage_ratio`). In that case,
-//!   this parser falls back to content-based token estimation (~4 chars/token)
-//!   across the assembled assistant turn and accumulated conversation context.
+//!   the parser prefers explicit prompt stats, then a calibrated context
+//!   ratio, and finally a character estimate (~4 chars/token).
 
 use super::utils::{
     estimate_tokens, extract_cache_write_1h, extract_i64, file_modified_timestamp_ms,
-    for_each_json_line, parse_timestamp_value, session_id_from_path, workspace_key_from_path,
+    for_each_json_line, open_readonly_sqlite_opt, parse_timestamp_value, session_id_from_path,
+    sqlite_for_each_row_on, timestamp_secs_to_ms, workspace_key_from_path, SqliteScan,
 };
 use super::{
     normalize_agent_name, normalize_workspace_key, workspace_label_from_key, SharedStr,
@@ -29,8 +30,9 @@ use super::{
 use crate::{pricing, provider_identity, CostSource, TokenBreakdown};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Base parser version for Qoder and Qoder CN transcripts.
 ///
@@ -45,11 +47,357 @@ use std::path::Path;
 /// - Version 4: Treats `qoder/` and `qoder-cn/` model prefixes as client
 ///   namespaces so BYOK rows retain their vendor attribution, and stops
 ///   attributing orphan transcripts to the `projects` layout directory.
-pub const QODER_PARSER_BASE_VERSION: u32 = 4;
+/// - Version 5: Consults Qoder Desktop's `sessionMigration.sqlite` ledger so
+///   imported external-client prefixes (e.g. Codex) are skipped instead of
+///   triggering character-count fallback estimation, while keeping native
+///   Qoder turns appended after import.
+/// - Version 6: Native prompt counts include cache hits. Scrubbed usage can
+///   recover the prompt size from a measured context window.
+pub const QODER_PARSER_BASE_VERSION: u32 = 6;
 
 const CLIENT_ID: &str = "qoder";
 const DEFAULT_PROVIDER: &str = "qoder";
 const DEFAULT_MODEL: &str = "auto";
+const QODER_MIGRATION_SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// Provenance for one Qoder transcript imported from an external client via
+/// Qoder Desktop's `sessionMigration.sqlite` `migration_ledger` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QoderMigrationImport {
+    imported_at_ms: i64,
+    emitted_line_count: usize,
+    is_final_imported: bool,
+}
+
+impl QoderMigrationImport {
+    fn supersedes(&self, existing: &Self) -> bool {
+        (
+            self.is_final_imported,
+            self.imported_at_ms,
+            self.emitted_line_count,
+        ) > (
+            existing.is_final_imported,
+            existing.imported_at_ms,
+            existing.emitted_line_count,
+        )
+    }
+}
+
+/// Read-only index of external-client imports loaded from Qoder Desktop's
+/// `sessionMigration.sqlite` ledgers.
+#[derive(Debug, Clone)]
+pub struct QoderMigrationLedger {
+    by_path: HashMap<String, QoderMigrationImport>,
+    by_session_id: HashMap<String, QoderMigrationImport>,
+    complete: bool,
+}
+
+impl Default for QoderMigrationLedger {
+    fn default() -> Self {
+        Self {
+            by_path: HashMap::new(),
+            by_session_id: HashMap::new(),
+            complete: true,
+        }
+    }
+}
+
+fn is_external_migration_source_product(source_product: &str) -> bool {
+    matches!(
+        source_product.trim().to_ascii_lowercase().as_str(),
+        "codex" | "cursor" | "kiroide" | "workbuddy"
+    )
+}
+
+fn normalize_migration_path_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(Path::new(trimmed))
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| trimmed.to_string());
+    let without_verbatim = resolved
+        .strip_prefix(r"\\?\")
+        .or_else(|| resolved.strip_prefix("//?/"))
+        .unwrap_or(&resolved);
+    let slash_normalized = without_verbatim.replace('\\', "/");
+    if cfg!(target_os = "windows") {
+        Some(slash_normalized.to_ascii_lowercase())
+    } else {
+        Some(slash_normalized)
+    }
+}
+
+fn is_qoder_subagent_path(path: &Path) -> bool {
+    let in_subagents_dir = path
+        .ancestors()
+        .any(|a| a.file_name().and_then(|n| n.to_str()) == Some("subagents"));
+    let is_agent_file = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.starts_with("agent-"));
+    in_subagents_dir || is_agent_file
+}
+
+fn normalize_migration_timestamp_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        0
+    } else {
+        timestamp_secs_to_ms(raw as f64)
+    }
+}
+
+impl QoderMigrationLedger {
+    pub fn load(db_paths: &[PathBuf]) -> Self {
+        let mut ledger = Self::default();
+
+        for db_path in db_paths {
+            let Some(conn) = open_readonly_sqlite_opt(db_path) else {
+                ledger.complete = false;
+                continue;
+            };
+            let _ = conn.busy_timeout(QODER_MIGRATION_SQLITE_BUSY_TIMEOUT);
+
+            let mut columns: HashSet<String> = HashSet::new();
+            let mut pragma_decode_failed = false;
+            let pragma_scan = sqlite_for_each_row_on(
+                &conn,
+                db_path,
+                "PRAGMA table_info(migration_ledger)",
+                None,
+                &mut |row| match row.get::<_, String>(1) {
+                    Ok(col) => {
+                        columns.insert(col.to_ascii_lowercase());
+                        Ok(())
+                    }
+                    Err(err) => {
+                        pragma_decode_failed = true;
+                        Err(err)
+                    }
+                },
+            );
+            if pragma_scan != SqliteScan::Ran || pragma_decode_failed {
+                ledger.complete = false;
+                continue;
+            }
+            if columns.is_empty() {
+                continue;
+            }
+            if !(columns.contains("source_product")
+                && columns.contains("target_session_id")
+                && columns.contains("target_jsonl_path")
+                && columns.contains("imported_at"))
+            {
+                // The table exists but not in a shape this parser can read,
+                // so its provenance rows are unknown. Fail closed like an
+                // unreadable database: estimates made while the ledger cannot
+                // be interpreted must not be persisted.
+                ledger.complete = false;
+                continue;
+            }
+
+            let status_expr = if columns.contains("status") {
+                "status"
+            } else {
+                "NULL"
+            };
+            let emitted_expr = if columns.contains("emitted_line_count") {
+                "emitted_line_count"
+            } else {
+                "0"
+            };
+            let sql = format!(
+                "SELECT source_product, target_session_id, target_jsonl_path, imported_at, {status_expr}, {emitted_expr} FROM migration_ledger"
+            );
+
+            let mut row_decode_failed = false;
+            let scan = sqlite_for_each_row_on(&conn, db_path, &sql, None, &mut |row| {
+                let decoded = (|| -> rusqlite::Result<_> {
+                    let source_product: Option<String> = row.get(0)?;
+                    let target_session_id: Option<String> = row.get(1)?;
+                    let target_jsonl_path: Option<String> = row.get(2)?;
+                    let imported_at: Option<i64> = row.get(3)?;
+                    let status: Option<String> = row.get(4)?;
+                    let emitted_line_count: Option<i64> = row.get(5)?;
+                    Ok((
+                        source_product,
+                        target_session_id,
+                        target_jsonl_path,
+                        imported_at,
+                        status,
+                        emitted_line_count,
+                    ))
+                })();
+                match decoded {
+                    Ok((
+                        source_product,
+                        target_session_id,
+                        target_jsonl_path,
+                        imported_at,
+                        status,
+                        emitted_line_count,
+                    )) => {
+                        ledger.record_row(
+                            source_product.as_deref(),
+                            target_session_id.as_deref(),
+                            target_jsonl_path.as_deref(),
+                            imported_at.unwrap_or(0),
+                            status.as_deref(),
+                            emitted_line_count.unwrap_or(0),
+                        );
+                        Ok(())
+                    }
+                    Err(err) => {
+                        row_decode_failed = true;
+                        Err(err)
+                    }
+                }
+            });
+            if scan != SqliteScan::Ran || row_decode_failed {
+                ledger.complete = false;
+            }
+        }
+
+        ledger
+    }
+
+    /// False when any discovered migration ledger failed to open or finish
+    /// scanning (e.g. transient `SQLITE_BUSY`), so callers avoid persisting
+    /// unverified fallback estimates into the source cache.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn record_row(
+        &mut self,
+        source_product: Option<&str>,
+        target_session_id: Option<&str>,
+        target_jsonl_path: Option<&str>,
+        imported_at: i64,
+        status: Option<&str>,
+        emitted_line_count: i64,
+    ) {
+        let Some(product) = source_product else {
+            return;
+        };
+        if !is_external_migration_source_product(product) {
+            return;
+        }
+        let emitted = usize::try_from(emitted_line_count.max(0)).unwrap_or(0);
+        let path_trimmed = target_jsonl_path.map(str::trim).unwrap_or("");
+        let status_lower = status.map(|s| s.trim().to_ascii_lowercase());
+        let is_final_imported = match status_lower.as_deref() {
+            Some("imported") | None => true,
+            // An interrupted import after the transcript file was written leaves
+            // status="partial" with a populated target_jsonl_path and line count.
+            Some("partial") if !path_trimmed.is_empty() && emitted > 0 => false,
+            _ => return,
+        };
+
+        let record = QoderMigrationImport {
+            imported_at_ms: normalize_migration_timestamp_ms(imported_at),
+            emitted_line_count: emitted,
+            is_final_imported,
+        };
+
+        if let Some(path_key) = normalize_migration_path_key(path_trimmed) {
+            let replace = self
+                .by_path
+                .get(&path_key)
+                .is_none_or(|existing| record.supersedes(existing));
+            if replace {
+                self.by_path.insert(path_key, record.clone());
+            }
+        }
+        if let Some(sid) = target_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let replace = self
+                .by_session_id
+                .get(sid)
+                .is_none_or(|existing| record.supersedes(existing));
+            if replace {
+                self.by_session_id.insert(sid.to_string(), record);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_path.is_empty() && self.by_session_id.is_empty()
+    }
+
+    /// Returns `(import_record, matched_by_exact_path)`.
+    fn lookup_for_path(
+        &self,
+        path: &Path,
+        fallback_session_id: &str,
+    ) -> Option<(&QoderMigrationImport, bool)> {
+        if self.is_empty() {
+            return None;
+        }
+        if let Some(path_str) = path.to_str() {
+            if let Some(key) = normalize_migration_path_key(path_str) {
+                if let Some(found) = self.by_path.get(&key) {
+                    return Some((found, true));
+                }
+            }
+        }
+        if !is_qoder_subagent_path(path) {
+            if let Some(found) = self.by_session_id.get(fallback_session_id) {
+                return Some((found, false));
+            }
+        }
+        None
+    }
+
+    fn lookup_by_session_id(&self, session_id: &str) -> Option<&QoderMigrationImport> {
+        self.by_session_id.get(session_id)
+    }
+}
+
+/// True for JSONL rows that Qoder Desktop's migration emitter counts in
+/// `migration_ledger.emitted_line_count` (`user`, `assistant`, `system`, and
+/// compact-summary `active-leaf` rows carrying `compactBoundaryUuid`).
+/// Header/metadata lines (`workspace-directories`, `runtime-config`,
+/// `migration-automation-manifest`, `migration-automation-run`) and the
+/// trailing non-compact `active-leaf` footer are not counted.
+fn is_migration_emitted_message_line(entry_type: &str, value: &Value) -> bool {
+    match entry_type {
+        "user" | "assistant" | "system" => true,
+        "active-leaf" => value
+            .get("compactBoundaryUuid")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()),
+        _ => false,
+    }
+}
+
+/// Timestamp-boundary decision for a count-less ledger, shared by the `user`
+/// and `assistant` fallback predicates. A row stamped before `imported_at` is
+/// still imported; a row stamped at or after it proves the native tail. A row
+/// without a timestamp proves nothing either way and stays suppressed:
+/// exiting on it would estimate the rest of the imported history, which is
+/// the inflation this suppression exists to prevent. A ledger with no usable
+/// `imported_at` cannot bound the prefix at all, so it suppresses nothing.
+fn timestamp_boundary_exits_prefix(record: &QoderMigrationImport, row_ts: Option<i64>) -> bool {
+    if record.imported_at_ms > 0 {
+        row_ts.is_some_and(|ts| ts >= record.imported_at_ms)
+    } else {
+        true
+    }
+}
+
+fn find_non_null_usage<'a>(value: &'a Value, message_val: Option<&'a Value>) -> Option<&'a Value> {
+    [
+        message_val.and_then(|m| m.get("usage")),
+        value.get("usage"),
+        value.get("usageMetadata"),
+        value.get("token_usage"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|u| !u.is_null())
+}
 
 #[derive(Debug, Deserialize)]
 struct AgentMetaFile {
@@ -385,9 +733,121 @@ struct AssembledAssistantTurn {
     output_chars: usize,
     reasoning_chars: usize,
     prompt_token_hint: Option<i64>,
+    native_prompt: Option<NativePrompt>,
+}
+
+/// Only Qoder's native counters are cache-inclusive. A Claude-shaped
+/// transcript on its own is insufficient evidence of this convention.
+#[derive(Clone, Copy)]
+struct NativePrompt {
+    ratio: f64,
+    measured: i64,
+}
+
+impl NativePrompt {
+    fn from_usage(usage: &Value) -> Option<Self> {
+        let ratio = usage.get("context_usage_ratio")?.as_f64()?;
+        // Gemini counters already exclude cache hits in extract_usage_breakdown.
+        if usage.get("promptTokenCount").is_some() || usage.get("candidatesTokenCount").is_some() {
+            return None;
+        }
+        let measured = match usage.get("input_tokens") {
+            None | Some(Value::Null) => 0,
+            Some(value) => extract_i64(Some(value))?,
+        };
+        (ratio > 0.0 && ratio <= 1.0 && measured >= 0).then_some(Self { ratio, measured })
+    }
+
+    fn window(self) -> Option<i64> {
+        let window = (self.measured as f64 / self.ratio).round();
+        // A tiny or corrupted ratio must never create a gigantic estimate.
+        // This is a sanity ceiling for inference, not a default context size.
+        (1.0..=16_777_216.0)
+            .contains(&window)
+            .then_some(window as i64)
+    }
+}
+
+/// Calibrate after assembly: a measured request may come *after* scrubbed
+/// requests. Never borrow a window across a model switch or subagent. A
+/// contradictory sample makes this scope ineligible for reconstruction.
+fn normalize_native_prompts(turns: &mut [AssembledAssistantTurn]) {
+    let scope = |turn: &AssembledAssistantTurn| {
+        (
+            turn.session_id.clone(),
+            turn.parent_session_id.clone(),
+            turn.raw_model.clone(),
+            turn.provider_id.clone(),
+        )
+    };
+    let mut windows = HashMap::new();
+    for turn in turns.iter() {
+        let Some(sample) = turn.native_prompt else {
+            continue;
+        };
+        let Some(window) = sample.window() else {
+            continue;
+        };
+        if !turn.authoritative_tokens.as_ref().is_some_and(|tokens| {
+            tokens.input == sample.measured && tokens.cache_read <= sample.measured
+        }) {
+            continue;
+        }
+        windows
+            .entry(scope(turn))
+            .and_modify(|known| {
+                if *known != Some(window) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(window));
+    }
+
+    for turn in turns {
+        let Some(sample) = turn.native_prompt else {
+            continue;
+        };
+        // Use the measured input if present. Scrubbing may remove just
+        // that bucket while leaving output, reasoning and cache counts intact.
+        let prompt = if sample.measured > 0 {
+            Some(sample.measured)
+        } else {
+            turn.prompt_token_hint.or_else(|| {
+                let window = windows.get(&scope(turn)).copied().flatten()?;
+                Some((sample.ratio * window as f64).round() as i64)
+            })
+        };
+        let Some(prompt) = prompt else { continue };
+        if let Some(tokens) = &mut turn.authoritative_tokens {
+            // Merge snapshots before subtracting cache reads, exactly once.
+            if tokens.input == sample.measured && tokens.cache_read <= prompt {
+                tokens.input = prompt - tokens.cache_read;
+            }
+        } else {
+            turn.prompt_token_hint = Some(prompt);
+        }
+    }
 }
 
 impl AssembledAssistantTurn {
+    fn merge_usage(
+        &mut self,
+        breakdown: Option<(TokenBreakdown, bool)>,
+        sample: Option<NativePrompt>,
+    ) {
+        if let Some((tokens, split)) = breakdown {
+            self.merge_authoritative(tokens, split);
+        }
+        if let Some(sample) = sample {
+            if self
+                .native_prompt
+                .is_none_or(|prior| prior.measured <= sample.measured)
+            {
+                self.native_prompt = Some(sample);
+            }
+        }
+    }
+
     fn merge_authoritative(&mut self, incoming: TokenBreakdown, incoming_split: bool) {
         if let Some(existing) = &mut self.authoritative_tokens {
             match (incoming_split, self.reports_cache_split) {
@@ -501,16 +961,36 @@ fn workspace_key_from_qoder_path(path: &Path) -> Option<String> {
 
 /// Parse a Qoder or Qoder CN `.jsonl` transcript file into [`UnifiedMessage`] records.
 pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
+    parse_qoder_file_with_migration_ledger(path, &QoderMigrationLedger::default())
+}
+
+/// Parse a Qoder or Qoder CN `.jsonl` transcript file while suppressing
+/// fallback token estimation on imported external-client history prefixes
+/// recorded in Qoder Desktop's `sessionMigration.sqlite` ledger.
+pub fn parse_qoder_file_with_migration_ledger(
+    path: &Path,
+    migration_ledger: &QoderMigrationLedger,
+) -> Vec<UnifiedMessage> {
     if should_skip_qoder_file(path) {
         return Vec::new();
     }
 
     let fallback_timestamp = file_modified_timestamp_ms(path);
     let fallback_session_id = session_id_from_path(path);
+    let is_subagent_file = is_qoder_subagent_path(path);
     let path_workspace_key = workspace_key_from_qoder_path(path);
     let path_workspace_label = path_workspace_key
         .as_deref()
         .and_then(workspace_label_from_key);
+
+    let (mut active_import, mut import_matched_by_path) =
+        match migration_ledger.lookup_for_path(path, &fallback_session_id) {
+            Some((record, matched_by_path)) => (Some(record), matched_by_path),
+            None => (None, false),
+        };
+    let mut in_imported_prefix = active_import.is_some();
+    let mut imported_msg_lines_seen: usize = 0;
+    let mut imported_assistant_msg_ids: HashSet<String> = HashSet::new();
 
     let mut session_id: Option<String> = None;
     let mut workspace_key = path_workspace_key;
@@ -541,6 +1021,25 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
             .and_then(Value::as_str)
             .unwrap_or("");
 
+        let row_is_subagent = value
+            .get("isSidechain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || value
+                .get("agentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+
+        // If a non-standard subagent file initially matched the parent's ledger
+        // row only via session-ID fallback (e.g. from an earlier header line),
+        // cancel that fallback as soon as row-level sidechain metadata appears.
+        if row_is_subagent && active_import.is_some() && !import_matched_by_path && turns.is_empty()
+        {
+            active_import = None;
+            in_imported_prefix = false;
+        }
+
         if session_id.is_none() {
             if let Some(sid) = value
                 .get("sessionId")
@@ -551,6 +1050,70 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                 .filter(|s| !s.is_empty())
             {
                 session_id = Some(sid.to_string());
+                if active_import.is_none()
+                    && !is_subagent_file
+                    && !row_is_subagent
+                    && turns.is_empty()
+                {
+                    if let Some(found) = migration_ledger.lookup_by_session_id(sid) {
+                        active_import = Some(found);
+                        import_matched_by_path = false;
+                        in_imported_prefix = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(record) = active_import.filter(|_| in_imported_prefix) {
+            if is_migration_emitted_message_line(entry_type, &value) {
+                imported_msg_lines_seen = imported_msg_lines_seen.saturating_add(1);
+            }
+            let exit_prefix = match entry_type {
+                "model.response.completed" => true,
+                "assistant" => {
+                    let message_val = value.get("message");
+                    // Only a usable breakdown proves native metering. Qoder's
+                    // own emitter writes scrubbed all-zero usage objects for
+                    // un-metered turns; treating those as usage would exit the
+                    // imported prefix and estimate the imported history.
+                    let has_usable_usage = find_non_null_usage(&value, message_val)
+                        .and_then(extract_usage_breakdown)
+                        .is_some();
+                    if has_usable_usage {
+                        true
+                    } else if record.emitted_line_count > 0 {
+                        // When the ledger recorded an emitted message-line count,
+                        // treat that count as the exact imported-prefix boundary.
+                        imported_msg_lines_seen > record.emitted_line_count
+                    } else {
+                        // Without an emitted line count (e.g. a minimal ledger
+                        // schema), fall back to historical pre-import timestamps
+                        // and already-seen imported message fragments.
+                        let msg_id = message_val
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if msg_id.is_some_and(|id| imported_assistant_msg_ids.contains(id)) {
+                            false
+                        } else {
+                            let row_ts = value.get("timestamp").and_then(parse_timestamp_value);
+                            timestamp_boundary_exits_prefix(record, row_ts)
+                        }
+                    }
+                }
+                "user" => {
+                    if record.emitted_line_count > 0 {
+                        imported_msg_lines_seen > record.emitted_line_count
+                    } else {
+                        let row_ts = value.get("timestamp").and_then(parse_timestamp_value);
+                        timestamp_boundary_exits_prefix(record, row_ts)
+                    }
+                }
+                _ => false,
+            };
+            if exit_prefix {
+                in_imported_prefix = false;
             }
         }
 
@@ -630,11 +1193,13 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                         .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
                 });
 
-                if !is_synthetic && !is_tool_result {
-                    pending_turn_start = true;
-                }
-                if let Some(ts) = value.get("timestamp").and_then(parse_timestamp_value) {
-                    pending_request_start_ms = Some(ts);
+                if !in_imported_prefix {
+                    if !is_synthetic && !is_tool_result {
+                        pending_turn_start = true;
+                    }
+                    if let Some(ts) = value.get("timestamp").and_then(parse_timestamp_value) {
+                        pending_request_start_ms = Some(ts);
+                    }
                 }
             }
             "model.response.completed" => {
@@ -642,9 +1207,11 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                 let Some(data) = value.get("data") else {
                     return;
                 };
-                let Some((breakdown, reports_split)) = extract_usage_breakdown(data) else {
+                let usage = extract_usage_breakdown(data);
+                let native_prompt = NativePrompt::from_usage(data);
+                if usage.is_none() && native_prompt.is_none() {
                     return;
-                };
+                }
                 let raw_model_candidate = data
                     .get("model")
                     .and_then(Value::as_str)
@@ -696,7 +1263,7 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                     .unwrap_or(fallback_timestamp);
 
                 if let Some(&existing_idx) = turn_index_by_key.get(&turn_key) {
-                    turns[existing_idx].merge_authoritative(breakdown, reports_split);
+                    turns[existing_idx].merge_usage(usage, native_prompt);
                 } else {
                     let idx = turns.len();
                     turn_index_by_key.insert(turn_key.clone(), idx);
@@ -713,17 +1280,42 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                         workspace_key: workspace_key.clone(),
                         workspace_label: workspace_label.clone(),
                         agent: None,
-                        authoritative_tokens: Some(breakdown),
-                        reports_cache_split: reports_split,
+                        reports_cache_split: usage.as_ref().is_some_and(|(_, split)| *split),
+                        authoritative_tokens: usage.map(|(tokens, _)| tokens),
                         input_context_chars: 0,
                         output_chars: 0,
                         reasoning_chars: 0,
-                        prompt_token_hint: None,
+                        prompt_token_hint: pending_prompt_token_hint.take(),
+                        native_prompt,
                     });
                     pending_turn_start = false;
                 }
             }
             "assistant" => {
+                if in_imported_prefix {
+                    let message_val = value.get("message");
+                    if active_import.is_some_and(|record| record.emitted_line_count == 0) {
+                        if let Some(mid) = message_val
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            imported_assistant_msg_ids.insert(mid.to_string());
+                        }
+                    }
+                    let content_val = message_val
+                        .and_then(|m| m.get("content"))
+                        .or_else(|| value.get("content"));
+                    let (out_chars, reas_chars) = count_content_chars(content_val);
+                    context_chars =
+                        context_chars.saturating_add(out_chars.saturating_add(reas_chars));
+                    pending_turn_start = false;
+                    pending_request_start_ms = None;
+                    pending_prompt_token_hint = None;
+                    return;
+                }
+
                 if value
                     .get("isApiErrorMessage")
                     .and_then(Value::as_bool)
@@ -801,12 +1393,9 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                     .or_else(|| value.get("content"));
                 let (out_chars, reas_chars) = count_content_chars(content_val);
 
-                let usage_val = message_val
-                    .and_then(|m| m.get("usage"))
-                    .or_else(|| value.get("usage"))
-                    .or_else(|| value.get("usageMetadata"))
-                    .or_else(|| value.get("token_usage"));
+                let usage_val = find_non_null_usage(&value, message_val);
                 let usage_breakdown = usage_val.and_then(extract_usage_breakdown);
+                let native_prompt = usage_val.and_then(NativePrompt::from_usage);
 
                 let msg_id = message_val
                     .and_then(|m| m.get("id"))
@@ -849,9 +1438,7 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
 
                 if let Some(&existing_idx) = turn_index_by_key.get(&turn_key) {
                     let turn = &mut turns[existing_idx];
-                    if let Some((breakdown, reports_split)) = usage_breakdown {
-                        turn.merge_authoritative(breakdown, reports_split);
-                    }
+                    turn.merge_usage(usage_breakdown, native_prompt);
                     turn.output_chars = turn.output_chars.saturating_add(out_chars);
                     turn.reasoning_chars = turn.reasoning_chars.saturating_add(reas_chars);
                     if let Some(ts) = parsed_ts {
@@ -876,13 +1463,22 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if sidechain_agent_cache.is_none() {
-                    sidechain_agent_cache =
-                        resolve_subagent_name(path, is_sidechain, entry_agent_id);
-                }
+                // Only a dedicated subagent transcript has a file-wide agent.
+                // Inline sidechains must not change the scope of later parent rows.
+                let agent = if is_subagent_file {
+                    if sidechain_agent_cache.is_none() {
+                        sidechain_agent_cache =
+                            resolve_subagent_name(path, is_sidechain, entry_agent_id);
+                    }
+                    sidechain_agent_cache.clone()
+                } else if row_is_subagent {
+                    resolve_subagent_name(path, is_sidechain, entry_agent_id)
+                } else {
+                    None
+                };
 
                 let (effective_session_id, parent_session_id) =
-                    if is_sidechain || sidechain_agent_cache.is_some() {
+                    if row_is_subagent || is_subagent_file {
                         let subagent_session = entry_agent_id
                             .map(|aid| format!("{resolved_session}:agent:{aid}"))
                             .unwrap_or_else(|| fallback_session_id.clone());
@@ -920,13 +1516,14 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
                     dedup_key: format!("qoder:{turn_key}"),
                     workspace_key: workspace_key.clone(),
                     workspace_label: workspace_label.clone(),
-                    agent: sidechain_agent_cache.clone(),
+                    agent,
                     authoritative_tokens,
                     reports_cache_split,
                     input_context_chars: input_snapshot,
                     output_chars: out_chars,
                     reasoning_chars: reas_chars,
                     prompt_token_hint: pending_prompt_token_hint.take(),
+                    native_prompt,
                 });
 
                 pending_turn_start = false;
@@ -936,6 +1533,7 @@ pub fn parse_qoder_file(path: &Path) -> Vec<UnifiedMessage> {
         }
     });
 
+    normalize_native_prompts(&mut turns);
     turns
         .into_iter()
         .filter_map(AssembledAssistantTurn::into_unified_message)
@@ -947,6 +1545,211 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
+
+    fn native_turns(rows: &[(&str, &str, Value)]) -> Vec<UnifiedMessage> {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "user", "message": {"role": "user", "content": "a".repeat(400)}
+            })
+        )
+        .unwrap();
+        for (id, model, usage) in rows {
+            writeln!(file, "{}", serde_json::json!({
+                "type":"assistant", "sessionId":"s",
+                "message":{"id":id, "role":"assistant", "model":model, "content":"text", "usage":usage}
+            })).unwrap();
+        }
+        parse_qoder_file(file.path())
+    }
+
+    #[test]
+    fn qoder_reconstructs_scrubbed_usage_from_later_native_measurements() {
+        use serde_json::json;
+        let rows = native_turns(&[
+            (
+                "a",
+                "qmodel",
+                json!({"input_tokens":0, "context_usage_ratio":0.13201}),
+            ),
+            (
+                "b",
+                "qmodel",
+                json!({"input_tokens":100000, "context_usage_ratio":0.5, "cache_read_input_tokens":0}),
+            ),
+            (
+                "b",
+                "qmodel",
+                json!({"input_tokens":100000, "context_usage_ratio":0.5, "cache_read_input_tokens":97500, "output_tokens":50}),
+            ),
+            (
+                "c",
+                "qmodel",
+                json!({"input_tokens":2000, "context_usage_ratio":0.01, "cache_read_input_tokens":2000}),
+            ),
+            (
+                "d",
+                "other",
+                json!({"input_tokens":0, "context_usage_ratio":0.5}),
+            ),
+        ]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].tokens.input, 26402);
+        assert_eq!(rows[0].tokens.output, 1);
+        assert_eq!(rows[1].tokens.input, 2500);
+        assert_eq!(rows[1].tokens.cache_read, 97500);
+        assert_eq!(rows[1].tokens.total(), 100050);
+        assert_eq!(rows[2].tokens.input, 0);
+        assert_eq!(rows[2].tokens.cache_read, 2000);
+        assert_eq!(rows[3].tokens.input, 104);
+    }
+
+    #[test]
+    fn qoder_does_not_infer_from_invalid_or_conflicting_measurements() {
+        use serde_json::json;
+        for ratio in [0.0, -0.5, 1.1, 1e-20] {
+            let rows = native_turns(&[
+                (
+                    "a",
+                    "m",
+                    json!({"input_tokens":0,"context_usage_ratio":0.5}),
+                ),
+                (
+                    "b",
+                    "m",
+                    json!({"input_tokens":1000,"context_usage_ratio":ratio}),
+                ),
+            ]);
+            assert_eq!(rows[0].tokens.input, 100);
+        }
+        let rows = native_turns(&[
+            (
+                "a",
+                "m",
+                json!({"input_tokens":0, "context_usage_ratio":0.5}),
+            ),
+            (
+                "b",
+                "m",
+                json!({"input_tokens":1000, "context_usage_ratio":0.1}),
+            ),
+            (
+                "c",
+                "m",
+                json!({"input_tokens":2000, "context_usage_ratio":0.1}),
+            ),
+            (
+                "d",
+                "m",
+                json!({"input_tokens":20, "cache_read_input_tokens":30, "context_usage_ratio":0.25}),
+            ),
+            (
+                "e",
+                "m",
+                json!({"input_tokens":80, "cache_read_input_tokens":30}),
+            ),
+        ]);
+        assert_eq!(rows[0].tokens.input, 100);
+        assert_eq!(rows[3].tokens.input, 20);
+        assert_eq!(rows[4].tokens.input, 80);
+    }
+
+    #[test]
+    fn qoder_recovers_partial_native_input_without_replacing_other_buckets() {
+        let mut file = NamedTempFile::new().unwrap();
+        let jsonl = r#"{"type":"token-stats","promptTokenCount":500}
+{"type":"assistant","message":{"id":"a","model":"m","usage":{"context_usage_ratio":0.5,"output_tokens":30,"cache_read_input_tokens":100,"cache_creation_input_tokens":15}}}
+{"type":"assistant","message":{"id":"b","model":"m","usage":{"context_usage_ratio":0.25,"input_tokens":0,"output_tokens":20,"cache_read_input_tokens":200}}}
+{"type":"assistant","message":{"id":"c","model":"m","usage":{"context_usage_ratio":0.5,"input_tokens":2000}}}"#;
+        writeln!(file, "{jsonl}").unwrap();
+        let rows = parse_qoder_file(file.path());
+        assert_eq!(
+            rows[0].tokens,
+            TokenBreakdown {
+                input: 400,
+                output: 30,
+                cache_read: 100,
+                cache_write: 15,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            rows[1].tokens,
+            TokenBreakdown {
+                input: 800,
+                output: 20,
+                cache_read: 200,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn qoder_structured_fragments_use_native_measurement_once() {
+        let mut file = NamedTempFile::new().unwrap();
+        let jsonl = r#"{"type":"model.response.completed","request_id":"a","data":{"model":"m","output_tokens":19}}
+{"type":"model.response.completed","request_id":"a","data":{"model":"m","context_usage_ratio":0.5,"input_tokens":1000,"cache_read_input_tokens":900}}
+{"type":"model.response.completed","request_id":"b","data":{"model":"m","context_usage_ratio":0.2,"output_tokens":3}}"#;
+        writeln!(file, "{jsonl}").unwrap();
+        let rows = parse_qoder_file(file.path());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].tokens,
+            TokenBreakdown {
+                input: 100,
+                cache_read: 900,
+                output: 19,
+                ..Default::default()
+            }
+        );
+        assert_eq!(rows[1].tokens.input, 400);
+    }
+
+    #[test]
+    fn qoder_separates_provider_and_inline_sidechain_windows() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        for (i, (provider, sidechain, input)) in [
+            ("openai", false, 2000),
+            ("anthropic", false, 3000),
+            ("openai", true, 4000),
+            ("openai", true, 0),
+            ("openai", false, 0),
+            ("anthropic", false, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"assistant","sessionId":"s","isSidechain":sidechain,
+              "message":{"id":i.to_string(),"model":"m","provider":provider,
+              "usage":{"context_usage_ratio":0.5,"input_tokens":input,"output_tokens":1}}})
+            )
+            .unwrap();
+        }
+        let rows = parse_qoder_file(&path);
+        assert_eq!(
+            rows.iter().map(|m| m.tokens.input).collect::<Vec<_>>(),
+            [2000, 3000, 4000, 4000, 2000, 3000]
+        );
+        assert!(rows[3].parent_session_id.is_some());
+        assert!(rows[4].parent_session_id.is_none());
+    }
+
+    #[test]
+    fn qoder_prefers_explicit_prompt_stats_to_ratio() {
+        let mut file = NamedTempFile::new().unwrap();
+        let jsonl = r#"{"type":"token-stats","promptTokenCount":123}
+{"type":"assistant","message":{"id":"a","role":"assistant","model":"m","content":"ok","usage":{"context_usage_ratio":0.5,"input_tokens":0}}}
+{"type":"assistant","message":{"id":"b","role":"assistant","model":"m","content":"ok","usage":{"context_usage_ratio":0.2,"input_tokens":2000}}}"#;
+        writeln!(file, "{jsonl}").unwrap();
+        assert_eq!(parse_qoder_file(file.path())[0].tokens.input, 123);
+    }
 
     #[test]
     fn test_parse_qoder_authoritative_usage_and_fragments() {
@@ -1361,5 +2164,506 @@ mod tests {
         assert_eq!(msgs[0].pricing_model_id.as_deref(), None);
         assert_eq!(msgs[1].model_id.as_ref(), "dfmodel");
         assert_eq!(msgs[1].pricing_model_id.as_deref(), None);
+    }
+
+    #[test]
+    fn test_qoder_migration_ledger_status_and_product_filtering() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("sessionMigration.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE migration_ledger (
+                source_product TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                target_session_id TEXT NOT NULL,
+                target_jsonl_path TEXT NOT NULL,
+                imported_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                emitted_line_count INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .unwrap();
+        // Imported external clients: included
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'r1', 'sess-codex', '/p/sess-codex.jsonl', 1795478400000, 'imported', 4)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('kiroIde', 'r2', 'sess-kiro', '/p/sess-kiro.jsonl', 1795478400, 'imported', 2)",
+            [],
+        )
+        .unwrap();
+        // Crash-after-write partial with populated path + line count: included
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('workbuddy', 'r3', 'sess-partial-ok', '/p/sess-partial-ok.jsonl', 1795478400000, 'partial', 3)",
+            [],
+        )
+        .unwrap();
+        // Empty partial placeholder, rejected, emptyHistory, and Quest (non-external): excluded
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'r4', 'sess-partial-empty', '', 1795478400000, 'partial', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'r5', 'sess-rejected', '/p/sess-rejected.jsonl', 1795478400000, 'rejected', 5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'r6', 'sess-empty', '', 1795478400000, 'emptyHistory', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('quest', 'r7', 'sess-quest', '/p/sess-quest.jsonl', 1795478400000, 'imported', 6)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ledger = QoderMigrationLedger::load(&[db_path]);
+        assert_eq!(
+            ledger.lookup_by_session_id("sess-codex"),
+            Some(&QoderMigrationImport {
+                imported_at_ms: 1_795_478_400_000,
+                emitted_line_count: 4,
+                is_final_imported: true,
+            })
+        );
+        // Seconds timestamp normalized to milliseconds.
+        assert_eq!(
+            ledger
+                .lookup_by_session_id("sess-kiro")
+                .map(|r| r.imported_at_ms),
+            Some(1_795_478_400_000)
+        );
+        assert!(ledger.lookup_by_session_id("sess-partial-ok").is_some());
+        assert!(ledger.lookup_by_session_id("sess-partial-empty").is_none());
+        assert!(ledger.lookup_by_session_id("sess-rejected").is_none());
+        assert!(ledger.lookup_by_session_id("sess-empty").is_none());
+        assert!(ledger.lookup_by_session_id("sess-quest").is_none());
+    }
+
+    #[test]
+    fn test_qoder_imported_prefix_compact_summary_and_usage_boundary() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("sessionMigration.sqlite");
+        let transcript = dir.path().join("renamed-file.jsonl");
+        let imported_at_ms: i64 = 1_795_478_400_000;
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE migration_ledger (
+                source_product TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                target_session_id TEXT NOT NULL,
+                target_jsonl_path TEXT NOT NULL,
+                imported_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                emitted_line_count INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .unwrap();
+        // 5 emitted message lines: compact_boundary (1) + compact user (2) + compact active-leaf (3)
+        // + imported user (4) + imported assistant (5).
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'c1', 'sess-compact', '', ?1, 'imported', 5)",
+            rusqlite::params![imported_at_ms],
+        )
+        .unwrap();
+        drop(conn);
+
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"workspace-directories","sessionId":"sess-compact","directories":["/work/app"]}"#, "\n",
+                r#"{"type":"runtime-config","sessionId":"sess-compact","model":"auto","timestamp":1795082400000}"#, "\n",
+                r#"{"type":"system","subtype":"compact_boundary","uuid":"cb-1","sessionId":"sess-compact","timestamp":"2026-11-20T09:00:00.000Z","content":"Conversation compacted"}"#, "\n",
+                r#"{"type":"user","uuid":"cu-1","parentUuid":"cb-1","sessionId":"sess-compact","isCompactSummary":true,"timestamp":"2026-11-20T09:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"summary"}]}}"#, "\n",
+                r#"{"type":"active-leaf","leafUuid":"cu-1","explicit":false,"compactBoundaryUuid":"cb-1","sessionId":"sess-compact"}"#, "\n",
+                r#"{"type":"user","uuid":"u-imp","sessionId":"sess-compact","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"imported question"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"a-imp","sessionId":"sess-compact","timestamp":"2026-11-20T10:00:05.000Z","message":{"id":"msg_imp","role":"assistant","model":"gpt-5.3-codex","content":[{"type":"text","text":"imported answer"}]}}"#, "\n",
+                r#"{"type":"active-leaf","leafUuid":"a-imp","explicit":false,"sessionId":"sess-compact"}"#, "\n",
+                // Native Qoder turn appended after import with scrubbed zero-usage object (still has `usage` field)
+                r#"{"type":"user","uuid":"u-nat","sessionId":"sess-compact","timestamp":"2026-11-25T10:00:00.000Z","message":{"role":"user","content":"native question"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"a-nat","sessionId":"sess-compact","timestamp":"2026-11-25T10:00:02.000Z","message":{"id":"msg_nat","role":"assistant","model":"auto","content":[{"type":"text","text":"native reply"}],"usage":{"input_tokens":0,"output_tokens":0,"credits":0.2,"billable":true}}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let ledger = QoderMigrationLedger::load(&[db_path]);
+        let msgs = parse_qoder_file_with_migration_ledger(&transcript, &ledger);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_nat"));
+        // Imported assistant model ("gpt-5.3-codex") must not bleed into native "auto" turn.
+        assert_eq!(msgs[0].model_id.as_ref(), "auto");
+        assert_eq!(msgs[0].provider_id.as_ref(), "qoder");
+        assert_eq!(msgs[0].duration_ms, Some(2000));
+    }
+
+    #[test]
+    fn test_qoder_migration_edge_cases_null_usage_status_schema_fragments_subagent_and_paths() {
+        let dir = TempDir::new().unwrap();
+        let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+        // 1. Ledger with `status` column but WITHOUT `emitted_line_count` must honor `status='rejected'`.
+        let status_only_db = dir.path().join("status-only.sqlite");
+        let conn = rusqlite::Connection::open(&status_only_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE migration_ledger (
+                source_product TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                target_session_id TEXT NOT NULL,
+                target_jsonl_path TEXT NOT NULL,
+                imported_at INTEGER NOT NULL,
+                status TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'rej', 'sess-rej', '', ?1, 'rejected')",
+            rusqlite::params![imported_at_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'ok', 'sess-ok', '', ?1, 'imported')",
+            rusqlite::params![imported_at_ms],
+        )
+        .unwrap();
+        drop(conn);
+
+        let status_ledger = QoderMigrationLedger::load(&[status_only_db]);
+        assert!(status_ledger.is_complete());
+        assert!(status_ledger.lookup_by_session_id("sess-rej").is_none());
+        assert!(status_ledger.lookup_by_session_id("sess-ok").is_some());
+
+        // 2. Imported prefix with `"usage": null` AND multi-fragment assistant where fragment 2
+        // lacks a timestamp must stay suppressed without prematurely exiting the prefix.
+        let frag_path = dir.path().join("sess-ok.jsonl");
+        std::fs::write(
+            &frag_path,
+            concat!(
+                r#"{"type":"user","uuid":"u1","sessionId":"sess-ok","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"historical prompt"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"a1-0","sessionId":"sess-ok","timestamp":"2026-11-20T10:00:01.000Z","message":{"id":"msg_frag","role":"assistant","model":"auto","usage":null,"content":[{"type":"thinking","thinking":"step 1"}]}}"#, "\n",
+                r#"{"type":"assistant","uuid":"a1-1","sessionId":"sess-ok","message":{"id":"msg_frag","role":"assistant","model":"auto","usage":null,"content":[{"type":"text","text":"step 2 no ts"}]}}"#, "\n",
+                r#"{"type":"assistant","uuid":"a2","sessionId":"sess-ok","timestamp":"2026-11-20T10:00:02.000Z","message":{"id":"msg_hist_2","role":"assistant","model":"auto","content":[{"type":"text","text":"historical 2"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"u-nat","sessionId":"sess-ok","timestamp":"2026-11-25T10:00:00.000Z","message":{"role":"user","content":"native follow-up"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"a-nat","sessionId":"sess-ok","timestamp":"2026-11-25T10:00:03.000Z","message":{"id":"msg_nat","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"native reply"}],"usage":{"input_tokens":50,"output_tokens":10}}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let frag_msgs = parse_qoder_file_with_migration_ledger(&frag_path, &status_ledger);
+        assert_eq!(frag_msgs.len(), 1);
+        assert_eq!(frag_msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_nat"));
+
+        // 3. Root-level `agent-*.jsonl` subagent (outside `subagents/` dir) carrying parent's
+        // imported `sessionId` and no usage must NOT be swallowed by parent's ledger entry.
+        let root_agent = dir.path().join("agent-helper.jsonl");
+        std::fs::write(
+            &root_agent,
+            concat!(
+                r#"{"type":"user","uuid":"su1","sessionId":"sess-ok","isSidechain":true,"agentId":"helper","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"check"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"sa1","sessionId":"sess-ok","isSidechain":true,"agentId":"helper","timestamp":"2026-11-20T10:00:02.000Z","message":{"id":"msg_sub","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"done"}]}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let sub_msgs = parse_qoder_file_with_migration_ledger(&root_agent, &status_ledger);
+        assert_eq!(sub_msgs.len(), 1);
+        assert_eq!(sub_msgs[0].session_id.as_ref(), "sess-ok:agent:helper");
+
+        // 4. Non-`agent-*` sidechain file whose header carries the parent's imported `sessionId`
+        // (matching only via session-ID fallback) must cancel that fallback once row-level
+        // `isSidechain` metadata appears.
+        let header_sidechain = dir.path().join("helper-sidechain.jsonl");
+        std::fs::write(
+            &header_sidechain,
+            concat!(
+                r#"{"type":"workspace-directories","sessionId":"sess-ok","directories":["/work/app"]}"#, "\n",
+                r#"{"type":"user","uuid":"hsu1","sessionId":"sess-ok","isSidechain":true,"agentId":"reviewer","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"review"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"hsa1","sessionId":"sess-ok","isSidechain":true,"agentId":"reviewer","timestamp":"2026-11-20T10:00:02.000Z","message":{"id":"msg_hs","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"looks good"}]}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let header_sub_msgs =
+            parse_qoder_file_with_migration_ledger(&header_sidechain, &status_ledger);
+        assert_eq!(header_sub_msgs.len(), 1);
+        assert_eq!(
+            header_sub_msgs[0].session_id.as_ref(),
+            "sess-ok:agent:reviewer"
+        );
+
+        // 5. Usage-triggered early prefix exit (within emitted_line_count AND before imported_at):
+        // `message.usage: null` paired with top-level non-null `usage` exits the imported prefix
+        // on its own without requiring a preceding native user turn.
+        let mut usage_exit_ledger = QoderMigrationLedger::default();
+        usage_exit_ledger.record_row(
+            Some("codex"),
+            Some("sess-usage-exit"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            10,
+        );
+        let usage_exit_path = dir.path().join("sess-usage-exit.jsonl");
+        std::fs::write(
+            &usage_exit_path,
+            concat!(
+                r#"{"type":"user","uuid":"ue-u1","sessionId":"sess-usage-exit","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"imported prompt"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ue-a1","sessionId":"sess-usage-exit","timestamp":"2026-11-20T10:00:01.000Z","message":{"id":"msg_ue_imp","role":"assistant","model":"auto","content":[{"type":"text","text":"imported"}]}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ue-a2","sessionId":"sess-usage-exit","timestamp":"2026-11-20T10:00:02.000Z","usage":{"input_tokens":80,"output_tokens":20},"message":{"id":"msg_ue_top","role":"assistant","model":"qwen3.8-max","usage":null,"content":[{"type":"text","text":"top-level usage exits prefix"}]}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ue-a3","sessionId":"sess-usage-exit","timestamp":"2026-11-20T10:00:03.000Z","message":{"id":"msg_ue_after","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"native after exit"}]}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let usage_exit_msgs =
+            parse_qoder_file_with_migration_ledger(&usage_exit_path, &usage_exit_ledger);
+        assert_eq!(usage_exit_msgs.len(), 2);
+        assert_eq!(
+            usage_exit_msgs[0].dedup_key.as_deref(),
+            Some("qoder:msg:msg_ue_top")
+        );
+        assert_eq!(usage_exit_msgs[0].tokens.input, 80);
+        assert_eq!(
+            usage_exit_msgs[1].dedup_key.as_deref(),
+            Some("qoder:msg:msg_ue_after")
+        );
+
+        // 6. Positive emitted_line_count acts as an exact boundary: a native missing-usage turn
+        // appended after emitted_line_count is counted even if its timestamp precedes imported_at.
+        let mut exact_count_ledger = QoderMigrationLedger::default();
+        exact_count_ledger.record_row(
+            Some("codex"),
+            Some("sess-exact-count"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            2,
+        );
+        let exact_count_path = dir.path().join("sess-exact-count.jsonl");
+        std::fs::write(
+            &exact_count_path,
+            concat!(
+                r#"{"type":"user","uuid":"ec-u1","sessionId":"sess-exact-count","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"imported"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ec-a1","sessionId":"sess-exact-count","timestamp":"2026-11-20T10:00:01.000Z","message":{"id":"msg_ec_imp","role":"assistant","model":"auto","content":[{"type":"text","text":"imported"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"ec-u2","sessionId":"sess-exact-count","timestamp":"2026-11-24T23:59:00.000Z","message":{"role":"user","content":"native after count despite clock skew"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ec-a2","sessionId":"sess-exact-count","timestamp":"2026-11-24T23:59:05.000Z","message":{"id":"msg_ec_nat","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"native reply"}]}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let exact_count_msgs =
+            parse_qoder_file_with_migration_ledger(&exact_count_path, &exact_count_ledger);
+        assert_eq!(exact_count_msgs.len(), 1);
+        assert_eq!(
+            exact_count_msgs[0].dedup_key.as_deref(),
+            Some("qoder:msg:msg_ec_nat")
+        );
+
+        // 7. Direct path-normalization check: Windows `\\?\` prefix + backslashes match
+        // without relying on `target_session_id`.
+        let mut path_ledger = QoderMigrationLedger::default();
+        path_ledger.record_row(
+            Some("codex"),
+            Some("unrelated-ledger-sid"),
+            Some(r"\\?\C:\Users\alice\.qoder\projects\demo\file.jsonl"),
+            imported_at_ms,
+            Some("imported"),
+            2,
+        );
+        assert_eq!(
+            normalize_migration_path_key(r"\\?\C:\Users\alice\.qoder\projects\demo\file.jsonl"),
+            normalize_migration_path_key("C:/Users/alice/.qoder/projects/demo/file.jsonl")
+        );
+        assert!(path_ledger
+            .lookup_for_path(
+                Path::new("C:/Users/alice/.qoder/projects/demo/file.jsonl"),
+                "unrelated-stem",
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn test_qoder_imported_prefix_all_zero_usage_does_not_exit_prefix() {
+        // A scrubbed all-zero usage object (the shape Qoder's own emitter
+        // writes for un-metered turns) carries no real usage. It must not
+        // exit the imported prefix, or the row itself and every row after it
+        // would be estimated from the accumulated imported content chars.
+        let dir = TempDir::new().unwrap();
+        let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+        let mut ledger = QoderMigrationLedger::default();
+        ledger.record_row(
+            Some("codex"),
+            Some("sess-zero-usage"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            4,
+        );
+
+        let path = dir.path().join("sess-zero-usage.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","uuid":"zu1","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"imported prompt"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"za1","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:01.000Z","message":{"id":"msg_z_imp1","role":"assistant","model":"auto","content":[{"type":"text","text":"imported 1"}]}}"#, "\n",
+                r#"{"type":"assistant","uuid":"za2","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:02.000Z","message":{"id":"msg_z_imp2","role":"assistant","model":"auto","content":[{"type":"text","text":"scrubbed mid-prefix"}],"usage":{"input_tokens":0,"output_tokens":0,"credits":1.25,"billable":true}}}"#, "\n",
+                r#"{"type":"assistant","uuid":"za3","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:03.000Z","message":{"id":"msg_z_imp3","role":"assistant","model":"auto","content":[{"type":"text","text":"imported after scrubbed"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"zn1","sessionId":"sess-zero-usage","timestamp":"2026-11-25T10:00:00.000Z","message":{"role":"user","content":"native question"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"zn2","sessionId":"sess-zero-usage","timestamp":"2026-11-25T10:00:02.000Z","message":{"id":"msg_z_nat","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"native reply"}],"usage":{"input_tokens":30,"output_tokens":5}}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_qoder_file_with_migration_ledger(&path, &ledger);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "only the native turn may be counted: {msgs:?}"
+        );
+        assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_z_nat"));
+        assert_eq!(msgs[0].tokens.input, 30);
+        assert_eq!(msgs[0].tokens.output, 5);
+    }
+
+    #[test]
+    fn test_qoder_imported_prefix_missing_timestamp_fails_closed() {
+        // A count-less ledger has only the imported_at boundary. A row without
+        // a timestamp proves nothing either way; while the ledger names this
+        // file as an import, an unknown row must stay suppressed instead of
+        // exiting the prefix and estimating the rest of the imported history.
+        let dir = TempDir::new().unwrap();
+        let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+        let mut ledger = QoderMigrationLedger::default();
+        ledger.record_row(
+            Some("codex"),
+            Some("sess-missing-ts"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            0,
+        );
+
+        let path = dir.path().join("sess-missing-ts.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","uuid":"mu1","sessionId":"sess-missing-ts","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"imported prompt"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ma1","sessionId":"sess-missing-ts","message":{"id":"msg_m_imp1","role":"assistant","model":"auto","content":[{"type":"text","text":"imported, no timestamp"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"mu2","sessionId":"sess-missing-ts","timestamp":"2026-11-21T10:00:00.000Z","message":{"role":"user","content":"more imported history"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ma2","sessionId":"sess-missing-ts","timestamp":"2026-11-22T10:00:00.000Z","message":{"id":"msg_m_imp2","role":"assistant","model":"auto","content":[{"type":"text","text":"imported tail"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"mn1","sessionId":"sess-missing-ts","timestamp":"2026-11-26T10:00:00.000Z","message":{"role":"user","content":"native question"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"mn2","sessionId":"sess-missing-ts","timestamp":"2026-11-26T10:00:02.000Z","message":{"id":"msg_m_nat","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"native reply"}],"usage":{"input_tokens":70,"output_tokens":9}}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_qoder_file_with_migration_ledger(&path, &ledger);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "only the native turn may be counted: {msgs:?}"
+        );
+        assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_m_nat"));
+        assert_eq!(msgs[0].tokens.input, 70);
+        assert_eq!(msgs[0].tokens.output, 9);
+    }
+
+    #[test]
+    fn test_qoder_unsupported_migration_ledger_schema_is_incomplete() {
+        // A ledger whose table exists but lacks a required column (a renamed
+        // or restructured schema from another Qoder build) cannot be
+        // interpreted. Its provenance rows are unknown, so estimates made
+        // while it is unreadable must not be cached: fail closed, like an
+        // unreadable or partially scanned database.
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("renamed-schema.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE migration_ledger (
+                source_product TEXT NOT NULL,
+                target_session TEXT NOT NULL,
+                target_jsonl_path TEXT NOT NULL,
+                imported_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'sess-renamed', '/p/sess-renamed.jsonl', 1795564800000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ledger = QoderMigrationLedger::load(&[db_path]);
+        assert!(
+            !ledger.is_complete(),
+            "an unsupported schema must not count as verified provenance"
+        );
+        assert!(ledger.lookup_by_session_id("sess-renamed").is_none());
+    }
+
+    #[test]
+    fn test_qoder_imported_history_stays_in_native_estimate_baseline() {
+        // The estimator models each usage-less turn's real model input as the
+        // transcript so far. An imported conversation is genuinely part of the
+        // context a native continuation call carries (it is in the transcript
+        // Qoder sends), so the imported characters stay in the baseline.
+        // Imported rows themselves emit nothing, so the history is not double
+        // counted; excluding it would understate the native turn's input.
+        let dir = TempDir::new().unwrap();
+        let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+        let mut ledger = QoderMigrationLedger::default();
+        ledger.record_row(
+            Some("codex"),
+            Some("sess-baseline"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            2,
+        );
+
+        let big_prompt = "x".repeat(4000); // ~1000 estimated input tokens
+        let path = dir.path().join("sess-baseline.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                concat!(
+                    r#"{{"type":"user","uuid":"bu1","sessionId":"sess-baseline","timestamp":"2026-11-20T10:00:00.000Z","message":{{"role":"user","content":"{big_prompt}"}}}}"#, "\n",
+                    r#"{{"type":"assistant","uuid":"ba1","sessionId":"sess-baseline","timestamp":"2026-11-20T10:00:02.000Z","message":{{"id":"msg_b_imp","role":"assistant","model":"auto","content":[{{"type":"text","text":"imported answer"}}]}}}}"#, "\n",
+                    r#"{{"type":"user","uuid":"bn1","sessionId":"sess-baseline","businessModelKey":"qwen3.8-max","timestamp":"2026-11-25T10:00:00.000Z","message":{{"role":"user","content":"continue natively"}}}}"#, "\n",
+                    r#"{{"type":"assistant","uuid":"bn2","sessionId":"sess-baseline","timestamp":"2026-11-25T10:00:03.000Z","message":{{"id":"msg_b_nat","role":"assistant","model":"auto","content":[{{"type":"text","text":"native reply"}}]}}}}"#, "\n"
+                ),
+                big_prompt = big_prompt,
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_qoder_file_with_migration_ledger(&path, &ledger);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "only the native turn may be counted: {msgs:?}"
+        );
+        assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_b_nat"));
+        // The usage-less native turn is estimated, and its estimate includes
+        // the imported context it really carried.
+        assert_eq!(msgs[0].cost_source, CostSource::Estimated);
+        assert!(
+            msgs[0].tokens.input >= 1000,
+            "native estimate must include the imported context it carried: {}",
+            msgs[0].tokens.input
+        );
     }
 }

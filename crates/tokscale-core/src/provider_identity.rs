@@ -383,6 +383,10 @@ fn inferred_provider_from_model_inner(
     {
         return Some("zai");
     }
+    // Nodecode - `nodecode-cyber-v1`, `nodecode-decide-v1`, etc.
+    if contains_versioned_family(&lower, "nodecode") {
+        return Some("nodecode");
+    }
 
     None
 }
@@ -892,5 +896,35 @@ mod tests {
             "some-router/deepseek-ai",
             "deepseek-ai"
         ));
+    }
+
+    #[test]
+    fn nodecode_models_infer_nodecode_provider_without_false_positives() {
+        for model in [
+            "nodecode-cyber-v1",
+            "NODECODE-CYBER-V1",
+            "nodecode-decide-v1",
+            "nodecode/nodecode-cyber-v1",
+        ] {
+            assert_eq!(
+                inferred_provider_from_model(model),
+                Some("nodecode"),
+                "{model}"
+            );
+            assert_eq!(
+                inferred_provider_from_model_delimited(model),
+                Some("nodecode"),
+                "{model}"
+            );
+        }
+
+        for model in ["prenodecoded", "nodecoder", "mynodecodeapp"] {
+            assert_eq!(inferred_provider_from_model(model), None, "{model}");
+            assert_eq!(
+                inferred_provider_from_model_delimited(model),
+                None,
+                "{model}"
+            );
+        }
     }
 }

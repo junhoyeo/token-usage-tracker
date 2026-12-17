@@ -45,6 +45,9 @@ export async function POST(request: Request) {
         id: result.user.id,
         username: result.user.username,
         displayName: result.user.displayName,
+        ...(typeof result.user.displayNameCustom === "boolean"
+          ? { displayNameCustom: result.user.displayNameCustom }
+          : {}),
         avatarUrl: result.user.avatarUrl,
         email: result.user.email,
       },

@@ -25,6 +25,7 @@ vi.mock("@/lib/db", async () => {
     // recentIdle: every use is older than the 7-day window. Window queries bind
     // their start date first, and only "all" starts at the first date with data.
     const idle = state.recentIdle && params[0] !== "2026-10-01";
+    if (text.includes("WHERE hidden_usage IS NOT NULL")) return []; // nobody hides anything here
     if (text.includes("SELECT revision::text")) {
       if (state.revisionError) throw new Error('relation "explore_cache_revision" does not exist');
       return state.revisionAvailable ? [{ revision: String(state.revision) }] : [];
@@ -260,7 +261,7 @@ describe("actual Next analytics cache", () => {
     expect(writes.length).toBeGreaterThan(10);
     expect(Math.max(...writes)).toBeLessThan(350000);
     expect(warn.mock.calls.flat().join(" ")).not.toContain("items over 2MB");
-    expect(dataQueries()).toHaveLength(4); // catalog, bounds, facts, user totals
+    expect(dataQueries()).toHaveLength(6); // catalog, bounds, facts, user totals, and a hide-list read for catalog and facts
     state.queries = [];
     const warmStart = elapsedNow();
     expect(await render(() => getPeriodRollup("all"))).toEqual(cold);
@@ -365,8 +366,8 @@ describe("actual Next analytics cache", () => {
     await render(() => getPeriodRollup("7d"));
     state.queries = [];
     expect(await render(() => getModelDetailCached("gpt-5.5", "7d"))).not.toBeNull();
-    expect(dataQueries()).toHaveLength(1);
-    expect(dataQueries()[0]).toContain("WITH cells AS MATERIALIZED");
+    expect(dataQueries()).toHaveLength(2); // the hide lists, then the detail scan
+    expect(dataQueries()[1]).toContain("WITH cells AS MATERIALIZED");
     state.queries = [];
     for (const key of ["missing-a", "missing-b"]) {
       expect(await render(() => getModelDetailCached(key, "30d"))).toBeNull();
@@ -409,11 +410,11 @@ describe("actual Next analytics cache", () => {
     const { getModelUsageCounts } = await import("@/lib/explore/db");
     const first = await render(() => getModelUsageCounts());
     expect(first.counts).toEqual({ "gpt-5.5": 2 });
-    expect(dataQueries()).toHaveLength(2);
-    expect(dataQueries()[1]).toContain("SELECT DISTINCT");
+    expect(dataQueries()).toHaveLength(3); // bounds, the hide lists, the counts
+    expect(dataQueries()[2]).toContain("SELECT DISTINCT");
     expect(dataQueries().join(" ")).not.toContain("AS first_seen");
     await render(() => getModelUsageCounts());
-    expect(dataQueries()).toHaveLength(2);
+    expect(dataQueries()).toHaveLength(3);
   });
 
   it.each(["hide", "show", "account", "submissions"])("immediately removes stale analytics after %s", async (action) => {

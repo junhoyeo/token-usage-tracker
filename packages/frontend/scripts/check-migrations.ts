@@ -240,6 +240,7 @@ try {
         (table_name = 'submissions' AND column_name IN ('reasoning_tokens', 'schema_version', 'submit_count'))
         OR (table_name = 'daily_breakdown' AND column_name IN ('submitted_device_id', 'active_time_ms'))
         OR (table_name = 'groups' AND column_name IN ('time_zone', 'week_starts_on'))
+        OR (table_name = 'users' AND column_name = 'display_name_custom')
       )
   `;
   const columns = new Map(
@@ -261,6 +262,11 @@ try {
   expect(
     "submitted_device_id is required",
     columns.get("daily_breakdown.submitted_device_id")?.is_nullable === "NO"
+  );
+  expect(
+    "users.display_name_custom defaults to false",
+    columns.get("users.display_name_custom")?.is_nullable === "NO" &&
+      columns.get("users.display_name_custom")?.column_default === "false"
   );
   expect(
     "time and schema columns are present",

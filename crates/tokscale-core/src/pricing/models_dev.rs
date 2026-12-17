@@ -111,8 +111,8 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
     }
 
     let client = fetch::pricing_client()?;
-    let response = fetch::get_with_retry(&client, url, "models.dev").await?;
-    let content = response.text().await.map_err(|error| error.to_string())?;
+    let body = fetch::get_with_retry(&client, url, "models.dev").await?;
+    let content = String::from_utf8_lossy(&body);
     let data = parse_dataset(&content)
         .map_err(|error| format!("models.dev JSON parse failed: {error}"))?;
     if data.is_empty() {
@@ -120,11 +120,11 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
     }
     if use_disk_cache {
         if let Err(e) = cache::save_cache(CACHE_FILENAME, &data) {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "[tokscale] Warning: Failed to cache models.dev pricing at {}: {}",
                 cache::get_cache_path(CACHE_FILENAME).display(),
                 e
-            );
+            ));
         }
     }
     Ok(data)
@@ -254,6 +254,35 @@ mod tests {
         });
 
         url
+    }
+
+    #[tokio::test]
+    async fn malformed_utf8_keeps_models_dev_response_lossily_decoded() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept models.dev request");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let mut body = br#"{"test-provider":{"models":{"bad-"#.to_vec();
+            body.push(0xff);
+            body.extend_from_slice(br#"model":{"cost":{"input":1,"output":2}}}}}"#);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+
+        let data = fetch_inner(&url, false)
+            .await
+            .expect("invalid UTF-8 must retain its replacement characters");
+        assert_eq!(data.len(), 1);
+        assert_eq!(
+            data.values().next().unwrap().input_cost_per_token,
+            Some(1e-6)
+        );
     }
 
     #[test]

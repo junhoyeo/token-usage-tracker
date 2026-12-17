@@ -13,6 +13,7 @@ mod keymap;
 pub(crate) mod privacy;
 pub mod remote;
 pub mod settings;
+mod stats;
 mod themes;
 pub(crate) mod ui;
 
@@ -39,7 +40,7 @@ use std::panic;
 
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture},
     execute,
     terminal::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
@@ -360,6 +361,7 @@ pub fn run(
         restore_terminal_best_effort();
         return Err(error.into());
     }
+    let _ = execute!(stdout, EnableFocusChange);
 
     // From here on the TUI owns raw mode and the alternate screen for its
     // whole run. Background diagnostics (e.g. cache save warnings) must not
@@ -465,6 +467,7 @@ fn restore_terminal_best_effort() {
         io::stdout(),
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableFocusChange,
         SetTitle("")
     );
     let _ = disable_raw_mode();
@@ -479,6 +482,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
         terminal.backend_mut(),
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableFocusChange,
         SetTitle("")
     );
     let _ = terminal.show_cursor();
@@ -503,8 +507,15 @@ fn run_loop_with_background(
             let _ = execute!(
                 terminal.backend_mut(),
                 EnterAlternateScreen,
-                EnableMouseCapture
+                EnableMouseCapture,
+                EnableFocusChange
             );
+            app.needs_redraw = false;
+            let _ = terminal.clear();
+        }
+
+        if app.needs_redraw {
+            app.needs_redraw = false;
             let _ = terminal.clear();
         }
 
@@ -562,6 +573,10 @@ fn run_loop_with_background(
             }
             Event::Resize(w, h) => {
                 app.handle_resize(w, h);
+                app.needs_redraw = true;
+            }
+            Event::FocusGained => {
+                app.needs_redraw = true;
             }
         }
 

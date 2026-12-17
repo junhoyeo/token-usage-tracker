@@ -39,6 +39,7 @@ export interface SyncedUserRecord {
   githubId: number;
   username: string;
   displayName: string | null;
+  displayNameCustom?: boolean;
   avatarUrl: string | null;
   email: string | null;
 }
@@ -352,6 +353,7 @@ async function persistGitHubUserProfileAttempt(
     githubId: users.githubId,
     username: users.username,
     displayName: users.displayName,
+    displayNameCustom: users.displayNameCustom,
     avatarUrl: users.avatarUrl,
     email: users.email,
   };
@@ -427,10 +429,18 @@ async function persistGitHubUserProfileAttempt(
       return identityRowsChanged;
     }
 
-    let pendingSwap: { userId: string; profile: PublicGitHubProfile } | null = null;
+    let pendingSwap: {
+      userId: string;
+      displayNameCustom: boolean;
+      profile: PublicGitHubProfile;
+    } | null = null;
 
     if (observedHolder && releasedProfile) {
       const conflict = observedHolder;
+      const lockedConflict = lockedRows.find((row) => row.id === conflict.id);
+      const conflictDisplayNameCustom = Boolean(
+        lockedConflict?.displayNameCustom,
+      );
       invalidatedUsernames.add(conflict.username);
       invalidatedUserIds.add(conflict.id);
       publicProfileChanged = true;
@@ -446,7 +456,9 @@ async function persistGitHubUserProfileAttempt(
           .update(users)
           .set({
             username: releasedProfile.login,
-            displayName: releasedProfile.name,
+            ...(conflictDisplayNameCustom
+              ? {}
+              : { displayName: releasedProfile.name }),
             avatarUrl: releasedProfile.avatar_url,
             updatedAt: now,
           })
@@ -463,7 +475,11 @@ async function persistGitHubUserProfileAttempt(
       } else {
         // For a two-way swap, park this holder until its new handle is free.
         if (existingUser?.id === desiredTaken[0].id) {
-          pendingSwap = { userId: conflict.id, profile: releasedProfile };
+          pendingSwap = {
+            userId: conflict.id,
+            displayNameCustom: conflictDisplayNameCustom,
+            profile: releasedProfile,
+          };
         }
 
         const fallbackUsername = await buildReleasedFallbackUsername(
@@ -499,12 +515,16 @@ async function persistGitHubUserProfileAttempt(
     if (existingUser) {
       previousUsername = existingUser.username;
       usernameChanged = existingUser.username !== input.login;
+      const existingDisplayNameCustom = Boolean(existingUser.displayNameCustom);
+      const nextDisplayName = existingDisplayNameCustom
+        ? existingUser.displayName
+        : input.displayName;
       const nextEmail =
         input.email !== undefined ? input.email : existingUser.email;
 
       if (
         existingUser.username !== input.login ||
-        existingUser.displayName !== input.displayName ||
+        existingUser.displayName !== nextDisplayName ||
         existingUser.avatarUrl !== input.avatarUrl
       ) {
         publicProfileChanged = true;
@@ -517,7 +537,7 @@ async function persistGitHubUserProfileAttempt(
         .update(users)
         .set({
           username: input.login,
-          displayName: input.displayName,
+          displayName: nextDisplayName,
           avatarUrl: input.avatarUrl,
           ...(input.email !== undefined ? { email: input.email } : {}),
           updatedAt: now,
@@ -557,7 +577,8 @@ async function persistGitHubUserProfileAttempt(
         id: existingUser.id,
         githubId: input.githubId,
         username: input.login,
-        displayName: input.displayName,
+        displayName: nextDisplayName,
+        displayNameCustom: existingDisplayNameCustom,
         avatarUrl: input.avatarUrl,
         email: nextEmail,
       };
@@ -583,6 +604,7 @@ async function persistGitHubUserProfileAttempt(
         githubId: input.githubId,
         username: input.login,
         displayName: input.displayName,
+        displayNameCustom: false,
         avatarUrl: input.avatarUrl,
         email: input.email ?? null,
       };
@@ -593,7 +615,9 @@ async function persistGitHubUserProfileAttempt(
         .update(users)
         .set({
           username: pendingSwap.profile.login,
-          displayName: pendingSwap.profile.name,
+          ...(pendingSwap.displayNameCustom
+            ? {}
+            : { displayName: pendingSwap.profile.name }),
           avatarUrl: pendingSwap.profile.avatar_url,
           updatedAt: now,
         })

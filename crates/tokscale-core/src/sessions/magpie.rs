@@ -40,6 +40,9 @@ fn codex_response_id(message: &UnifiedMessage) -> Option<&str> {
     {
         return None;
     }
+    if let Some(id) = message.codex_response_id.as_deref() {
+        return Some(id);
+    }
     let key = message
         .dedup_key
         .as_deref()?
@@ -85,17 +88,15 @@ where
 {
     let mut wanted = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
-        if already_attributed.contains(&index) {
-            continue;
-        }
+        // A claimed row still makes a second use of the same ID ambiguous.
         if let Some(id) = extract_response_id(message) {
             wanted
                 .entry(id.to_string())
                 .and_modify(|slot| *slot = None)
-                .or_insert(Some(index));
+                .or_insert_with(|| (!already_attributed.contains(&index)).then_some(index));
         }
     }
-    if wanted.is_empty() {
+    if wanted.values().all(Option::is_none) {
         return 0;
     }
 
@@ -157,6 +158,8 @@ where
             .and_then(|n| n.checked_add(message.tokens.cache_write));
         let recorded_output = message.tokens.output.checked_add(message.tokens.reasoning);
         if row.agent.as_deref() != Some(agent)
+            || (message.codex_response_id.is_some()
+                && row.req.as_deref().is_none_or(|req| req.trim().is_empty()))
             || !row
                 .status
                 .is_some_and(|status| (200..300).contains(&status))
@@ -290,6 +293,36 @@ mod tests {
         assert_eq!(codex_response_id(&message), None);
         message.dedup_key = Some("codex:usage-record:session:resp-123".into());
         assert_eq!(codex_response_id(&message), Some("resp-123"));
+    }
+
+    #[test]
+    fn codex_duplicate_response_stays_ambiguous_when_opencodex_claims_one_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let path = ledger_path(home.path().to_str().unwrap(), false);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, r#"{"agent":"codex","response_id":"id","provider":"openai","req":"group/auto","served":"gpt-fixture","in":100,"out":20,"status":200}"#).unwrap();
+        let mut row = UnifiedMessage::new(
+            "codex",
+            "group/auto",
+            "openai",
+            "session",
+            1,
+            TokenBreakdown {
+                input: 100,
+                output: 20,
+                ..Default::default()
+            },
+            0.0,
+        );
+        row.codex_response_id = Some("id".into());
+        for claims in [HashSet::new(), HashSet::from([0]), HashSet::from([1])] {
+            let mut rows = vec![row.clone(), row.clone()];
+            assert_eq!(
+                attribute_codex_responses(home.path().to_str().unwrap(), false, &mut rows, &claims),
+                0
+            );
+            assert!(rows.iter().all(|row| row.model_id == "group/auto"));
+        }
     }
 
     #[test]

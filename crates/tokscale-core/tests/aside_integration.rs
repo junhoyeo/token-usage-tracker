@@ -748,3 +748,262 @@ fn aside_discovery_refuses_symlinked_transcripts() {
         "a symlinked transcript must not be discovered"
     );
 }
+
+fn create_bayside_db(home: &std::path::Path, account: &str) -> rusqlite::Connection {
+    let account_dir = home.join(".aside/u").join(account);
+    std::fs::create_dir_all(&account_dir).unwrap();
+    let conn = rusqlite::Connection::open(account_dir.join("bayside.sqlite")).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE bayside_events (
+           session TEXT NOT NULL,
+           seq INTEGER NOT NULL,
+           epoch INTEGER NOT NULL,
+           at INTEGER NOT NULL,
+           kind TEXT NOT NULL,
+           body TEXT NOT NULL,
+           PRIMARY KEY (session, seq)
+         ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    conn
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn aside_parses_bayside_sqlite_and_deduplicates_against_messages_jsonl() {
+    use tokscale_core::parse_local_unified_messages_with_pricing;
+    use tokscale_core::sessions::CostSource;
+
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _env = common::EnvGuard::set(&[
+        ("TOKSCALE_CONFIG_DIR", cache.path().as_os_str()),
+        ("XDG_CACHE_HOME", cache.path().as_os_str()),
+    ]);
+    let conn = create_bayside_db(home.path(), "0");
+    // Disable automatic WAL checkpointing so subsequent inserts stay in `-wal`
+    // and exercise SQLite WAL cache invalidation.
+    conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    let insert = |session: &str, seq: i64, at: i64, kind: &str, body: serde_json::Value| {
+        conn.execute(
+            "INSERT INTO bayside_events (session, seq, epoch, at, kind, body)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5)",
+            rusqlite::params![session, seq, at, kind, body.to_string()],
+        )
+        .unwrap();
+    };
+
+    // Migrated assistant message in bayside.sqlite
+    insert(
+        "sessMigrated",
+        1,
+        1_795_671_565_583,
+        "message",
+        serde_json::json!({
+            "kind": "message",
+            "turnId": "t1",
+            "message": {
+                "role": "assistant",
+                "model": "gpt-6.1-terra",
+                "provider": "openai-codex",
+                "responseId": "resp_migrated",
+                "timestamp": 1_795_671_565_583_i64,
+                "usage": {
+                    "input": 12640,
+                    "output": 86,
+                    "cacheRead": 500,
+                    "cacheWrite": 100,
+                    "cacheWrite1h": 40,
+                    "reasoning": 10,
+                    "cost": { "total": 0.01307 }
+                }
+            }
+        }),
+    );
+    // Response present in both bayside.sqlite and legacy messages.jsonl
+    insert(
+        "sessShared",
+        1,
+        1_795_671_566_000,
+        "message",
+        serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "model": "gpt-6-luna",
+                "provider": "openai-codex",
+                "responseId": "resp_shared",
+                "timestamp": 1_795_671_566_000_i64,
+                "usage": { "input": 100, "output": 20, "cost": { "total": 0.001 } }
+            }
+        }),
+    );
+    // Zero-token cancelled row, toolResult row, and non-message event (all skipped)
+    insert(
+        "sessMigrated",
+        2,
+        1_795_671_567_000,
+        "message",
+        serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "model": "gpt-6.1-sol",
+                "provider": "openai-codex",
+                "usage": { "input": 0, "output": 0, "cost": { "total": 0 } }
+            }
+        }),
+    );
+    insert(
+        "sessMigrated",
+        3,
+        1_795_671_568_000,
+        "message",
+        serde_json::json!({ "message": { "role": "toolResult", "usage": { "input": 999 } } }),
+    );
+    insert(
+        "sessMigrated",
+        4,
+        1_795_671_569_000,
+        "turnEnd",
+        serde_json::json!({ "message": { "role": "assistant", "usage": { "input": 999 } } }),
+    );
+
+    // Legacy messages.jsonl containing the shared response plus a legacy-only response
+    let jsonl_rows = [
+        serde_json::json!({
+            "role": "assistant",
+            "model": "gpt-6-luna",
+            "provider": "openai-codex",
+            "responseId": "resp_shared",
+            "timestamp": 1_795_671_566_000_i64,
+            "usage": { "input": 100, "output": 20, "cost": { "total": 0.001 } }
+        }),
+        serde_json::json!({
+            "role": "assistant",
+            "model": "gpt-5.6-luna",
+            "provider": "openai-codex",
+            "responseId": "resp_legacy",
+            "timestamp": 1_795_671_560_000_i64,
+            "usage": { "input": 50, "output": 5, "cost": { "total": 0.0005 } }
+        }),
+    ]
+    .map(|row| row.to_string() + "\n")
+    .concat();
+    write_session(home.path(), &jsonl_rows);
+
+    let options = LocalParseOptions {
+        home_dir: Some(home.path().to_string_lossy().into_owned()),
+        clients: Some(vec!["aside".into()]),
+        ..Default::default()
+    };
+
+    // Cold and warm persistent-cache parses must return the same deduplicated set.
+    let cold = parse_local_unified_messages_with_pricing(options.clone(), None)
+        .await
+        .unwrap();
+    let warm = parse_local_unified_messages_with_pricing(options.clone(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        cold.len(),
+        3,
+        "shared responseId must deduplicate across sqlite and jsonl"
+    );
+    assert_eq!(warm.len(), 3, "warm cache parse must match cold parse");
+    let migrated = warm
+        .iter()
+        .find(|m| m.model_id == "gpt-6.1-terra")
+        .expect("migrated bayside.sqlite record should be present");
+    assert_eq!(migrated.provider_id, "openai-codex");
+    assert_eq!(migrated.session_id, "0/sessMigrated");
+    assert_eq!(migrated.tokens.input, 12640);
+    assert_eq!(migrated.tokens.output, 76);
+    assert_eq!(migrated.tokens.reasoning, 10);
+    assert_eq!(migrated.tokens.cache_read, 500);
+    assert_eq!(migrated.tokens.cache_write, 100);
+    assert_eq!(migrated.tokens.cache_write_1h, 40);
+    assert!((migrated.cost - 0.01307).abs() < 1e-12);
+    assert_eq!(migrated.cost_source, CostSource::ProviderReported);
+    assert_eq!(
+        migrated.dedup_key.as_deref(),
+        Some("aside:response:12:openai-codex:resp_migrated")
+    );
+
+    // Append a new row via the WAL-backed connection; the next cached parse must see it.
+    insert(
+        "sessWal",
+        1,
+        1_795_671_575_000,
+        "message",
+        serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "model": "gpt-6.1-sol",
+                "provider": "openai-codex",
+                "responseId": "resp_wal",
+                "timestamp": 1_795_671_575_000_i64,
+                "usage": { "input": 300, "output": 40, "cost": { "total": 0.002 } }
+            }
+        }),
+    );
+
+    let after_wal = parse_local_unified_messages_with_pricing(options, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_wal.len(),
+        4,
+        "WAL commit must invalidate the cached bayside.sqlite entry"
+    );
+    let wal_msg = after_wal
+        .iter()
+        .find(|m| m.model_id == "gpt-6.1-sol")
+        .expect("newly committed WAL row should be included");
+    assert_eq!(wal_msg.session_id, "0/sessWal");
+    assert_eq!(wal_msg.tokens.input, 300);
+    assert_eq!(wal_msg.tokens.output, 40);
+}
+
+#[test]
+fn aside_discovery_includes_bayside_sqlite_without_sessions_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let conn = create_bayside_db(home.path(), "0");
+    drop(conn);
+
+    let scan =
+        scan_all_clients_with_env_strategy(home.path().to_str().unwrap(), &["aside".into()], false);
+    let found: Vec<_> = scan.all_files().into_iter().map(|(_, path)| path).collect();
+    assert_eq!(found, vec![home.path().join(".aside/u/0/bayside.sqlite")]);
+}
+
+#[test]
+fn aside_bayside_sqlite_tolerates_missing_events_table() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join(".aside/u/0/bayside.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&db).unwrap();
+    assert!(tokscale_core::sessions::aside::parse_aside_file(&db).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn aside_discovery_refuses_symlinked_bayside_sqlite() {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let account_dir = home.path().join(".aside/u/0");
+    std::fs::create_dir_all(&account_dir).unwrap();
+
+    let outside = home.path().join("private/bayside.sqlite");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&outside).unwrap();
+    symlink(&outside, account_dir.join("bayside.sqlite")).unwrap();
+
+    let scan =
+        scan_all_clients_with_env_strategy(home.path().to_str().unwrap(), &["aside".into()], false);
+    assert!(
+        scan.all_files().is_empty(),
+        "a symlinked bayside.sqlite must not be discovered"
+    );
+}

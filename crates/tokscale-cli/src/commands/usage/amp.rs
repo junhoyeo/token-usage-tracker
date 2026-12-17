@@ -211,20 +211,33 @@ fn parse_free_percent(line: &str) -> Option<UsageMetric> {
     quota_metric("Free", percent, 100.0, format!("{percent:.0}% left"), None)
 }
 
-/// `Individual credits: $17.23 remaining` or `<Workspace>: $5.33 remaining`
+/// `Individual credits: $17.23 remaining` or `<Workspace>: $5.33 remaining`.
+/// An overdrawn balance prints as `<Workspace>: -$0.02 remaining`.
 fn parse_credit_line(line: &str) -> Option<UsageMetric> {
-    let (name, rest) = line.split_once(": $")?;
-    let (credits, rest) = leading_number(rest)?;
+    let (name, rest) = line.rsplit_once(": ")?;
+    // The sign precedes the currency symbol in Amp's overdrawn form.
+    let (sign, rest) = match rest.strip_prefix('-') {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, rest),
+    };
+    let (credits, rest) = leading_number(rest.strip_prefix('$')?)?;
+    let credits = sign * credits;
     rest.trim_start().strip_prefix("remaining")?;
     let label = if name == "Individual credits" {
         "Credits".to_string()
     } else {
         format!("Credits ({name})")
     };
+    // Credits are a balance, not a quota: any positive balance is unspent, and
+    // an overdrawn (negative) one is fully spent instead of reading as full.
+    // Round to the cents the label prints, so a sub-cent balance cannot show
+    // "$0.00 left" next to a full bar.
+    let cents = (credits * 100.0).round() / 100.0;
+    let remaining_percent = if cents > 0.0 { 100.0 } else { 0.0 };
     Some(UsageMetric {
         label,
-        used_percent: 0.0,
-        remaining_percent: 100.0,
+        used_percent: 100.0 - remaining_percent,
+        remaining_percent,
         remaining_label: Some(format!("${credits:.2} left")),
         resets_at: None,
     })
@@ -417,6 +430,58 @@ mod tests {
             body.result.and_then(|r| r.display_text).as_deref(),
             Some("Individual credits: $1.00 remaining")
         );
+    }
+
+    /// `amp usage` for a workspace with a negative balance and no tier line.
+    const OVERDRAWN_WORKSPACE_OUTPUT: &str = "Signed in as user@example.com (org)\n**Workspace acme:** -$0.02 remaining - https://ampcode.com/workspaces/acme\n**ChatGPT Subscription (Legacy) \"user@example.com's subscription\":** usage unavailable right now - https://ampcode.com/settings/model-routing\n**All-time orbs started:** 100\n";
+
+    #[test]
+    fn parses_overdrawn_workspace_balance() {
+        let output = usage_output_from_text(OVERDRAWN_WORKSPACE_OUTPUT).unwrap();
+        assert_eq!(output.metrics.len(), 1);
+        let credits = &output.metrics[0];
+        assert_eq!(credits.label, "Credits (Workspace acme)");
+        assert_eq!(credits.remaining_percent, 0.0);
+        assert_eq!(credits.used_percent, 100.0);
+        assert_eq!(credits.remaining_label.as_deref(), Some("$-0.02 left"));
+        assert_eq!(output.plan.as_deref(), Some("Credits"));
+        assert_eq!(output.email.as_deref(), Some("user@example.com"));
+    }
+
+    #[test]
+    fn workspace_labels_containing_colons_remain_intact() {
+        let metrics = parse_display_text("Acme: Prod: -$5.33 remaining");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Credits (Acme: Prod)");
+        assert_eq!(metrics[0].remaining_percent, 0.0);
+        assert_eq!(metrics[0].remaining_label.as_deref(), Some("$-5.33 left"));
+    }
+
+    #[test]
+    fn zero_credit_balance_reads_as_spent() {
+        let metrics = parse_display_text("Individual credits: $0.00 remaining");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].remaining_percent, 0.0);
+        assert_eq!(metrics[0].remaining_label.as_deref(), Some("$0.00 left"));
+    }
+
+    #[test]
+    fn unavailable_usage_line_is_not_a_metric() {
+        // A linked subscription with no quota prints prose, not a balance; the
+        // card must skip it instead of failing the whole provider.
+        let text =
+            "ChatGPT Subscription (Legacy): usage unavailable right now - https://ampcode.com/x";
+        assert!(parse_display_text(text).is_empty());
+    }
+
+    #[test]
+    fn sub_cent_credit_balance_matches_its_rounded_label() {
+        // The label prints cents; a balance below one cent must not sit next to
+        // a full bar.
+        let metrics = parse_display_text("Individual credits: $0.004 remaining");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].remaining_label.as_deref(), Some("$0.00 left"));
+        assert_eq!(metrics[0].remaining_percent, 0.0);
     }
 
     #[test]

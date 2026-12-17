@@ -270,6 +270,9 @@ pub struct PiSessionEntry {
     #[serde(rename = "modelId")]
     pub model_id: Option<String>,
     pub name: Option<String>,
+    /// OMP `session_init` records name the agent definition a subagent runs as.
+    #[serde(default, deserialize_with = "deserialize_standalone_field")]
+    pub agent: Option<String>,
     /// Present on `title_change` entries.
     pub title: Option<String>,
     #[serde(rename = "targetId")]
@@ -942,6 +945,18 @@ fn parse_pi_format_file_inner(
             if let (Some(model), Some(provider)) = (clean_model, clean_provider) {
                 last_model = Some(model.to_string());
                 last_provider = Some(provider.to_string());
+            }
+            observer.observe_entry(&entry, None);
+            return ControlFlow::Continue(());
+        }
+
+        // OMP names a subagent's agent definition only on `session_init`; its
+        // file name is the task label, not the agent.
+        if entry.entry_type == "session_init" && client == ClientId::Omp.as_str() {
+            if let Some(name) = entry.agent.as_deref().map(str::trim).filter(|name| {
+                !name.is_empty() && accepts_replacement_field(name, options.lossy_line_reader)
+            }) {
+                agent = Some(name.to_string());
             }
             observer.observe_entry(&entry, None);
             return ControlFlow::Continue(());

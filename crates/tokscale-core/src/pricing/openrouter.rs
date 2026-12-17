@@ -1,5 +1,5 @@
 use super::litellm::ModelPricing;
-use super::{cache, describe_error, fetch};
+use super::{cache, fetch};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -504,13 +504,9 @@ async fn fetch_all_models_from_api_base(
     let api_base = Arc::new(api_base.to_string());
     let models_url = format!("{api_base}/models");
     let client = Arc::new(fetch::pricing_client()?);
-    let response = fetch::get_with_retry(&client, &models_url, "OpenRouter").await?;
-    let data: ModelsListResponse = response.json().await.map_err(|error| {
-        format!(
-            "OpenRouter models JSON parse failed: {}",
-            describe_error(&error)
-        )
-    })?;
+    let body = fetch::get_with_retry(&client, &models_url, "OpenRouter").await?;
+    let data: ModelsListResponse = serde_json::from_slice(&body)
+        .map_err(|error| format!("OpenRouter models JSON parse failed: {error}"))?;
     let models_with_fallback: Vec<(String, Option<ModelPricing>)> = data
         .data
         .into_iter()
@@ -560,11 +556,11 @@ async fn fetch_all_models_from_api_base(
     // fetch out of the user's real cache.
     if use_disk_cache && !result.is_empty() {
         if let Err(e) = cache::save_cache(CACHE_FILENAME, &result) {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "[tokscale] Warning: Failed to cache OpenRouter pricing at {}: {}",
                 cache::get_cache_path(CACHE_FILENAME).display(),
                 e
-            );
+            ));
         }
     }
 

@@ -1,7 +1,10 @@
 use crate::tui::settings::{
     AutosubmitSettings, MAX_AUTOSUBMIT_INTERVAL_MINUTES, MIN_AUTOSUBMIT_INTERVAL_MINUTES,
 };
-use crate::{build_date_filter_for_date, normalize_year_filter, ClientFlags, DateRangeFlags};
+use crate::{
+    build_date_filter_for_date, default_submit_clients, normalize_year_filter, ClientFlags,
+    DateRangeFlags,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use fs2::FileExt;
@@ -12,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const JOB_ID: &str = "ai.tokscale.autosubmit";
+const LAUNCHD_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const LAUNCHD_UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Version of the build answering the current call, stamped into settings when
 /// the managed copy is written so later runs can tell whether it has drifted.
 const RUNNING_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -36,7 +41,10 @@ const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
 
 #[derive(Subcommand)]
 pub enum AutosubmitSubcommand {
-    #[command(about = "Enable periodic submit using the OS scheduler")]
+    #[command(
+        about = "Enable periodic submit using the OS scheduler",
+        after_help = "Devin Cloud and Factory Cloud require explicit --client selection. For personal Devin Cloud usage, first run `tokscale devin-cloud login --user <email>`."
+    )]
     Enable(AutosubmitEnableArgs),
     #[command(about = "Show autosubmit status")]
     Status {
@@ -128,9 +136,15 @@ struct LaunchdService {
 struct CapturedCommand {
     command: String,
     status: String,
-    success: bool,
+    exit_code: Option<i32>,
     stdout: String,
     stderr: String,
+}
+
+impl CapturedCommand {
+    fn success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -719,15 +733,6 @@ fn clients_for_settings(flags: ClientFlags) -> Vec<String> {
         .collect()
 }
 
-fn default_submit_clients() -> Vec<String> {
-    let mut clients: Vec<String> = tokscale_core::ClientId::iter()
-        .filter(|client| client.submit_default())
-        .map(|client| client.as_str().to_string())
-        .collect();
-    clients.push("synthetic".to_string());
-    clients
-}
-
 fn skip_scheduler_install() -> bool {
     std::env::var(SKIP_SCHEDULER_ENV)
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
@@ -1285,14 +1290,14 @@ fn cleanup_scheduler_command_result(
     action: &str,
     captured: &CapturedCommand,
 ) -> Result<()> {
-    if captured.success || scheduler_entry_is_absent(scheduler, captured) {
+    if captured.success() || scheduler_entry_is_absent(scheduler, captured) {
         return Ok(());
     }
     Err(command_failure(action, captured))
 }
 
 fn scheduler_entry_is_absent(scheduler: SchedulerKind, captured: &CapturedCommand) -> bool {
-    if captured.success {
+    if captured.success() {
         return false;
     }
 
@@ -1347,15 +1352,13 @@ fn launchd_bootstrap_command(service: &LaunchdService, plist: &Path) -> (String,
     )
 }
 
-fn launchd_bootout_command(service: &LaunchdService) -> (String, Vec<String>) {
-    (
-        "launchctl".to_string(),
-        vec![
-            "bootout".to_string(),
-            "--wait".to_string(),
-            service.target.clone(),
-        ],
-    )
+fn launchd_bootout_command(service: &LaunchdService, wait: bool) -> (String, Vec<String>) {
+    let mut args = vec!["bootout".to_string()];
+    if wait {
+        args.push("--wait".to_string());
+    }
+    args.push(service.target.clone());
+    ("launchctl".to_string(), args)
 }
 
 fn launchd_print_command(service: &LaunchdService) -> (String, Vec<String>) {
@@ -1369,7 +1372,7 @@ fn activate_launchd_service(plist: &Path) -> Result<()> {
     let service = active_launchd_service()?;
     let (program, args) = launchd_bootstrap_command(&service, plist);
     let bootstrap = capture_command(&program, &args)?;
-    if !bootstrap.success {
+    if !bootstrap.success() {
         return Err(command_failure("launchd bootstrap", &bootstrap));
     }
 
@@ -1380,35 +1383,84 @@ fn activate_launchd_service(plist: &Path) -> Result<()> {
 
 fn deactivate_launchd_service() -> Result<()> {
     let service = active_launchd_service()?;
-    let (program, args) = launchd_bootout_command(&service);
-    let bootout = capture_command(&program, &args)?;
-    if bootout.success {
+    bootout_launchd_service(&service, capture_command)
+}
+
+fn bootout_launchd_service(
+    service: &LaunchdService,
+    mut capture: impl FnMut(&str, &[String]) -> Result<CapturedCommand>,
+) -> Result<()> {
+    let (program, args) = launchd_bootout_command(service, true);
+    let mut bootout = capture(&program, &args)?;
+    if bootout.success() {
         return Ok(());
     }
 
-    let (program, args) = launchd_print_command(&service);
-    let verification = capture_command(&program, &args)?;
-    if launchd_service_is_absent(&service, &verification) {
+    // Older launchctl versions parse --wait as the target and reject it.
+    if bootout.exit_code == Some(64)
+        && bootout.stderr.lines().next() == Some("Unrecognized target specifier.")
+    {
+        let (program, args) = launchd_bootout_command(service, false);
+        bootout = capture(&program, &args)?;
+        if bootout.success() {
+            return wait_for_launchd_service_absence(service, capture);
+        }
+    }
+
+    let (program, args) = launchd_print_command(service);
+    let verification = capture(&program, &args)?;
+    if launchd_service_is_absent(service, &verification) {
         return Ok(());
     }
 
     Err(command_failure("launchd bootout", &bootout))
 }
 
+fn wait_for_launchd_service_absence(
+    service: &LaunchdService,
+    mut capture: impl FnMut(&str, &[String]) -> Result<CapturedCommand>,
+) -> Result<()> {
+    let (program, args) = launchd_print_command(service);
+    let deadline = Instant::now() + LAUNCHD_UNLOAD_TIMEOUT;
+    loop {
+        let verification = capture(&program, &args)?;
+        if launchd_service_is_absent(service, &verification) {
+            return Ok(());
+        }
+        if !verification.success() {
+            return Err(command_failure(
+                "launchd unload verification",
+                &verification,
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("Timed out waiting for launchd to unload {}", service.target);
+        }
+        std::thread::sleep(LAUNCHD_UNLOAD_POLL_INTERVAL.min(remaining));
+    }
+}
+
 fn verify_launchd_service(service: &LaunchdService, captured: &CapturedCommand) -> Result<()> {
-    if !captured.success || !captured.stdout.contains(&service.target) {
+    if !captured.success() || !captured.stdout.contains(&service.target) {
         return Err(command_failure("launchd print verification", captured));
     }
     Ok(())
 }
 
 fn launchd_service_is_absent(service: &LaunchdService, captured: &CapturedCommand) -> bool {
-    if captured.success {
+    if captured.success() {
         return false;
     }
-    let missing_service = format!("could not find service \"{}\"", service.target).to_lowercase();
-    let diagnostic = format!("{}\n{}", captured.stdout, captured.stderr).to_lowercase();
-    diagnostic.contains(&missing_service)
+    let label = service.target.rsplit('/').next().unwrap_or(&service.target);
+    let diagnostic = format!("{}\n{}", captured.stdout, captured.stderr).to_ascii_lowercase();
+    [label, service.target.as_str()].iter().any(|name| {
+        diagnostic.contains(&format!(
+            "could not find service \"{}\"",
+            name.to_ascii_lowercase()
+        ))
+    })
 }
 
 fn capture_command(program: &str, args: &[String]) -> Result<CapturedCommand> {
@@ -1420,7 +1472,7 @@ fn capture_command(program: &str, args: &[String]) -> Result<CapturedCommand> {
     Ok(CapturedCommand {
         command,
         status: output.status.to_string(),
-        success: output.status.success(),
+        exit_code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
@@ -1860,12 +1912,11 @@ mod tests {
             )
         );
         assert_eq!(
-            launchd_bootout_command(&service),
+            launchd_bootout_command(&service, false),
             (
                 "launchctl".to_string(),
                 vec![
                     "bootout".to_string(),
-                    "--wait".to_string(),
                     "gui/501/ai.tokscale.autosubmit".to_string()
                 ]
             )
@@ -1888,7 +1939,7 @@ mod tests {
         let verified = CapturedCommand {
             command: "launchctl print gui/501/ai.tokscale.autosubmit".to_string(),
             status: "exit status: 0".to_string(),
-            success: true,
+            exit_code: Some(0),
             stdout: "gui/501/ai.tokscale.autosubmit = {\n}".to_string(),
             stderr: String::new(),
         };
@@ -1897,7 +1948,7 @@ mod tests {
         let unverified = CapturedCommand {
             command: "launchctl print gui/501/ai.tokscale.autosubmit".to_string(),
             status: "exit status: 0".to_string(),
-            success: true,
+            exit_code: Some(0),
             stdout: "gui/501/another.service = {\n}".to_string(),
             stderr: "target was not found".to_string(),
         };
@@ -1914,18 +1965,224 @@ mod tests {
         let service = launchd_service_for_uid(501);
         let absent = CapturedCommand {
             command: "launchctl print gui/501/ai.tokscale.autosubmit".to_string(),
-            status: "exit status: 3".to_string(),
-            success: false,
+            status: "exit status: 113".to_string(),
+            exit_code: Some(113),
             stdout: String::new(),
-            stderr: "Could not find service \"gui/501/ai.tokscale.autosubmit\"".to_string(),
+            stderr: "Could not find service \"ai.tokscale.autosubmit\" in domain for user gui: 501"
+                .to_string(),
         };
         assert!(launchd_service_is_absent(&service, &absent));
 
         let unrelated = CapturedCommand {
-            stderr: "Could not find service \"gui/501/other.service\"".to_string(),
+            stderr: "Could not find service \"other.service\" in domain for user gui: 501"
+                .to_string(),
             ..absent
         };
         assert!(!launchd_service_is_absent(&service, &unrelated));
+    }
+
+    const BOOTOUT_WAIT_UNRECOGNIZED: &str = "Unrecognized target specifier.
+Usage: launchctl bootout <domain-target> [service-path1, service-path2, ...] | <service-target>
+<service-target> takes a form of <domain-target>/<service-id>.
+Please refer to `man launchctl` for explanation of the <domain-target> specifiers.";
+
+    fn launchd_test_output(exit_code: i32, stderr: &str) -> CapturedCommand {
+        CapturedCommand {
+            command: "launchctl".to_string(),
+            status: format!("exit status: {exit_code}"),
+            exit_code: Some(exit_code),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    #[test]
+    fn launchd_bootout_uses_wait_when_supported() {
+        let service = launchd_service_for_uid(501);
+        let mut calls = Vec::new();
+        bootout_launchd_service(&service, |_, args| {
+            calls.push(args.to_vec());
+            Ok(launchd_test_output(0, ""))
+        })
+        .unwrap();
+        assert_eq!(calls, [vec!["bootout", "--wait", &service.target]]);
+    }
+
+    #[test]
+    fn launchd_bootout_polls_after_an_unsupported_wait_flag() {
+        let service = launchd_service_for_uid(501);
+        let mut steps = [
+            (
+                vec!["bootout", "--wait", &service.target],
+                launchd_test_output(64, BOOTOUT_WAIT_UNRECOGNIZED),
+            ),
+            (vec!["bootout", &service.target], launchd_test_output(0, "")),
+            (vec!["print", &service.target], launchd_test_output(0, "")),
+            (
+                vec!["print", &service.target],
+                launchd_test_output(
+                    113,
+                    "Could not find service \"ai.tokscale.autosubmit\" in domain for user gui: 501",
+                ),
+            ),
+        ]
+        .into_iter();
+        bootout_launchd_service(&service, |_, args| {
+            let (expected, output) = steps.next().expect("unexpected launchctl invocation");
+            assert_eq!(args, expected);
+            Ok(output)
+        })
+        .unwrap();
+        assert!(
+            steps.next().is_none(),
+            "did not wait for the missing-service response"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    mod launchd_live {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        struct TestAgent {
+            service: LaunchdService,
+            directory: TempDir,
+            plist: PathBuf,
+        }
+
+        impl TestAgent {
+            fn new() -> Result<Option<Self>> {
+                let uid = unsafe { geteuid() };
+                let domain = format!("gui/{uid}");
+                if !capture_command("launchctl", &["print".to_string(), domain.clone()])
+                    .is_ok_and(|output| output.success())
+                {
+                    eprintln!("skipping live launchd test: {domain} is unavailable");
+                    return Ok(None);
+                }
+                let label = format!("ai.tokscale.test.{}", uuid::Uuid::new_v4().simple());
+                let service = LaunchdService {
+                    target: format!("{domain}/{label}"),
+                    domain,
+                };
+                let directory = TempDir::new()?;
+                let script = directory.path().join("job.sh");
+                let marker = directory.path().join("ready");
+                let plist = directory.path().join(format!("{label}.plist"));
+                // The job has no side effects beyond the ready marker. Delay termination
+                // to give an asynchronous bootout time to return before the job disappears.
+                fs::write(
+                    &script,
+                    r#"trap '/bin/sleep 0.5; exit 0' TERM
+: > "$1"
+i=0
+while [ "$i" -lt 100 ]; do
+    /bin/sleep 0.1
+    i=$((i + 1))
+done
+"#,
+                )?;
+                fs::write(
+                    &plist,
+                    format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array>
+<string>/bin/sh</string><string>{script}</string><string>{marker}</string>
+</array>
+<key>RunAtLoad</key><true/>
+</dict></plist>"#,
+                        script = xml_escape(&script.to_string_lossy()),
+                        marker = xml_escape(&marker.to_string_lossy())
+                    ),
+                )?;
+                Ok(Some(Self {
+                    service,
+                    directory,
+                    plist,
+                }))
+            }
+
+            fn bootstrap(&self) -> Result<()> {
+                let (program, args) = launchd_bootstrap_command(&self.service, &self.plist);
+                let output = capture_command(&program, &args)?;
+                if !output.success() {
+                    return Err(command_failure("test LaunchAgent bootstrap", &output));
+                }
+                Ok(())
+            }
+
+            fn wait_until_running(&self) -> Result<()> {
+                let marker = self.directory.path().join("ready");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !marker.exists() {
+                    if Instant::now() >= deadline {
+                        bail!("test LaunchAgent {} did not start", self.service.target);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(())
+            }
+
+            fn cleanup(&self) -> Result<()> {
+                let target = &self.service.target;
+                let (program, args) = launchd_bootout_command(&self.service, false);
+                capture_command(&program, &args)?;
+                let (program, args) = launchd_print_command(&self.service);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let output = capture_command(&program, &args)?;
+                    if launchd_service_is_absent(&self.service, &output) {
+                        return Ok(());
+                    }
+                    if !output.success() || Instant::now() >= deadline {
+                        bail!(
+                            "test LaunchAgent {target} did not unload: {}",
+                            output.stderr.trim()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+
+        impl Drop for TestAgent {
+            fn drop(&mut self) {
+                if let Err(error) = self.cleanup() {
+                    assert!(std::thread::panicking(), "{error}");
+                    eprintln!("{error}");
+                }
+            }
+        }
+
+        #[test]
+        fn launchd_can_immediately_bootstrap_again_after_bootout() -> Result<()> {
+            let Some(job) = TestAgent::new()? else {
+                return Ok(());
+            };
+            job.bootstrap()?;
+            job.wait_until_running()?;
+            bootout_launchd_service(&job.service, capture_command)?;
+            job.bootstrap()
+        }
+
+        #[test]
+        fn launchd_fallback_can_immediately_bootstrap_again_after_bootout() -> Result<()> {
+            let Some(job) = TestAgent::new()? else {
+                return Ok(());
+            };
+            job.bootstrap()?;
+            job.wait_until_running()?;
+            bootout_launchd_service(&job.service, |program, args| {
+                if args.get(1).is_some_and(|arg| arg == "--wait") {
+                    return Ok(launchd_test_output(64, BOOTOUT_WAIT_UNRECOGNIZED));
+                }
+                capture_command(program, args)
+            })?;
+            job.bootstrap()
+        }
     }
 
     #[test]
@@ -2229,7 +2486,7 @@ mod tests {
         let absent_windows_task = CapturedCommand {
             command: format!("schtasks /Delete /F /TN {JOB_ID}"),
             status: "exit status: 1".to_string(),
-            success: false,
+            exit_code: Some(1),
             stdout: String::new(),
             stderr: "ERROR: The system cannot find the file specified.".to_string(),
         };
@@ -2258,7 +2515,7 @@ mod tests {
         let absent_systemd_timer = CapturedCommand {
             command: format!("systemctl --user disable --now {SYSTEMD_TIMER_UNIT}"),
             status: "exit status: 1".to_string(),
-            success: false,
+            exit_code: Some(1),
             stdout: String::new(),
             stderr: format!(
                 "Failed to disable unit: Unit file {SYSTEMD_TIMER_UNIT} does not exist."
@@ -2389,7 +2646,7 @@ mod tests {
                 let absent = CapturedCommand {
                     command: format!("schtasks /Delete /F /TN {JOB_ID}"),
                     status: "exit status: 1".to_string(),
-                    success: false,
+                    exit_code: Some(1),
                     stdout: String::new(),
                     stderr: "ERROR: The system cannot find the file specified.".to_string(),
                 };
@@ -2738,6 +2995,36 @@ mod tests {
             ..AutosubmitSettings::default()
         };
         assert!(!managed_executable_is_stale(&settings));
+    }
+
+    #[test]
+    fn devin_cloud_submit_requires_explicit_autosubmit_client_selection() {
+        let settings_for = |args: &[&str]| {
+            use clap::Parser;
+            let cli = crate::Cli::try_parse_from(
+                ["tokscale", "autosubmit", "enable"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(crate::Commands::Autosubmit {
+                subcommand: AutosubmitSubcommand::Enable(args),
+            }) = cli.command
+            else {
+                panic!("expected autosubmit enable");
+            };
+            AutosubmitSettings {
+                clients: clients_for_settings(args.clients),
+                ..Default::default()
+            }
+        };
+        let (implicit, ..) = submit_filters(&settings_for(&[]));
+        assert!(!crate::client_filter_includes_source(
+            &implicit,
+            "devin-cloud"
+        ));
+        let (explicit, ..) = submit_filters(&settings_for(&["--client", "devin-cloud"]));
+        assert_eq!(explicit, Some(vec!["devin-cloud".to_string()]));
     }
 
     #[test]

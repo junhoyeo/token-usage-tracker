@@ -2,12 +2,14 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::widgets::{
-    format_cost, format_tokens, get_client_color, period_source_display_name,
-    viewport_scrollbar_state,
+    format_cost, format_tokens, get_client_color, get_client_display_name,
+    truncate_ellipsis_to_width_with_marker, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, ClickAction};
-use crate::tui::data::find_peak_hour;
+use crate::tui::data::{ContributionDay, StatsWindow};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
+use crate::tui::stats::{GraphMetric, Outlier, StatsPicker, StatsScope};
 use crate::ui_glyphs::ChartFill;
 
 const CELL_WIDTH: u16 = 2;
@@ -80,6 +82,7 @@ fn contribution_cell(app: &App, color: Color, selected: bool, empty: bool) -> (S
 }
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
+    let scope = app.stats.scope(&app.data);
     let has_selected_cell = app.selected_graph_cell.is_some();
     let stats_compact_h: u16 = 8;
     let min_breakdown_h: u16 = 6;
@@ -102,9 +105,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             ])
             .split(area);
 
-        render_graph(frame, app, chunks[0]);
-        render_stats_panel(frame, app, chunks[1]);
-        render_breakdown_panel(frame, app, chunks[2]);
+        render_graph(frame, app, chunks[0], &scope);
+        render_stats_panel(frame, app, chunks[1], &scope);
+        render_breakdown_panel(frame, app, chunks[2], &scope);
     } else if has_selected_cell {
         // Not enough room for both: graph + breakdown only
         let chunks = Layout::default()
@@ -112,8 +115,8 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             .constraints([Constraint::Min(12), Constraint::Length(12)])
             .split(area);
 
-        render_graph(frame, app, chunks[0]);
-        render_breakdown_panel(frame, app, chunks[1]);
+        render_graph(frame, app, chunks[0], &scope);
+        render_breakdown_panel(frame, app, chunks[1], &scope);
     } else {
         // No cell selected: graph + full stats
         let chunks = Layout::default()
@@ -121,17 +124,17 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             .constraints([Constraint::Min(12), Constraint::Length(12)])
             .split(area);
 
-        render_graph(frame, app, chunks[0]);
-        render_stats_panel(frame, app, chunks[1]);
+        render_graph(frame, app, chunks[0], &scope);
+        render_stats_panel(frame, app, chunks[1], &scope);
     }
 }
 
-fn render_graph(frame: &mut Frame, app: &mut App, area: Rect) {
+fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope) {
     let theme_border = app.theme.border;
     let theme_accent = app.theme.accent;
     let theme_background = app.theme.background;
     let theme_muted = app.theme.muted;
-    let theme_colors = app.theme.colors;
+    let metric = app.stats.selection.borrow().metric;
     let selected_cell = app.selected_graph_cell;
     let is_narrow = app.is_narrow();
 
@@ -151,8 +154,14 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    render_controls(
+        frame,
+        app,
+        Rect::new(inner.x, inner.y, inner.width, inner.height.min(1)),
+        scope,
+    );
     let graph = match &app.data.graph {
-        Some(g) => g.clone(),
+        Some(g) => g,
         None => return,
     };
 
@@ -176,22 +185,6 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect) {
     let weeks_to_show = graph.weeks.len().min(max_weeks);
     let start_week = graph.weeks.len().saturating_sub(weeks_to_show);
 
-    let intensity_color = |intensity: f64| -> Color {
-        let safe_intensity = if intensity.is_finite() {
-            intensity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let idx = match safe_intensity {
-            x if x <= 0.0 => 0,
-            x if x < 0.25 => 1,
-            x if x < 0.50 => 2,
-            x if x < 0.75 => 3,
-            _ => 4,
-        };
-        theme_colors[idx]
-    };
-
     let mut click_areas_to_add: Vec<(Rect, usize, usize)> = Vec::new();
 
     for (week_idx, week) in graph.weeks.iter().skip(start_week).enumerate() {
@@ -207,31 +200,26 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect) {
             let actual_week_idx = week_idx + start_week;
             let is_selected = selected_cell == Some((actual_week_idx, day_idx));
 
-            let (cell_str, style) = match day_opt {
-                Some(day) => {
-                    let color = intensity_color(day.intensity);
-                    contribution_cell(app, color, is_selected, false)
-                }
-                None => contribution_cell(app, theme_colors[0], is_selected, true),
-            };
+            let (cell_str, style) = graph_cell(app, scope, metric, day_opt.as_ref(), is_selected);
 
             let cell = Paragraph::new(cell_str).style(style);
             frame.render_widget(cell, Rect::new(x, y, CELL_WIDTH, 1));
 
-            click_areas_to_add.push((Rect::new(x, y, CELL_WIDTH, 1), actual_week_idx, day_idx));
+            if day_opt.is_some() {
+                click_areas_to_add.push((Rect::new(x, y, CELL_WIDTH, 1), actual_week_idx, day_idx));
+            }
         }
     }
 
-    for (rect, week, day) in click_areas_to_add {
-        app.add_click_area(rect, ClickAction::GraphCell { week, day });
-    }
-
-    let month_y = inner.y;
+    let month_y = inner.y.saturating_add(1);
     let mut current_month: Option<usize> = None;
     let month_labels = month_labels(lang);
 
     for (week_idx, week) in graph.weeks.iter().skip(start_week).enumerate() {
-        if let Some(Some(day)) = week.first() {
+        if month_y >= inner.bottom() {
+            break;
+        }
+        if let Some(day) = week.iter().flatten().next() {
             let month = day
                 .date
                 .format("%m")
@@ -254,9 +242,224 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         }
     }
+    for (rect, week, day) in click_areas_to_add {
+        app.add_click_area(rect, ClickAction::GraphCell { week, day });
+    }
+
+    let legend_y = graph_start_y.saturating_add(7);
+    if metric == GraphMetric::CacheHitRate && legend_y < inner.bottom() {
+        render_cache_legend(
+            frame,
+            app,
+            Rect::new(inner.x, legend_y, inner.width, 1),
+            scope,
+        );
+    }
 }
 
-fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect) {
+fn render_controls(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope) {
+    if area.is_empty() {
+        return;
+    }
+    let lang = app.settings.tui_language;
+    let selection = app.stats.selection.borrow();
+    let all = tr(lang, MessageKey::StatsAll);
+    let selected_label =
+        |choices: &std::collections::BTreeSet<String>, is_harness| match choices.len() {
+            0 => all.to_string(),
+            1 if is_harness => get_client_display_name(choices.first().unwrap()),
+            1 => choices.first().unwrap().clone(),
+            count => count.to_string(),
+        };
+    let buttons = [
+        (
+            StatsPicker::Metric,
+            if selection.metric == GraphMetric::CacheHitRate {
+                format!(
+                    "{} {}",
+                    tr(lang, selection.metric.label()),
+                    CacheMetric::HitRate.format(&scope.tokens, app.glyphs)
+                )
+            } else {
+                tr(lang, selection.metric.label()).to_string()
+            },
+        ),
+        (
+            StatsPicker::Harness,
+            format!(
+                "{}: {}",
+                tr(lang, MessageKey::StatsHarness),
+                selected_label(&selection.filters.harnesses, true)
+            ),
+        ),
+        (
+            StatsPicker::Model,
+            format!(
+                "{}: {}",
+                tr(lang, MessageKey::ColModel),
+                selected_label(&selection.filters.models, false)
+            ),
+        ),
+    ];
+    drop(selection);
+
+    let mut x = area.x;
+    for (index, (picker, label)) in buttons.into_iter().enumerate() {
+        let remaining = area.right().saturating_sub(x);
+        if remaining == 0 {
+            break;
+        }
+        let slots = 3 - index as u16;
+        let reserved = (slots - 1) * 6;
+        let max_width = if remaining > reserved {
+            remaining - reserved
+        } else {
+            remaining.div_ceil(slots)
+        };
+        let arrow = app.glyphs.scrollbar_down;
+        let chrome = 4 + Line::raw(arrow).width();
+        let label = truncate_ellipsis_to_width_with_marker(
+            &label,
+            usize::from(max_width).saturating_sub(chrome),
+            app.glyphs.ellipsis,
+        );
+        let text = if usize::from(max_width) >= chrome {
+            format!("[{label} {arrow}] ")
+        } else {
+            arrow.to_string()
+        };
+        let width = (Line::raw(text.as_str()).width() as u16).min(max_width);
+        let rect = Rect::new(x, area.y, width, 1);
+        frame.render_widget(
+            Paragraph::new(text).style(app.theme.accent_control_style()),
+            rect,
+        );
+        app.add_click_area(
+            rect,
+            ClickAction::StatsPicker {
+                picker,
+                anchor: rect,
+            },
+        );
+        x += width;
+    }
+}
+
+fn graph_cell(
+    app: &App,
+    scope: &StatsScope,
+    metric: GraphMetric,
+    day: Option<&ContributionDay>,
+    selected: bool,
+) -> (String, Style) {
+    let colors = app.theme.colors;
+    let Some(day) = day else {
+        return contribution_cell(app, colors[0], selected, true);
+    };
+    let daily = scope.day(&app.data, day.date);
+    let intensity = match metric {
+        GraphMetric::Cost => {
+            let cost = if scope.is_filtered() {
+                let Some(daily) = daily else {
+                    return contribution_cell(app, colors[0], selected, true);
+                };
+                daily.cost
+            } else {
+                day.cost
+            };
+            if cost <= 0.0 || scope.max_cost <= 0.0 {
+                return contribution_cell(app, colors[0], selected, daily.is_none());
+            }
+            cost / scope.max_cost
+        }
+        GraphMetric::Tokens => {
+            let tokens = if scope.is_filtered() {
+                daily.map_or(0, |daily| daily.tokens.total())
+            } else {
+                day.tokens
+            };
+            if tokens == 0 || scope.max_tokens == 0 {
+                return contribution_cell(app, colors[0], selected, true);
+            }
+            tokens as f64 / scope.max_tokens as f64
+        }
+        GraphMetric::CacheHitRate => {
+            let Some(daily) = daily else {
+                return contribution_cell(app, colors[0], selected, true);
+            };
+            let Some(rate) = daily.tokens.cache_hit_rate() else {
+                return marked_cell(app, app.glyphs.missing, colors[0], selected);
+            };
+            let Some(scale) = scope.cache_scale else {
+                return marked_cell(app, app.glyphs.missing, colors[0], selected);
+            };
+            match scale.outlier(rate) {
+                Some(Outlier::Low) => {
+                    return marked_cell(app, app.glyphs.scrollbar_down, colors[1], selected);
+                }
+                Some(Outlier::High) => {
+                    return marked_cell(app, app.glyphs.scrollbar_up, colors[4], selected);
+                }
+                None => scale.intensity(rate),
+            }
+        }
+    };
+    let index = match intensity {
+        n if !n.is_finite() || n <= 0.0 => usize::from(metric == GraphMetric::CacheHitRate),
+        n if n < 0.25 => 1,
+        n if n < 0.50 => 2,
+        n if n < 0.75 => 3,
+        _ => 4,
+    };
+    contribution_cell(app, colors[index], selected, false)
+}
+
+fn marked_cell(app: &App, marker: &str, color: Color, selected: bool) -> (String, Style) {
+    let style = if selected {
+        app.theme
+            .accent_control_style()
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else if marker == app.glyphs.missing {
+        app.theme.secondary_text_style()
+    } else {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    };
+    (marker.to_string(), style)
+}
+
+fn render_cache_legend(frame: &mut Frame, app: &App, area: Rect, scope: &StatsScope) {
+    let Some(scale) = scope.cache_scale else {
+        return;
+    };
+    let percent = |rate: f64| format!("{:.1}%", rate * 100.0);
+    let mut spans = vec![Span::styled(
+        percent(scale.low),
+        app.theme.secondary_text_style(),
+    )];
+    for &color in app.theme.colors.iter().skip(1) {
+        let (label, style) = contribution_cell(app, color, false, false);
+        spans.push(Span::styled(label, style));
+    }
+    spans.push(Span::styled(
+        percent(scale.high),
+        app.theme.secondary_text_style(),
+    ));
+
+    if scale.min < scale.low || scale.max > scale.high {
+        let observed = tr(app.settings.tui_language, MessageKey::StatsObservedRange);
+        spans.push(Span::styled(
+            format!("  {observed} "),
+            app.theme.secondary_text_style(),
+        ));
+        spans.push(Span::styled(
+            format!("{}-{}", percent(scale.min), percent(scale.max)),
+            app.theme.secondary_text_style(),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsScope) {
     let lang = app.settings.tui_language;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -278,72 +481,33 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let is_narrow = app.is_narrow();
-    let graph = &app.data.graph;
-
-    let total_tokens: u64 = graph
-        .as_ref()
-        .map(|g| {
-            g.weeks
-                .iter()
-                .flat_map(|w| w.iter())
-                .filter_map(|d| d.as_ref())
-                .map(|d| d.tokens)
-                // Plain `.sum()` panics (debug) / wraps (release) if a single
-                // corrupt/huge day's token count overflows u64 across the
-                // graph; saturate instead so one bad day doesn't poison the
-                // whole panel's total.
-                .fold(0u64, u64::saturating_add)
-        })
-        .unwrap_or(0);
-
-    let total_cost: f64 = graph
-        .as_ref()
-        .map(|g| {
-            g.weeks
-                .iter()
-                .flat_map(|w| w.iter())
-                .filter_map(|d| d.as_ref())
-                .map(|d| d.cost)
-                .sum()
-        })
-        .unwrap_or(0.0);
-
-    let active_days: u32 = graph
-        .as_ref()
-        .map(|g| {
-            g.weeks
-                .iter()
-                .flat_map(|w| w.iter())
-                .filter_map(|d| d.as_ref())
-                .filter(|d| d.tokens > 0)
-                .count() as u32
-        })
-        .unwrap_or(0);
-
-    let total_days: u32 = graph
-        .as_ref()
-        .map(|g| {
-            g.weeks
-                .iter()
-                .flat_map(|w| w.iter())
-                .filter(|d| d.is_some())
-                .count() as u32
-        })
-        .unwrap_or(365);
-
-    let favorite_model = app.data.models.iter().max_by(|a, b| {
-        a.cost
-            .partial_cmp(&b.cost)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let favorite_model_name = favorite_model.map(|m| m.model.as_str()).unwrap_or("N/A");
-    let model_color = favorite_model
-        .map(|m| app.model_color_for(&m.provider, &m.color_key))
-        .unwrap_or_else(|| app.model_color("N/A"));
-    let sessions: u32 = app.data.models.iter().map(|m| m.session_count).sum();
-    let peak_hour = find_peak_hour(&app.data.hourly)
-        .map(|(hour, _, _)| format!("{:02}:00", hour))
-        .unwrap_or_else(|| "N/A".to_string());
+    let total_tokens = scope.tokens.total();
+    let total_cost = scope.cost;
+    let active_days = scope.active_days;
+    let total_days = StatsWindow::DAYS;
+    let (favorite_model_name, model_color) = scope.favorite_model.as_ref().map_or_else(
+        || ("N/A", app.model_color("N/A")),
+        |model| {
+            (
+                model.display_name.as_str(),
+                app.model_color_for(&model.provider, &model.color_key),
+            )
+        },
+    );
+    let sessions = scope
+        .sessions
+        .map_or_else(|| app.glyphs.missing.to_string(), |count| count.to_string());
+    let peak_hour = scope.peak_hour.map_or_else(
+        || {
+            if scope.is_filtered() {
+                app.glyphs.missing
+            } else {
+                "N/A"
+            }
+            .to_string()
+        },
+        |hour| format!("{hour:02}:00"),
+    );
 
     let col1_width = if is_narrow { 36u16 } else { 60u16 };
     let col2_x = inner.x + col1_width;
@@ -444,10 +608,7 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect) {
     let row3 = Line::from(vec![
         Span::styled(streak_label, Style::default().fg(app.theme.muted)),
         Span::raw(" "),
-        Span::styled(
-            format_streak(app.data.current_streak),
-            app.theme.count_style(),
-        ),
+        Span::styled(format_streak(scope.streaks.0), app.theme.count_style()),
     ]);
     frame.render_widget(Paragraph::new(row3), Rect::new(inner.x, y, col1_width, 1));
 
@@ -459,10 +620,7 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect) {
     let row3_col2 = Line::from(vec![
         Span::styled(longest_label, Style::default().fg(app.theme.muted)),
         Span::raw(" "),
-        Span::styled(
-            format_streak(app.data.longest_streak),
-            app.theme.count_style(),
-        ),
+        Span::styled(format_streak(scope.streaks.1), app.theme.count_style()),
     ]);
     frame.render_widget(
         Paragraph::new(row3_col2),
@@ -507,8 +665,28 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect) {
         Rect::new(col2_x, y, inner.width.saturating_sub(col1_width), 1),
     );
 
-    y += 2;
+    y += 1;
     if y >= y_max {
+        return;
+    }
+    let cache_rate = Line::from(vec![
+        Span::styled(
+            tr(lang, MessageKey::StatsCacheHitRate),
+            Style::default().fg(app.theme.muted),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            CacheMetric::HitRate.format(&scope.tokens, app.glyphs),
+            app.theme.count_style(),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(cache_rate),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+
+    y += 2;
+    if y >= y_max || app.stats.selection.borrow().metric == GraphMetric::CacheHitRate {
         return;
     }
 
@@ -638,7 +816,7 @@ fn format_localized_date(date: chrono::NaiveDate, lang: TuiLanguage) -> String {
     }
 }
 
-fn render_breakdown_panel(frame: &mut Frame, app: &mut App, area: Rect) {
+fn render_breakdown_panel(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope) {
     let lang = app.settings.tui_language;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -685,7 +863,12 @@ fn render_breakdown_panel(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
-    let daily_usage = app.data.daily.iter().find(|d| d.date == day.date);
+    let daily_usage = scope.day(&app.data, day.date);
+    let (tokens, cost) = daily_usage.map_or((0, 0.0), |daily| (daily.tokens.total(), daily.cost));
+    let cache_rate = daily_usage.map_or_else(
+        || app.glyphs.missing.to_string(),
+        |daily| CacheMetric::HitRate.format(&daily.tokens, app.glyphs),
+    );
 
     let mut lines = vec![
         Line::from(vec![
@@ -696,14 +879,22 @@ fn render_breakdown_panel(frame: &mut Frame, app: &mut App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled(format_tokens(day.tokens), app.theme.count_style()),
+            Span::styled(format_tokens(tokens), app.theme.count_style()),
             Span::raw("  "),
             Span::styled(
-                format_cost(day.cost),
+                format_cost(cost),
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
             ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                tr(lang, MessageKey::StatsCacheHitRate),
+                app.theme.secondary_text_style(),
+            ),
+            Span::raw(" "),
+            Span::styled(cache_rate, app.theme.count_style()),
         ]),
         Line::from(""),
     ];
@@ -715,7 +906,6 @@ fn render_breakdown_panel(frame: &mut Frame, app: &mut App, area: Rect) {
                 Style::default().fg(app.theme.muted),
             )));
         } else {
-            let group_by = app.group_by.borrow().clone();
             for (client, source_info) in &daily.source_breakdown {
                 let mut models: Vec<_> = source_info.models.values().collect();
                 models.sort_by(|a, b| {
@@ -726,7 +916,7 @@ fn render_breakdown_panel(frame: &mut Frame, app: &mut App, area: Rect) {
                 });
 
                 let client_color = app.theme.color(get_client_color(client));
-                let client_name = period_source_display_name(&group_by, client);
+                let client_name = get_client_display_name(client);
                 let model_count = models.len();
                 let plural = if model_count > 1 { "s" } else { "" };
 
@@ -895,7 +1085,7 @@ fn truncate_model_name(s: &str, max_chars: usize, marker: &str) -> String {
 mod tests {
     use super::*;
     use crate::tui::app::TuiConfig;
-    use crate::tui::data::{ContributionDay, GraphData};
+    use crate::tui::data::{DailyUsage, TokenBreakdown};
     use chrono::NaiveDate;
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -916,33 +1106,29 @@ mod tests {
         app
     }
 
-    fn corrupt_day(date: NaiveDate) -> ContributionDay {
-        ContributionDay {
-            date,
-            tokens: u64::MAX,
-            cost: 0.0,
-            intensity: 1.0,
-        }
-    }
-
     #[test]
-    fn saturated_graph_days_render_without_overflowing_total() {
+    fn saturated_daily_tokens_render_without_overflowing_total() {
         let mut app = make_app();
-        // Three days each at u64::MAX: no single day overflows, but a plain
-        // `.sum()` across them does. render_stats_panel must saturate
-        // instead of panicking (debug) or wrapping (release).
-        app.data.graph = Some(GraphData {
-            weeks: vec![vec![
-                Some(corrupt_day(NaiveDate::from_ymd_opt(2026, 5, 27).unwrap())),
-                Some(corrupt_day(NaiveDate::from_ymd_opt(2026, 5, 28).unwrap())),
-                Some(corrupt_day(NaiveDate::from_ymd_opt(2026, 5, 29).unwrap())),
-            ]],
-        });
-
+        let today = app.data.stats_window.end;
+        app.data.daily = (0..3)
+            .map(|n| DailyUsage {
+                date: today - chrono::Duration::days(n),
+                tokens: TokenBreakdown {
+                    input: u64::MAX,
+                    ..Default::default()
+                },
+                cost: 0.0,
+                source_breakdown: Default::default(),
+                message_count: 1,
+                turn_count: 0,
+            })
+            .collect();
+        let scope = app.stats.scope(&app.data);
+        assert_eq!(scope.tokens.total(), u64::MAX);
         let backend = TestBackend::new(80, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render_stats_panel(frame, &app, Rect::new(0, 0, 80, 20)))
+            .draw(|frame| render_stats_panel(frame, &app, Rect::new(0, 0, 80, 20), &scope))
             .unwrap();
 
         let body = terminal
@@ -972,15 +1158,19 @@ mod tests {
             cost: 1.0,
             clients: BTreeSet::new(),
             models: BTreeMap::new(),
+            client_model_tokens: BTreeMap::new(),
+            source_breakdown: BTreeMap::new(),
             message_count: 1,
             turn_count: 1,
         };
-        app.data.hourly = vec![hour(9, 10), hour(14, 500), hour(21, 40)];
+        app.data.stats_window = StatsWindow { end: date };
+        app.data.hourly = vec![hour(21, 40), hour(14, 500), hour(9, 10)];
 
+        let scope = app.stats.scope(&app.data);
         let backend = TestBackend::new(100, 16);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render_stats_panel(frame, &app, Rect::new(0, 0, 100, 16)))
+            .draw(|frame| render_stats_panel(frame, &app, Rect::new(0, 0, 100, 16), &scope))
             .unwrap();
 
         let body = terminal

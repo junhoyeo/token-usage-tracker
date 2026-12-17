@@ -136,7 +136,7 @@ pub(crate) fn claude_transcript_session_id(path: &Path) -> Option<&str> {
     if parent.file_name().and_then(|n| n.to_str()) == Some("subagents") {
         return parent.parent()?.file_name()?.to_str();
     }
-    path.file_stem()?.to_str()
+    super::claudecode::transcript_stem(path)
 }
 
 /// Drop Claude transcripts that OpenCode already accounts for.

@@ -92,7 +92,9 @@ pub const CLIENT_UI: [ClientUi; ClientId::COUNT] = [
     ClientUi { hotkey: '!' },
     ClientUi { hotkey: '@' },
     ClientUi { hotkey: '"' }, // Empryo
-    ClientUi { hotkey: '#' },
+    ClientUi { hotkey: '#' }, // Devin Cloud
+    ClientUi { hotkey: '$' }, // Factory Cloud
+    ClientUi { hotkey: '^' }, // vLLM
 ];
 
 pub fn display_name(client: ClientId) -> &'static str {

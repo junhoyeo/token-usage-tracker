@@ -52,9 +52,9 @@ fn fixture() -> TempDir {
     temp
 }
 
-fn run(home: &Path, args: &[&str]) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_tokscale"))
-        .env_clear()
+fn sessions_cmd(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tokscale"));
+    cmd.env_clear()
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("TZ", "UTC")
@@ -63,10 +63,12 @@ fn run(home: &Path, args: &[&str]) -> Value {
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("TOKSCALE_CONFIG_DIR", home.join(".config/tokscale"))
         .env("TOKSCALE_API_URL", "http://127.0.0.1:9")
-        .args(["--offline", "sessions", "--json", "--no-spinner"])
-        .args(args)
-        .output()
-        .unwrap();
+        .args(["--offline", "sessions", "--json", "--no-spinner"]);
+    cmd
+}
+
+fn run(home: &Path, args: &[&str]) -> Value {
+    let result = sessions_cmd(home).args(args).output().unwrap();
     assert!(result.status.success(), "{result:?}");
     serde_json::from_slice(&result.stdout).unwrap()
 }
@@ -101,6 +103,49 @@ fn saved_9router_filter_excludes_native_gjc_but_explicit_gjc_includes_both() {
         .collect();
     assert_eq!(clients, ["9router", "gjc"]);
     assert_eq!(gjc["totalCost"], 10.0);
+}
+
+#[test]
+fn factory_cloud_sessions_refresh_only_for_selected_real_home() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let sidecar = ".config/tokscale/factory-cloud-cache/active-identity";
+    let former = "user:former:org:former-org";
+    write(home, sidecar, former);
+    write(
+        home,
+        ".config/tokscale/factory-cloud-cache/usage.json",
+        &json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    );
+
+    // An unrelated selection must not look at or rewrite Factory state.
+    assert_eq!(run(home, &["-c", "codex"])["sessions"], json!([]));
+    assert_eq!(fs::read_to_string(home.join(sidecar)).unwrap(), former);
+
+    // The unsupported --home override must not refresh this machine's cache.
+    let override_home = TempDir::new().unwrap();
+    let rejected = sessions_cmd(home)
+        .args(["-c", "factory-cloud", "--home"])
+        .arg(override_home.path())
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(fs::read_to_string(home.join(sidecar)).unwrap(), former);
+
+    // No auth material is present in the synthetic HOME, and the command is
+    // offline. Local scope still refreshes, preserving independent analytics.
+    let report = run(home, &["-c", "factory-cloud"]);
+    let sessions = report["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{report}");
+    assert_eq!(sessions[0]["client"], "factory-cloud");
+    assert_eq!(sessions[0]["input"], 12);
+    assert_eq!(sessions[0]["output"], 3);
+    assert_eq!(fs::read_to_string(home.join(sidecar)).unwrap(), "");
 }
 
 #[test]

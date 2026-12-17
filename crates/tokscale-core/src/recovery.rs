@@ -377,6 +377,14 @@ pub fn merge<F: Fn(&UnifiedMessage) -> bool>(
     floors: Vec<UnifiedMessage>,
     include: F,
 ) {
+    // Recovery archives have no verified Factory subscription owner. Never
+    // restore that aggregate as a request or a daily floor after the parser
+    // has withheld it. This does not affect native or independent analytics.
+    let include = |m: &UnifiedMessage| {
+        !(m.client.as_str() == crate::sessions::factory_cloud::CLIENT_ID
+            && m.model_id.as_str() == crate::sessions::factory_cloud::SUBSCRIPTION_MODEL)
+            && include(m)
+    };
     // Reapplying the overlay is idempotent, including on an already merged vector.
     native.retain(|m| !m.dedup_key.as_deref().unwrap_or("").starts_with(KEY_PREFIX));
     let sessions: HashSet<(crate::sessions::SharedStr, crate::sessions::SharedStr)> = native
@@ -529,6 +537,24 @@ mod tests {
         merge(&mut n, r, f, |_| true);
         assert_eq!(n.iter().map(|m| total(&m.tokens)).sum::<i64>(), 100);
     }
+    #[test]
+    fn factory_subscription_cannot_reenter_reports_from_recovery() {
+        let mut archived = row("archive-day", 30);
+        archived.client = crate::sessions::factory_cloud::CLIENT_ID.into();
+        archived.model_id = crate::sessions::factory_cloud::SUBSCRIPTION_MODEL.into();
+        let mut analytics = row("analytics", 10);
+        analytics.client = archived.client.clone();
+        let mut native = Vec::new();
+        merge(
+            &mut native,
+            vec![archived.clone(), analytics],
+            vec![archived],
+            |_| true,
+        );
+        assert_eq!(native.len(), 1);
+        assert_eq!(total(&native[0].tokens), 10);
+    }
+
     #[test]
     fn restored_original_supersedes_archive() {
         let mut n = vec![row("missing", 150)];

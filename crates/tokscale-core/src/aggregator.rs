@@ -293,10 +293,10 @@ pub fn calculate_years_v2(contributions: &[DailyContributionV2]) -> Vec<YearSumm
     for c in contributions {
         // Guard against short/invalid date strings
         if c.date.len() < 4 {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "Warning: Skipping contribution with invalid date '{}' ({} tokens, ${:.4} cost)",
                 c.date, c.totals.tokens, c.totals.cost
-            );
+            ));
             continue;
         }
         let year = &c.date[0..4];
@@ -401,7 +401,8 @@ impl CostProvenanceAccumulator {
                 CostProvenance::estimated(estimate_source.unwrap_or(EstimateSource::Unknown))
             }
         };
-        self.add_usage(msg.tokens.total(), msg.cost, &provenance);
+        let sanitized_tokens = msg.tokens.clamped_non_negative();
+        self.add_usage(sanitized_tokens.total(), msg.cost, &provenance);
     }
 
     /// Fold a row using the same participation rule at every aggregation level.
@@ -538,7 +539,8 @@ impl DayAccumulator {
         msg: &UnifiedMessage,
         estimate_source: Option<EstimateSource>,
     ) {
-        let total_tokens = msg.tokens.total();
+        let sanitized_tokens = msg.tokens.clamped_non_negative();
+        let total_tokens = sanitized_tokens.total();
 
         self.totals.tokens = self.totals.tokens.saturating_add(total_tokens);
         self.totals.cost += msg.cost;
@@ -547,7 +549,7 @@ impl DayAccumulator {
             .messages
             .saturating_add(msg.message_count.max(0));
 
-        self.token_breakdown += &msg.tokens;
+        self.token_breakdown += &sanitized_tokens;
         self.provenance
             .add_message_with_estimate_source(msg, estimate_source);
 
@@ -586,7 +588,7 @@ impl DayAccumulator {
             client_entry.provider_id = format!("{}, {}", client_entry.provider_id, msg.provider_id);
         }
 
-        client_entry.tokens += &msg.tokens;
+        client_entry.tokens += &sanitized_tokens;
         client_entry.cost += msg.cost;
         client_entry.messages = client_entry
             .messages
@@ -730,7 +732,8 @@ impl Default for SessionAccumulator {
 
 impl SessionAccumulator {
     fn add_message(&mut self, msg: &UnifiedMessage) {
-        let total_tokens = msg.tokens.total();
+        let sanitized_tokens = msg.tokens.clamped_non_negative();
+        let total_tokens = sanitized_tokens.total();
 
         self.totals.tokens = self.totals.tokens.saturating_add(total_tokens);
         self.totals.cost += msg.cost;
@@ -739,7 +742,7 @@ impl SessionAccumulator {
             .messages
             .saturating_add(msg.message_count.max(0));
 
-        self.token_breakdown += &msg.tokens;
+        self.token_breakdown += &sanitized_tokens;
         self.provenance.add_message(msg);
 
         // Track tightest (client, provider, model) by cost contribution.
@@ -763,7 +766,7 @@ impl SessionAccumulator {
                 messages: 0,
                 cost_provenance: None,
             });
-        client_entry.tokens += &msg.tokens;
+        client_entry.tokens += &sanitized_tokens;
         client_entry.cost += msg.cost;
         client_entry.messages = client_entry
             .messages
@@ -994,7 +997,10 @@ mod tests {
             estimate_status: crate::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
         }
     }
@@ -1671,7 +1677,10 @@ mod tests {
             estimate_status: crate::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
             duration_ms: None,
         }
@@ -2320,5 +2329,191 @@ mod tests {
                 CostProvenance::estimated(EstimateSource::Mixed)
             );
         }
+    }
+
+    #[test]
+    fn test_negative_token_buckets_clamped_before_day_accumulation() {
+        let mut negative_msg = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        negative_msg.tokens = TokenBreakdown {
+            input: -100,
+            output: 10,
+            cache_read: 50,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: 0,
+        };
+        negative_msg.cost_source = crate::CostSource::Unknown;
+
+        // Alone on a day: totals, breakdown, client entry, and provenance must
+        // all observe sanitized non-negative buckets (total = 60, not -40).
+        let solo_days = aggregate_by_date_v2(vec![negative_msg.clone()]);
+        assert_eq!(solo_days.len(), 1);
+        assert_eq!(solo_days[0].totals.tokens, 60);
+        assert_eq!(solo_days[0].token_breakdown.input, 0);
+        assert_eq!(solo_days[0].token_breakdown.output, 10);
+        assert_eq!(solo_days[0].token_breakdown.cache_read, 50);
+        assert_eq!(
+            solo_days[0].token_breakdown.total(),
+            solo_days[0].totals.tokens
+        );
+        assert_eq!(solo_days[0].clients[0].tokens, solo_days[0].token_breakdown);
+        assert_eq!(
+            solo_days[0].totals.cost_provenance,
+            Some(CostProvenance::unknown())
+        );
+        assert_eq!(
+            solo_days[0].clients[0].cost_provenance,
+            Some(CostProvenance::unknown())
+        );
+
+        // Alongside a positive message on the same day/client: the negative
+        // bucket in message 1 must not cancel out positive input in message 2.
+        let mut positive_msg = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        positive_msg.tokens = TokenBreakdown {
+            input: 30,
+            output: 5,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: 0,
+        };
+        positive_msg.cost_source = crate::CostSource::Unknown;
+
+        let combined_days = aggregate_by_date_v2(vec![negative_msg, positive_msg]);
+        assert_eq!(combined_days.len(), 1);
+        assert_eq!(combined_days[0].totals.tokens, 95);
+        assert_eq!(combined_days[0].token_breakdown.input, 30);
+        assert_eq!(combined_days[0].token_breakdown.output, 15);
+        assert_eq!(combined_days[0].token_breakdown.cache_read, 50);
+        assert_eq!(
+            combined_days[0].token_breakdown.total(),
+            combined_days[0].totals.tokens
+        );
+        assert_eq!(
+            combined_days[0].clients[0].tokens,
+            combined_days[0].token_breakdown
+        );
+        assert_eq!(
+            combined_days[0]
+                .clients
+                .iter()
+                .map(|c| c.tokens.total())
+                .sum::<i64>(),
+            combined_days[0].totals.tokens
+        );
+    }
+
+    #[test]
+    fn test_negative_token_buckets_clamped_before_session_accumulation() {
+        let mut negative_msg = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        negative_msg.session_id = "sess-neg".into();
+        negative_msg.tokens = TokenBreakdown {
+            input: -100,
+            output: 10,
+            cache_read: 50,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: 0,
+        };
+        negative_msg.cost_source = crate::CostSource::Unknown;
+
+        let solo_sessions = aggregate_by_session_v2(vec![negative_msg.clone()]);
+        assert_eq!(solo_sessions.len(), 1);
+        assert_eq!(solo_sessions[0].totals.tokens, 60);
+        assert_eq!(solo_sessions[0].token_breakdown.input, 0);
+        assert_eq!(solo_sessions[0].token_breakdown.output, 10);
+        assert_eq!(solo_sessions[0].token_breakdown.cache_read, 50);
+        assert_eq!(
+            solo_sessions[0].token_breakdown.total(),
+            solo_sessions[0].totals.tokens
+        );
+        assert_eq!(
+            solo_sessions[0].clients[0].tokens,
+            solo_sessions[0].token_breakdown
+        );
+        assert_eq!(
+            solo_sessions[0].totals.cost_provenance,
+            Some(CostProvenance::unknown())
+        );
+        assert_eq!(
+            solo_sessions[0].clients[0].cost_provenance,
+            Some(CostProvenance::unknown())
+        );
+
+        let mut positive_msg = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        positive_msg.session_id = "sess-neg".into();
+        positive_msg.tokens = TokenBreakdown {
+            input: 30,
+            output: 5,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: 0,
+        };
+        positive_msg.cost_source = crate::CostSource::Unknown;
+
+        let combined_sessions = aggregate_by_session_v2(vec![negative_msg, positive_msg]);
+        assert_eq!(combined_sessions.len(), 1);
+        assert_eq!(combined_sessions[0].totals.tokens, 95);
+        assert_eq!(combined_sessions[0].token_breakdown.input, 30);
+        assert_eq!(combined_sessions[0].token_breakdown.output, 15);
+        assert_eq!(combined_sessions[0].token_breakdown.cache_read, 50);
+        assert_eq!(
+            combined_sessions[0].token_breakdown.total(),
+            combined_sessions[0].totals.tokens
+        );
+        assert_eq!(
+            combined_sessions[0].clients[0].tokens,
+            combined_sessions[0].token_breakdown
+        );
+        assert_eq!(
+            combined_sessions[0]
+                .clients
+                .iter()
+                .map(|c| c.tokens.total())
+                .sum::<i64>(),
+            combined_sessions[0].totals.tokens
+        );
+    }
+
+    #[test]
+    fn test_cache_write_1h_capped_at_sanitized_cache_write_before_accumulation() {
+        let mut msg1 = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        msg1.session_id = "sess-cw1h".into();
+        msg1.tokens = TokenBreakdown {
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: -10,
+            cache_write_1h: 20,
+            reasoning: 0,
+        };
+
+        let mut msg2 = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        msg2.session_id = "sess-cw1h".into();
+        msg2.tokens = TokenBreakdown {
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: 12,
+            cache_write_1h: 30,
+            reasoning: 0,
+        };
+
+        let days = aggregate_by_date_v2(vec![msg1.clone(), msg2.clone()]);
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].token_breakdown.cache_write, 12);
+        assert_eq!(days[0].token_breakdown.cache_write_1h, 12);
+        assert_eq!(days[0].clients[0].tokens.cache_write, 12);
+        assert_eq!(days[0].clients[0].tokens.cache_write_1h, 12);
+        assert_eq!(days[0].totals.tokens, 42);
+
+        let sessions = aggregate_by_session_v2(vec![msg1, msg2]);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].token_breakdown.cache_write, 12);
+        assert_eq!(sessions[0].token_breakdown.cache_write_1h, 12);
+        assert_eq!(sessions[0].clients[0].tokens.cache_write, 12);
+        assert_eq!(sessions[0].clients[0].tokens.cache_write_1h, 12);
+        assert_eq!(sessions[0].totals.tokens, 42);
     }
 }
