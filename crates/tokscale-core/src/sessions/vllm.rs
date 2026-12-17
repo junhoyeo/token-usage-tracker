@@ -4,6 +4,7 @@ use super::utils::for_each_json_line;
 use super::UnifiedMessage;
 use crate::TokenBreakdown;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Deserialize)]
@@ -59,7 +60,11 @@ fn public_model_id(raw: &str) -> Option<&str> {
         .rsplit(['/', '\\'])
         .next()?
         .trim();
-    (!matches!(name, "" | "." | "..")).then_some(name)
+    let path_like = has_drive || model.contains(['/', '\\']);
+    if matches!(name, "" | "." | "..") || (path_like && name.chars().nth(1).is_none()) {
+        return None;
+    }
+    Some(name)
 }
 
 impl Receipt {
@@ -139,6 +144,36 @@ pub fn parse_vllm_file(path: &Path) -> Vec<UnifiedMessage> {
     messages
 }
 
+/// Keep one copy of an equal receipt and none of a conflicting response ID.
+/// Run across the whole ledger after loading every file (including warm cache
+/// hits), so a later exact copy cannot resurrect an ID already in conflict.
+pub(crate) fn dedup_receipts(mut messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let mut first_by_id = HashMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        first_by_id
+            .entry(message.session_id.clone())
+            .and_modify(|first: &mut Option<usize>| {
+                if first.is_some_and(|previous| {
+                    let previous = &messages[previous];
+                    previous.model_id != message.model_id
+                        || previous.timestamp != message.timestamp
+                        || previous.tokens != message.tokens
+                }) {
+                    *first = None;
+                }
+            })
+            .or_insert(Some(index));
+    }
+
+    let mut index = 0;
+    messages.retain(|message| {
+        let keep = first_by_id[&message.session_id] == Some(index);
+        index += 1;
+        keep
+    });
+    messages
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +209,8 @@ mod tests {
             ("./private/ExampleModel", "ExampleModel"),
             ("private/models/ExampleModel", "ExampleModel"),
             ("Org/ExampleModel", "Org/ExampleModel"),
+            ("Org/x", "Org/x"),
+            ("x", "x"),
         ] {
             let row = message(raw, 0, 0).unwrap();
             assert_eq!(row.model_id.as_ref(), expected, "{raw}");
@@ -187,7 +224,7 @@ mod tests {
 
     #[test]
     fn vllm_rejects_paths_without_a_model_name() {
-        for raw in ["/", r"C:\", "/models/..", "/models/ /", " "] {
+        for raw in ["/", r"C:\", "/models/..", "/models/ /", "/models/x", " "] {
             assert!(message(raw, 0, 0).is_none(), "{raw}");
         }
     }
