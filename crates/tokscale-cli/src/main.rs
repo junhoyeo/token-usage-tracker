@@ -12889,11 +12889,23 @@ mod tests {
         };
         assert_fidaryn_cache();
 
+        let warm_config = tempfile::TempDir::new().unwrap();
+        // The warm writer must populate a different profile's empty TUI cache.
+        // EnvRestore above restores the original override when the test ends.
+        unsafe { std::env::set_var("TOKSCALE_CONFIG_DIR", warm_config.path()) };
         std::fs::write(
-            config.path().join("settings.json"),
+            warm_config.path().join("settings.json"),
             r#"{"defaultClients":["fidaryn-code"]}"#,
         )
         .unwrap();
+        assert!(matches!(
+            tui::load_cache(
+                &enabled,
+                &tui::TUI_DEFAULT_GROUP_BY,
+                &tui::CacheReportScope::default(),
+            ),
+            tui::CacheResult::Miss
+        ));
         run_warm_tui_cache().unwrap();
         assert_fidaryn_cache();
     }
