@@ -3158,25 +3158,27 @@ pub fn run_cursor_sync(
 
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-        return Ok(());
-    }
-
-    println!("\n  {}\n", "Cursor IDE - Sync".cyan());
-    if result.synced {
-        let cached = format!("{} usage event(s) in updated Cursor caches.", result.rows);
-        if let Some(error) = result.error {
-            println!("{}", format!("  Cursor sync incomplete. {cached}").yellow());
-            println!("{}", format!("  Warning: {error}").yellow());
-        } else {
-            println!("{}", format!("  {cached}").green());
-        }
-    } else if let Some(error) = result.error {
-        println!("{}", format!("  Sync failed: {}", error).red());
     } else {
-        println!("{}", "  Sync failed.".red());
+        println!("\n  {}\n", "Cursor IDE - Sync".cyan());
+        if result.synced {
+            println!("  {} usage event(s) in updated Cursor caches.", result.rows);
+        }
     }
-    println!();
+    manual_sync_completion(&result)
+}
 
+// A persisted checkpoint is progress, not a successful explicit sync. Emit the
+// JSON first so automation can still read the cached row count and diagnostic.
+fn manual_sync_completion(result: &SyncCursorResult) -> Result<()> {
+    if !result.synced {
+        anyhow::bail!(
+            "Cursor sync failed: {}",
+            result.error.as_deref().unwrap_or("no account updated")
+        );
+    }
+    if let Some(error) = &result.error {
+        anyhow::bail!("Cursor sync incomplete: {error}");
+    }
     Ok(())
 }
 
@@ -3198,6 +3200,20 @@ mod tests {
     use serial_test::serial;
     use std::collections::HashMap;
     use tempfile::TempDir;
+
+    #[test]
+    fn explicit_sync_requires_complete_coverage_even_when_rows_are_cached() {
+        let mut result = SyncCursorResult {
+            synced: true,
+            rows: 14_724,
+            error: Some("still pending".to_string()),
+        };
+        assert!(manual_sync_completion(&result).is_err());
+        result.error = None;
+        assert!(manual_sync_completion(&result).is_ok());
+        result.synced = false;
+        assert!(manual_sync_completion(&result).is_err());
+    }
 
     struct EnvVarGuard {
         name: &'static str,

@@ -3714,11 +3714,17 @@ fn test_cursor_logout_blocks_implicit_desktop_reimport_until_explicit_login() {
     }
 
     // Only an explicit Cursor command restores discovery.
-    cmd_with_home(tmp.path())
+    // The explicit command still restores discovery, but the fixture has no
+    // reachable API. Keep stdout parseable without signaling a full sync.
+    let output = cmd_with_home(tmp.path())
         .env("APPDATA", tmp.path().join("AppData/Roaming"))
-        .args(["cursor", "sync", "--json", "--timeout", "1"])
-        .assert()
-        .success();
+        .args(["cursor", "sync", "--json", "--timeout", "1", "--no-spinner"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert_eq!(status["synced"], false);
+    assert!(status["error"].is_string());
     assert!(
         credentials.exists(),
         "an explicit `cursor sync` must restore desktop discovery"
