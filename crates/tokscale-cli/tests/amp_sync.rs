@@ -148,12 +148,12 @@ fn invalid_exports_are_not_cached() {
         (
             "T-trailing",
             br#"{"id":"T-trailing","messages":[]}null"#,
-            "trailing characters",
+            "invalid syntax",
         ),
         (
             "T-malformed",
             br#"{"id":"T-malformed","messages":[{"content":"bad\q"}]}"#,
-            "invalid escape",
+            "invalid syntax",
         ),
         (
             "T-invalid-utf8",
@@ -164,6 +164,11 @@ fn invalid_exports_are_not_cached() {
             "T-unpaired",
             br#"{"id":"T-unpaired","title":"\ud83e"}"#,
             "unpaired surrogate",
+        ),
+        (
+            "T-redacted",
+            br#"{"id":"T-redacted","created":"synthetic diagnostic secret"}"#,
+            "unexpected field type or shape",
         ),
     ];
     // Execute each alone because the sync reports only the first error.
@@ -178,6 +183,7 @@ fn invalid_exports_are_not_cached() {
             result["error"].as_str().unwrap().contains(error),
             "{result}"
         );
+        assert!(!result.to_string().contains("synthetic diagnostic secret"));
         assert!(!amp.cache().join(format!("threads/{id}.json")).exists());
     }
 }
@@ -206,10 +212,10 @@ fn streamed_export_preserves_timeout_and_stderr_handling() {
 
     let amp = FakeAmp::new(&["T-timeout"]);
     let start = std::time::Instant::now();
-    let (success, result) = amp.sync(Some("1"));
+    let (success, result) = amp.sync(Some("5"));
     assert!(!success, "{result}");
-    assert_eq!(result["remaining"], 1);
-    assert_eq!(result["complete"], false);
+    assert_eq!(result["remaining"], 1, "{result}");
+    assert_eq!(result["complete"], false, "{result}");
     assert!(start.elapsed() < std::time::Duration::from_secs(15));
     assert!(!amp.cache().join("threads/T-timeout.json").exists());
     let pid: libc::pid_t = fs::read_to_string(amp.home.path().join("timeout.pid"))

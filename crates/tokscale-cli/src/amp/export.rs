@@ -4,13 +4,14 @@ use serde::Deserialize;
 use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Cursor, Read};
-use tokio::io::AsyncReadExt;
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc;
-use tokscale_core::sessions::amp::{AmpMessage, AmpThread};
+use tokscale_core::sessions::amp::{AmpMessage, AmpThread, AmpUsageEvent, AmpUsageLedger};
 
 // Bound the fields deserialized into memory, not the discarded conversation.
 const MAX_PROJECTED_INPUT_BYTES: usize = 16 * 1024 * 1024;
+// Compact JSON records can grow much larger when decoded to structs.
+const MAX_RETAINED_RECORDS: usize = 50_000;
 // serde_json's IgnoredAny does not apply its normal recursion limit.
 const MAX_JSON_DEPTH: usize = 128;
 
@@ -18,6 +19,8 @@ pub(super) async fn drain_export(
     mut stdout: ChildStdout,
     expected_id: String,
 ) -> io::Result<Result<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+
     let (tx, rx) = mpsc::channel(2);
     // The blocking parser owns only the channel. Dropping this drain on timeout
     // closes the pipe and wakes the parser instead of leaving a blocked reader.
@@ -190,8 +193,43 @@ impl Read for ChunkReader {
 
 #[derive(Default)]
 struct Budget {
-    used: Cell<usize>,
-    keep: Cell<bool>,
+    bytes: Cell<usize>,
+    skipping: Cell<bool>,
+    limit: Cell<Option<Limit>>,
+}
+
+#[derive(Clone, Copy)]
+enum Limit {
+    InputBytes,
+    Records,
+}
+
+impl Budget {
+    fn sanitize_error(&self, error: serde_json::Error) -> anyhow::Error {
+        use serde_json::error::Category;
+
+        match self.limit.get() {
+            Some(Limit::InputBytes) => return anyhow::anyhow!(
+                "Amp thread usage projection exceeds its {MAX_PROJECTED_INPUT_BYTES} byte input budget"
+            ),
+            Some(Limit::Records) => return anyhow::anyhow!(
+                "Amp thread usage projection exceeds {MAX_RETAINED_RECORDS} retained records of one kind"
+            ),
+            None => {}
+        }
+        // Serde's Display can include the contents of an unexpected string.
+        let reason = match error.classify() {
+            Category::Io => "input read failed",
+            Category::Syntax => "invalid syntax",
+            Category::Data => "unexpected field type or shape",
+            Category::Eof => "unexpected end of input",
+        };
+        anyhow::anyhow!(
+            "invalid Amp thread export JSON: {reason} at line {} column {}",
+            error.line(),
+            error.column()
+        )
+    }
 }
 
 struct BudgetedReader<'a, R> {
@@ -201,18 +239,16 @@ struct BudgetedReader<'a, R> {
 
 impl<R: Read> Read for BudgetedReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.budget.keep.get() {
-            return self.reader.read(buf);
-        }
-        let used = self.budget.used.get();
         let read = self.reader.read(buf)?;
-        if read > MAX_PROJECTED_INPUT_BYTES - used {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Amp thread usage projection exceeds its {MAX_PROJECTED_INPUT_BYTES} byte input budget"),
-            ));
+        if self.budget.skipping.get() {
+            return Ok(read);
         }
-        self.budget.used.set(used + read);
+        let used = self.budget.bytes.get();
+        if read > MAX_PROJECTED_INPUT_BYTES - used {
+            self.budget.limit.set(Some(Limit::InputBytes));
+            return Err(io::Error::other("Amp export input budget exhausted"));
+        }
+        self.budget.bytes.set(used + read);
         Ok(read)
     }
 }
@@ -221,11 +257,13 @@ impl<R: Read> Read for BudgetedReader<'_, R> {
 struct Projection<'a>(&'a Budget);
 
 impl Projection<'_> {
-    fn keep<T>(self, read: impl FnOnce() -> T) -> T {
-        self.0.keep.set(true);
-        let value = read();
-        self.0.keep.set(false);
-        value
+    fn skip<'de, M: MapAccess<'de>>(self, map: &mut M) -> Result<(), M::Error> {
+        // Only IgnoredAny can consume bytes outside the budget: it validates
+        // the JSON value without allocating its strings or collection items.
+        self.0.skipping.set(true);
+        let result = map.next_value::<IgnoredAny>();
+        self.0.skipping.set(false);
+        result.map(drop)
     }
 }
 
@@ -254,37 +292,52 @@ impl<'de> Visitor<'de> for Projection<'_> {
             usage_ledger: None,
             messages: None,
         };
-        while let Some(key) = self.keep(|| map.next_key())? {
+        while let Some(key) = map.next_key()? {
             match key {
-                ThreadField::Id => thread.id = self.keep(|| map.next_value())?,
-                ThreadField::Created => thread.created = self.keep(|| map.next_value())?,
-                ThreadField::UsageLedger => thread.usage_ledger = self.keep(|| map.next_value())?,
-                ThreadField::Messages => thread.messages = map.next_value_seed(Messages(self))?,
-                ThreadField::Other => {
-                    map.next_value::<IgnoredAny>()?;
+                ThreadField::Id => thread.id = map.next_value()?,
+                ThreadField::Created => thread.created = map.next_value()?,
+                ThreadField::UsageLedger => {
+                    thread.usage_ledger = map.next_value_seed(Ledger(self))?
                 }
+                ThreadField::Messages => {
+                    thread.messages = map.next_value_seed(Records {
+                        projection: self,
+                        seed: Message(self),
+                        useful: |msg: &AmpMessage| {
+                            msg.role.as_deref() == Some("assistant")
+                                && msg
+                                    .usage
+                                    .as_ref()
+                                    .is_some_and(|usage| usage.model.is_some())
+                        },
+                    })?;
+                }
+                ThreadField::Other => self.skip(&mut map)?,
             }
         }
         Ok(thread)
     }
 }
 
-#[derive(Clone, Copy)]
-struct Messages<'a>(Projection<'a>);
+struct Records<'a, S, T> {
+    projection: Projection<'a>,
+    seed: S,
+    useful: fn(&T) -> bool,
+}
 
-impl<'de> DeserializeSeed<'de> for Messages<'_> {
-    type Value = Option<Vec<AmpMessage>>;
+impl<'de, S: DeserializeSeed<'de, Value = T> + Copy, T> DeserializeSeed<'de> for Records<'_, S, T> {
+    type Value = Option<Vec<T>>;
 
     fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
         de.deserialize_option(self)
     }
 }
 
-impl<'de> Visitor<'de> for Messages<'_> {
-    type Value = Option<Vec<AmpMessage>>;
+impl<'de, S: DeserializeSeed<'de, Value = T> + Copy, T> Visitor<'de> for Records<'_, S, T> {
+    type Value = Option<Vec<T>>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of Amp messages")
+        f.write_str("an array of Amp usage records")
     }
 
     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -295,14 +348,81 @@ impl<'de> Visitor<'de> for Messages<'_> {
         de.deserialize_seq(self)
     }
 
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-        let mut messages = Vec::new();
-        while let Some(message) = seq.next_element_seed(Message(self.0))? {
-            if message.usage.is_some() {
-                messages.push(message);
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut retained = Vec::new();
+        while let Some(record) = seq.next_element_seed(self.seed)? {
+            if !(self.useful)(&record) {
+                continue;
+            }
+            if retained.len() == MAX_RETAINED_RECORDS {
+                self.projection.0.limit.set(Some(Limit::Records));
+                return Err(serde::de::Error::custom("too many Amp usage records"));
+            }
+            retained.push(record);
+        }
+        Ok(Some(retained))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "camelCase")]
+enum LedgerField {
+    Events,
+    #[serde(other)]
+    Other,
+}
+
+struct Ledger<'a>(Projection<'a>);
+
+impl<'de> DeserializeSeed<'de> for Ledger<'_> {
+    type Value = Option<AmpUsageLedger>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Ledger<'_> {
+    type Value = Option<AmpUsageLedger>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an Amp usage ledger object")
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_map(self)
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut events = None;
+        while let Some(key) = map.next_key()? {
+            match key {
+                LedgerField::Events => {
+                    events = map.next_value_seed(Records {
+                        projection: self.0,
+                        seed: Event,
+                        useful: |event: &AmpUsageEvent| event.model.is_some(),
+                    })?;
+                }
+                LedgerField::Other => self.0.skip(&mut map)?,
             }
         }
-        Ok(Some(messages))
+        Ok(Some(AmpUsageLedger { events }))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Event;
+
+impl<'de> DeserializeSeed<'de> for Event {
+    type Value = AmpUsageEvent;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        AmpUsageEvent::deserialize(de)
     }
 }
 
@@ -340,14 +460,12 @@ impl<'de> Visitor<'de> for Message<'_> {
             message_id: None,
             usage: None,
         };
-        while let Some(key) = self.0.keep(|| map.next_key())? {
+        while let Some(key) = map.next_key()? {
             match key {
-                MessageField::Role => message.role = self.0.keep(|| map.next_value())?,
-                MessageField::MessageId => message.message_id = self.0.keep(|| map.next_value())?,
-                MessageField::Usage => message.usage = self.0.keep(|| map.next_value())?,
-                MessageField::Other => {
-                    map.next_value::<IgnoredAny>()?;
-                }
+                MessageField::Role => message.role = map.next_value()?,
+                MessageField::MessageId => message.message_id = map.next_value()?,
+                MessageField::Usage => message.usage = map.next_value()?,
+                MessageField::Other => self.0.skip(&mut map)?,
             }
         }
         Ok(message)
@@ -365,11 +483,71 @@ pub(super) fn project_export(reader: impl Read, expected_id: &str) -> Result<Vec
     let mut de = serde_json::Deserializer::from_reader(reader);
     let thread = de
         .deserialize_map(Projection(&budget))
-        .context("invalid Amp thread export JSON")?;
-    de.end().context("invalid Amp thread export JSON")?;
+        .map_err(|error| budget.sanitize_error(error))?;
+    de.end().map_err(|error| budget.sanitize_error(error))?;
     anyhow::ensure!(
         thread.id.as_deref() == Some(expected_id),
         "thread export has unexpected id"
     );
     Ok(serde_json::to_vec(&thread)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversized_strings_at_map_and_array_boundaries() {
+        for prefix in [
+            &b"\""[..],
+            br#"{"id":"T-test","messages":""#,
+            br#"{"id":"T-test","messages":[""#,
+            br#"{"id":"T-test","usageLedger":""#,
+            br#"{"id":"T-test","usageLedger":{"events":""#,
+        ] {
+            let input = prefix
+                .chain(io::repeat(b'x').take((MAX_PROJECTED_INPUT_BYTES + 1) as u64))
+                .chain(b"\"".as_slice());
+            let error = project_export(input, "T-test").unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("input budget"), "{error}");
+            assert!(!error.contains("xxx"));
+        }
+    }
+
+    #[test]
+    fn ignores_empty_records_without_spending_the_retained_record_limit() {
+        let skipped = "{},".repeat(MAX_RETAINED_RECORDS + 1);
+        let export = format!(
+            r#"{{"id":"T-test","messages":[{skipped}{{"role":"assistant","usage":{{"model":"sample"}}}}],"usageLedger":{{"events":[{skipped}{{"model":"sample"}}]}}}}"#,
+        );
+        let projected = project_export(export.as_bytes(), "T-test").unwrap();
+        let projected: AmpThread = serde_json::from_slice(&projected).unwrap();
+        assert_eq!(projected.messages.unwrap().len(), 1);
+        assert_eq!(projected.usage_ledger.unwrap().events.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn caps_retained_messages_and_ledger_events() {
+        for (start, record, end) in [
+            (
+                r#"{"id":"T-test","messages":["#,
+                r#"{"role":"assistant","usage":{"model":"sample"}}"#,
+                "]}",
+            ),
+            (
+                r#"{"id":"T-test","usageLedger":{"events":["#,
+                r#"{"model":"sample"}"#,
+                "]}}",
+            ),
+        ] {
+            let repeated = format!("{record},").repeat(MAX_RETAINED_RECORDS);
+            let at_limit = format!("{start}{repeated}");
+            let at_limit = format!("{}{end}", at_limit.strip_suffix(',').unwrap());
+            assert!(project_export(at_limit.as_bytes(), "T-test").is_ok());
+            let over_limit = format!("{start}{repeated}{record}{end}");
+            let error = project_export(over_limit.as_bytes(), "T-test").unwrap_err();
+            assert!(error.to_string().contains("retained records"), "{error}");
+        }
+    }
 }
