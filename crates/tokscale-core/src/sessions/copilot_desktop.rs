@@ -171,11 +171,15 @@ pub(crate) fn shutdown_deltas(
 
         let (peak, peak_proven) = peaks
             .entry(snapshot.model.clone())
-            .or_insert((current, false));
-        // Only subtract from a delta when both endpoints support inclusive
-        // output. A mixed peak after a reset is not a proved endpoint.
-        *peak_proven =
+            .or_insert((current, snapshot.output_includes_reasoning));
+        // Evidence belongs to the output/reasoning peak, not to the latest
+        // event. A replay cannot change it; a mixed advancing peak has no
+        // single endpoint that proves the overlap.
+        let proves_endpoint =
             snapshot.output_includes_reasoning && current[1] >= peak[1] && current[4] >= peak[4];
+        if current[1] > peak[1] || current[4] > peak[4] {
+            *peak_proven = proves_endpoint;
+        }
         for (index, value) in current.iter().enumerate() {
             peak[index] = peak[index].max(*value);
         }
@@ -183,7 +187,7 @@ pub(crate) fn shutdown_deltas(
         let Some((baseline, baseline_proven)) = baseline else {
             continue;
         };
-        snapshot.output_includes_reasoning = baseline_proven && *peak_proven;
+        snapshot.output_includes_reasoning = baseline_proven && proves_endpoint;
         let mut delta = UsageBuckets::default();
         for (index, value) in current.iter().enumerate() {
             delta[index] = value.saturating_sub(baseline[index]).max(0);

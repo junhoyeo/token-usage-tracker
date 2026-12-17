@@ -98,19 +98,26 @@ pub(crate) fn parse_copilot_session_state_with_coverage(path: &Path) -> (Vec<Cop
     let mut first_usage_timestamp: Option<i64> = None;
 
     let mut read_ok = true;
-    let reader = BufReader::new(file);
-    for (line_idx, line) in reader.lines().enumerate() {
-        let line = match line {
-            Ok(line) => line,
-            Err(err) => {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    for line_idx in 0.. {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
                 read_ok = false;
-                if err.kind() == std::io::ErrorKind::InvalidData {
-                    continue;
-                }
                 break;
             }
-        };
-        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        }
+        let decoded = std::str::from_utf8(&line).map_or_else(
+            |_| {
+                read_ok = false;
+                String::from_utf8_lossy(&line)
+            },
+            std::borrow::Cow::Borrowed,
+        );
+        let trimmed = decoded.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
@@ -693,6 +700,17 @@ mod tests {
             assert_eq!(request.duplicated_output, delta.duplicated_output);
         }
 
+        // A lower, unproven replay cannot clear evidence for the unchanged peak.
+        let replay = r#"{"type":"session.shutdown","id":"reset","timestamp":"2026-12-03T05:01:03Z","data":{"modelMetrics":{"gpt-6-luna":{"usage":{"inputTokens":100,"outputTokens":40,"reasoningTokens":20}}}}}"#;
+        std::fs::write(
+            &path,
+            format!("{}\n{prefix}\n{replay}\n{shutdown}\n", lines[0]),
+        )
+        .unwrap();
+        let (deltas, _) = parse_copilot_session_state_with_coverage(&path);
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[1].duplicated_output, 184);
+
         // A later endpoint alone cannot prove a delta against a legacy one.
         prefix["data"]["modelMetrics"]["gpt-6-luna"]["tokenDetails"] = Value::Null;
         shutdown["id"] = Value::from("final-shutdown");
@@ -700,6 +718,31 @@ mod tests {
         let (deltas, _) = parse_copilot_session_state_with_coverage(&path);
         assert_eq!(deltas.len(), 2);
         assert!(deltas.iter().all(|delta| delta.duplicated_output == 0));
+    }
+
+    #[test]
+    fn keeps_usage_on_lossy_lines_without_certifying_coverage() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let fixture = include_str!("../../tests/fixtures/copilot-native-inclusive.jsonl");
+        let broken = fixture.replacen(
+            "\"type\":\"session.usage_record\"",
+            "\"note\":\"BAD_UTF8\",\"type\":\"session.usage_record\"",
+            1,
+        );
+        let bad_idx = broken.find("BAD_UTF8").unwrap();
+        let mut bytes = broken.into_bytes();
+        bytes[bad_idx] = 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        let (rows, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(!complete);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.message.tokens.total())
+                .sum::<i64>(),
+            52_647
+        );
     }
 
     #[test]
