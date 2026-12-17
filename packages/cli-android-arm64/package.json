@@ -1,6 +1,6 @@
 {
   "name": "@tokscale/cli-android-arm64",
-  "version": "4.26.0",
+  "version": "4.26.1",
   "description": "tokscale CLI binary for android arm64 (Termux)",
   "license": "MIT",
   "type": "module",
