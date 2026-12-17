@@ -92,7 +92,7 @@
 | <img width="48px" src=".github/assets/client-antigravity.png" alt="Antigravity IDE Extension" /> | [Antigravity IDE Extension](https://www.antigravity.google/docs/ide/extensions/) | `~/.gemini/antigravity/conversations/*.db` (local SQLite, read directly) |
 | <img width="48px" src=".github/assets/client-trae.png" alt="Trae" /> | [Trae IDE](https://www.trae.ai/) / [Trae Solo](https://www.trae.ai/solo) (international) | Cached via `tokscale trae sync` to `~/.config/tokscale/trae-cache/sessions/*.json` (account-level usage from the official API) |
 | <img width="48px" src="https://github.com/warpdotdev.png" alt="Warp" /> | [Warp](https://www.warp.dev/) / Oz | Cached via `tokscale warp sync` to `~/.config/tokscale/warp-cache/usage.json` (aggregate requests and spend only; no token transcripts) |
-| <img width="48px" src="https://github.com/xai-org.png" alt="Grok Build" /> | Grok Build | `$GROK_HOME/sessions/*/*/updates.jsonl` (fallback: `~/.grok/sessions/*/*/updates.jsonl`) |
+| <img width="48px" src="https://github.com/xai-org.png" alt="Grok Build" /> | Grok Build | `$GROK_HOME/sessions/*/*/updates.jsonl`, `$GROK_HOME/agent-host/sessions/*/usage.json` (fallback: `~/.grok/`) |
 | <img width="48px" src=".github/assets/client-zed.webp" alt="Zed Agent" /> | [Zed Agent](https://zed.dev/docs/ai/agent-panel) | `~/.local/share/zed/threads/threads.db` (macOS: `~/Library/Application Support/Zed/threads/threads.db`; Windows: `%LOCALAPPDATA%/Zed/threads/threads.db`; Zed-hosted models and native ChatGPT subscription threads, excluding external ACP agents) |
 | <img width="48px" src="https://github.com/kirodotdev.png" alt="Kiro" /> | Kiro | `~/.kiro/sessions/cli/*.json` (+ `*.jsonl`), `~/.local/share/kiro-cli/data.sqlite3` (macOS: `~/Library/Application Support/kiro-cli/data.sqlite3`), and Kiro IDE globalStorage snapshots (`Kiro/User/globalStorage/kiro.kiroagent`; macOS Application Support, Linux `~/.config/Kiro`, Windows `%APPDATA%\Kiro`) |
 | <img width="48px" src="https://github.com/cline.png" alt="Cline" /> | [Cline](https://github.com/cline/cline) | VS Code globalStorage tasks (Linux: `~/.config/Code/...`; macOS: `~/Library/Application Support/Code/...`; Windows: `%APPDATA%\Code\...`; server: `~/.vscode-server/data/User/globalStorage/saoudrizwan.claude-dev/tasks/`) + Cline CLI sessions (first available root, in order: `$CLINE_SESSION_DATA_DIR`, `$CLINE_DATA_DIR/sessions/`, `$CLINE_DIR/data/sessions/`, fallback `~/.cline/data/sessions/`; blank/whitespace-only environment values are ignored) |
@@ -116,7 +116,7 @@
 | <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | Re-attributed from other sources via `hf:` model prefix or `synthetic` provider (+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`) |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd` (or `session.jsonl` when written uncompressed, plus versioned `session.v<N>.jsonl[.zstd]` spellings; override via `DSH_HOME`) |
 | <img width="48px" src="https://github.com/MiniMax-AI.png" alt="MiniMax Code" /> | [MiniMax Code](https://github.com/MiniMax-AI) | `~/.config/tokscale/headless/mcode/*.jsonl` (headless capture of `mcode exec --output-format stream-json`; override via `TOKSCALE_HEADLESS_DIR`), [optional shared runtime history](#minimax-code-runtime-history) |
-| <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/<sessionId>/usage-v2.json` (per-session aggregates) |
+| <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/v2/<sessionId>/log.jsonl` or legacy `~/.fx/sessions/<sessionId>/usage-v2.json` (per-session aggregates) |
 | <img width="48px" src="https://github.com/meta-models.png" alt="Muse Code" /> | [Muse Code](https://dev.meta.ai/docs/muse-code) | `~/.local/share/muse/sessions/**/session.jsonl` (same XDG-style path on Windows; subagent transcripts under `subagent/<uuid>/` included) |
 | <img width="48px" src=".github/assets/client-aside.png" alt="Aside" /> | [Aside](https://asidehq.com) | `~/.aside/u/<account>/sessions/<session>/messages.jsonl` |
 | <img width="48px" src="https://github.com/mistralai.png" alt="Mistral Vibe" /> | [Mistral Vibe](https://github.com/mistralai/mistral-vibe) | `~/.vibe/logs/session/<session-dir>/meta.json` (same path on Windows; override the root via `VIBE_HOME`) |
@@ -320,6 +320,7 @@ The interactive TUI mode provides:
   - `g`: Open group-by picker dialog (model, client+model, client+provider+model, workspace+model, session+model, client+session+model)
   - `h`: Toggle Daily/Hourly chart granularity (Overview tab)
   - `v`: Toggle Table/Profile view (Hourly tab)
+  - In Stats, use `m` to choose a metric, `f` to filter sources, and `M` to filter models. The calendar, summary and footer cover the last 52 weeks (364 local dates including today) within the report filters. A session counts once if it used a selected model in that window.
   - `%`: Toggle cache reuse multiplier / input-token hit rate. The hit rate is the share of input tokens served from cache (cache reads divided by input + cache writes + cache reads). Rows with known incomplete cache or input counts show `—` (`-` in ASCII mode), including totals that contain those rows. The TUI remembers your choice.
   - `b`: Toggle subagent session roll-up into parent sessions (Sessions tab)
   - `y`: Copy selected row to clipboard
@@ -675,9 +676,9 @@ Devin Cloud and Factory Cloud are excluded from default submissions. A Devin ser
 
 ### Cursor IDE Commands
 
-Cursor IDE support uses Cursor's usage-events API. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
+Cursor IDE support uses Cursor's account usage and billing APIs. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
 
-When the Cursor desktop app is installed and signed in, reports, submit, and wrapped can import `cursorAuth/accessToken` from `state.vscdb` when no Cursor login is saved yet. Wrapped only does this when Cursor is included in the requested clients. Reports skip syncing while the usage cache is fresh. Whenever a sync runs, including explicit `tokscale cursor sync`, it refreshes the desktop token when available and can switch the active account to that desktop login. A saved login remains usable when no desktop session is available. Usage rows still come only from Cursor's usage-events API, not from local `~/.cursor` transcripts.
+When the Cursor desktop app is installed and signed in, reports, submit, and wrapped can import `cursorAuth/accessToken` from `state.vscdb` when no Cursor login is saved yet. Wrapped only does this when Cursor is included in the requested clients. Reports skip syncing while the usage cache is fresh. Whenever a sync runs, including explicit `tokscale cursor sync`, it refreshes the desktop token when available and can switch the active account to that desktop login. A saved login remains usable when no desktop session is available.
 
 Setup (desktop auto-login):
 
@@ -714,6 +715,9 @@ tokscale cursor sync --json
 # Give a slow or very large account more time (overall budget in seconds)
 tokscale cursor sync --timeout 600
 
+# Start Billing V2 or backfill it from a UTC date (YYYY-MM-DD)
+tokscale cursor sync --billing-since 2025-01-01
+
 # Switch active account (controls which account syncs to cursor-cache/usage.json)
 tokscale cursor switch work
 
@@ -748,7 +752,19 @@ When you log out, Tokscale moves cached usage to `cursor-cache/archive/` so it i
 }
 ```
 
-When an account has a JSON cache, Cursor sync fetches new usage plus the hour before that account's newest cached event. This bounded overlap refreshes recent billing corrections without downloading the full history on every report. Corrections older than this one-hour window remain as cached; older cached events are preserved, and a first sync without a usable cache still fetches the full history. Each account uses its own cache to determine the window. Only rows accepted by the report parser with positive timestamps no more than five minutes ahead of the sync's start time can set that window or stop pagination; other raw rows are preserved without advancing sync progress. A timed-out delta leaves the cache unchanged so the next sync cannot skip an incomplete interval.
+Ordinary sync uses the legacy usage endpoint for accounts that have not started Billing V2. Run `tokscale cursor sync --billing-since YYYY-MM-DD` to start Billing V2 or backfill from the given UTC date. Like other sync options, this command visits all saved accounts. Once an account cache has a `cursorBillingV2` section, subsequent syncs (including submit) continue Billing V2 for that account. The initial attempt checks recent usage as well as any older windows needed to reach the requested date. Each request window is at most seven days.
+
+Billing items are deduplicated by Billing V2 item ID. Legacy usage-events and Billing V2 share no stable request ID. A legacy row is replaced only when its timestamp, model, and four token counters uniquely match one V2 row. Tokscale retains the original legacy row in `cursorBillingV2.matchedLegacyEvents`. Ambiguous or unmatched overlaps remain in `cursorBillingV2.pendingEvents`, excluded from reports to avoid double-counting. Pending overlaps can remain unresolved if matching data never arrives.
+
+For V2-only rows, cost reports use Cursor's stated contracted USD charge when available, including zero. This is a billed charge, not a separate metered token price. Missing or non-USD amounts can fall back to local estimation. For an unchanged proven legacy match, a reported legacy metered cost takes precedence over the V2 charge.
+
+A fresh JSON cache also attempts to fetch older legacy history. Sibling `usage*.csv` files keep upstream scan/archive behavior: after a successful JSON write, the matching `usage*.csv` sibling is archived so reports do not double-count. Automatic CSV-to-ledger migration remains out of scope for this change. For accounts that stay on the legacy endpoint, the first sync still requests the full legacy history.
+
+After the first sync, each account fetches new usage plus the hour before the newest cached billing event to pick up recent corrections. History coverage (`cursorBillingV2.history`) is tracked separately from the incremental watermark. Only fully paginated windows advance it, including inspected empty windows. `tokscale cursor sync --billing-since YYYY-MM-DD` walks older windows from that date at UTC midnight. If a later window fails, previously completed windows in the same run remain saved.
+
+Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pendingBackfill`. A healthy sync clears older operational warnings and reports any still-unchecked portion of the stored range. Fully checking that range clears the pending status. Run the explicit sync again to resume unfinished older windows. Background sync keeps its short default budget.
+
+Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, a V2 request fails, or V2 returns no rows or only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
 
 ### Antigravity Commands
 
@@ -1665,7 +1681,7 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Kiro | `~/.kiro/sessions/cli/` and `~/.local/share/kiro-cli/data.sqlite3` | `%USERPROFILE%\.kiro\sessions\cli\` and `%USERPROFILE%\.local\share\kiro-cli\data.sqlite3` | Parses Kiro session files plus the Kiro CLI SQLite database when present |
 | Trae | `~/.config/tokscale/trae-cache/sessions/` | `%APPDATA%\tokscale\trae-cache\sessions\` | Synced once via `tokscale trae sync`; credentials are auto-discovered from any installed Trae IDE or Trae Solo desktop app |
 | Warp/Oz | `~/.config/tokscale/warp-cache/usage.json` | `%APPDATA%\tokscale\warp-cache\usage.json` | Synced via `tokscale warp sync`; aggregate requests and spend only, no token transcripts |
-| Grok Build | `~/.grok/sessions/` | `%USERPROFILE%\.grok\sessions\` | Configurable via `GROK_HOME` env var; parses `updates.jsonl` session updates |
+| Grok Build | `~/.grok/sessions/` | `%USERPROFILE%\.grok\sessions\` | Configurable via `GROK_HOME` env var; parses `updates.jsonl` session updates and `agent-host/sessions/*/usage.json` snapshots |
 | Jcode | `~/.jcode/sessions/` | `%USERPROFILE%\.jcode\sessions\` | Configurable via `JCODE_HOME` env var; parses `session_*.json` snapshots plus `session_*.journal.jsonl` sidecars |
 | MiMo Code | `~/.local/share/mimocode/` | `%USERPROFILE%\.local\share\mimocode\` | Uses XDG data directory; SQLite database `mimocode.db` |
 | Xiaomi MiMo AI | `~/.local/share/mimocode/` | `%USERPROFILE%\.local\share\mimocode\` | Shared engine store with MiMo Code; desktop sessions stamped `micode-desktop` when `session.version` starts with `desktop-` |
@@ -1801,7 +1817,7 @@ If you launched opencode with `OPENCODE_DB` pointing at a file outside `~/.local
 }
 ```
 
-Paths are merged with auto-discovery, deduped by canonical path, and non-existent entries are silently skipped (so stale config never breaks a scan). `opencode.db-wal`, `opencode.db-shm`, and other SQLite sidecars are rejected.
+Paths are merged with auto-discovery, deduped by canonical path, and non-existent entries are silently skipped (so stale config never breaks a scan). Auto-discovery checks `managed-data-accounts/opencode/<account>/data/opencode` under the Orca roots `~/Library/Application Support/orca`, `~/.config/orca`, and `~/AppData/Roaming/orca`. It also checks `$XDG_CONFIG_HOME/orca` on Linux or `%APPDATA%/orca` on Windows when that override is an absolute path; an explicit `--home` ignores these environment overrides. `opencode.db-wal`, `opencode.db-shm`, and other SQLite sidecars are rejected.
 
 If you keep sessions outside Tokscale's default home-root locations, you can also persist extra scan roots per client:
 
@@ -1887,6 +1903,8 @@ Account activity may cover usage outside this device's retained rollouts, but it
 
 Location: `~/.copilot/session-store.db` (CLI usage events; no OTEL required), `~/.copilot/otel/*.jsonl` or the explicit path in `COPILOT_OTEL_FILE_EXPORTER_PATH`, and Desktop `~/.copilot/data.db`
 
+When `COPILOT_HOME` is set, Tokscale looks for the Copilot stores, session-state and OTEL files under that directory instead of `~/.copilot`. An explicit `--home` ignores `COPILOT_HOME`; `COPILOT_OTEL_FILE_EXPORTER_PATH` is a separate input for scans that use environment paths.
+
 Copilot CLI usage is read from `session-store.db` by default. File-exported OpenTelemetry JSONL is still supported and wins per session when both exist. Enable OTEL before running Copilot:
 
 ```bash
@@ -1960,9 +1978,9 @@ Warp/Oz data is not fetched automatically by the root command. Run `tokscale war
 
 ### Grok Build
 
-Location: `$GROK_HOME/sessions/*/*/updates.jsonl` (fallback: `~/.grok/sessions/*/*/updates.jsonl`)
+Location: `$GROK_HOME/sessions/*/*/updates.jsonl` and `$GROK_HOME/agent-host/sessions/*/usage.json` (fallback: `~/.grok/`)
 
-Grok Build data is parsed directly from local session updates. Current logs expose cumulative `totalTokens` counters without a stable input/output split, so Tokscale records positive per-turn deltas as input tokens. `grok-composer-2.5-fast` is temporarily mapped to the Composer 2.5 Fast pricing override until a dedicated public price is available.
+Grok Build data is parsed from both legacy session updates and agent-host usage snapshots. Legacy updates expose cumulative `totalTokens` counters without a stable input/output split, so Tokscale records positive per-turn deltas as input tokens; agent-host snapshots preserve per-turn token buckets and reported costs. `grok-composer-2.5-fast` is temporarily mapped to the Composer 2.5 Fast pricing override until a dedicated public price is available.
 
 ### Jcode
 

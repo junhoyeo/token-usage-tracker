@@ -612,7 +612,13 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
     }
 
     if pattern == "mcode-runtime" {
-        return crate::sessions::mcode::runtime::manifests(Path::new(root));
+        return crate::sessions::mcode::runtime::manifests(Path::new(root))
+            .into_iter()
+            .map(|path| DiscoveredFile {
+                path,
+                regular_dirent: true,
+            })
+            .collect();
     }
 
     // #1153: `~/.config/Code/logs` can hold tens of thousands of entries
@@ -887,11 +893,58 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                             .unwrap_or(false)
                 }
                 "wire.jsonl" => file_name == "wire.jsonl",
-                // fx (vercel-labs/fx): one `usage-v2.json` per session
-                // directory under `~/.fx/sessions/<id>/`. WalkDir recursion
-                // picks up every session's snapshot.
-                "usage-v2.json" => file_name == "usage-v2.json",
+                "fx-usage" => {
+                    file_name == "usage-v2.json"
+                        || (file_name == "log.jsonl"
+                            && path.parent().and_then(Path::parent).is_some_and(|dir| {
+                                dir == Path::new(root).join("v2")
+                                    || (Path::new(root)
+                                        .file_name()
+                                        .is_some_and(|name| name == "v2")
+                                        && dir == Path::new(root))
+                            }))
+                }
                 "updates.jsonl" => file_name == "updates.jsonl",
+                "usage.json" => {
+                    file_name == "usage.json"
+                        && !path
+                            .parent()
+                            .is_some_and(|dir| dir.join("updates.jsonl").is_file())
+                }
+                "grok-home-root" => {
+                    let under_legacy_sessions =
+                        path.strip_prefix(Path::new(root)).ok().is_some_and(|rel| {
+                            let mut prev_is_agent_host = false;
+                            for comp in rel.components() {
+                                if let std::path::Component::Normal(name) = comp {
+                                    let Some(s) = name.to_str() else {
+                                        prev_is_agent_host = false;
+                                        continue;
+                                    };
+                                    if s.eq_ignore_ascii_case("sessions") && !prev_is_agent_host {
+                                        return true;
+                                    }
+                                    prev_is_agent_host = s.eq_ignore_ascii_case("agent-host");
+                                } else {
+                                    prev_is_agent_host = false;
+                                }
+                            }
+                            false
+                        });
+                    file_name == "updates.jsonl"
+                        || (file_name == "usage.json"
+                            && !under_legacy_sessions
+                            && !path
+                                .parent()
+                                .is_some_and(|dir| dir.join("updates.jsonl").is_file()))
+                }
+                "updates.jsonl|usage.json" => {
+                    file_name == "updates.jsonl"
+                        || (file_name == "usage.json"
+                            && !path
+                                .parent()
+                                .is_some_and(|dir| dir.join("updates.jsonl").is_file()))
+                }
                 "unified.jsonl" => file_name == "unified.jsonl",
                 "events.jsonl" => file_name == "events.jsonl",
                 // Muse Code: one `session.jsonl` per session directory at any
@@ -1009,6 +1062,47 @@ fn join_native_path(root: &std::path::Path, relative: &str) -> std::path::PathBu
     path
 }
 
+/// Additional conversation-database roots of Antigravity IDE/desktop extension installs.
+///
+/// Stable and Insiders builds use sibling application directories beneath the
+/// Gemini home. The client definition already scans the stable root under
+/// `<home>/.gemini`; add the IDE and Insiders siblings there, plus all three
+/// app roots under a distinct `GEMINI_CLI_HOME`. Explicit `--home` scans disable that override,
+/// and canonical Gemini homes are deduplicated before roots are expanded.
+fn additional_antigravity_extension_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let default_gemini_home = join_native_path(Path::new(home_dir), ".gemini");
+    let mut roots: Vec<_> = ["antigravity-ide", "antigravity-insiders"]
+        .into_iter()
+        .map(|app_dir| default_gemini_home.join(app_dir).join("conversations"))
+        .collect();
+
+    if use_env_roots {
+        let env_gemini_home = PathBuf::from(
+            PathRoot::EnvVar {
+                var: "GEMINI_CLI_HOME",
+                fallback_relative: ".gemini",
+            }
+            .resolve_with_env_strategy(home_dir, use_env_roots),
+        );
+        let default_key = std::fs::canonicalize(&default_gemini_home)
+            .unwrap_or_else(|_| default_gemini_home.clone());
+        let env_key =
+            std::fs::canonicalize(&env_gemini_home).unwrap_or_else(|_| env_gemini_home.clone());
+        if env_key != default_key {
+            roots.extend(
+                ["antigravity", "antigravity-ide", "antigravity-insiders"]
+                    .into_iter()
+                    .map(|app_dir| env_gemini_home.join(app_dir).join("conversations")),
+            );
+        }
+    }
+
+    roots
+}
+
 /// Discover Antigravity CLI conversations held in T3 Code's isolated
 /// per-provider homes.
 ///
@@ -1016,8 +1110,21 @@ fn join_native_path(root: &std::path::Path, relative: &str) -> std::path::PathBu
 /// differently named providers with their own roots. Restrict discovery to the
 /// single provider-home level and its known conversations directory, rather
 /// than recursing through the much larger brain/transcript trees underneath.
-fn discover_t3_antigravity_cli_conversation_roots(home_dir: &str) -> Vec<PathBuf> {
-    let providers_dir = join_native_path(Path::new(home_dir), ".t3/userdata/providers/antigravity");
+fn discover_t3_antigravity_cli_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let t3_home = if use_env_roots {
+        std::env::var("T3CODE_HOME")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(|value| expand_tilde_path_with_home(&value, home_dir))
+            .unwrap_or_else(|| PathBuf::from(home_dir).join(".t3"))
+    } else {
+        PathBuf::from(home_dir).join(".t3")
+    };
+    let providers_dir = join_native_path(&t3_home, "userdata/providers/antigravity");
     let Ok(providers) = std::fs::read_dir(providers_dir) else {
         return Vec::new();
     };
@@ -1034,7 +1141,7 @@ fn discover_t3_antigravity_cli_conversation_roots(home_dir: &str) -> Vec<PathBuf
 /// Electron's userData location varies by platform. Check the conventional
 /// home-relative layouts as well so an offline copy works with --home.
 /// An explicit home must never pick up the host's roaming/config directory.
-fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+fn orca_app_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let mut bases = ["AppData/Roaming", "Library/Application Support", ".config"]
         .map(|dir| join_native_path(Path::new(home_dir), dir))
         .to_vec();
@@ -1052,22 +1159,30 @@ fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> 
         }
     }
 
+    dedup_dbs_by_canonical_path(bases.into_iter().map(|base| base.join("orca")))
+}
+
+pub(crate) const ORCA_ANTIGRAVITY_SESSION_CONTAINERS: [&str; 2] =
+    ["agy-sessions", "antigravity-chat"];
+
+fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for base in dedup_dbs_by_canonical_path(bases) {
-        let agents = join_native_path(&base, "orca/agy-sessions");
-        let Ok(entries) = std::fs::read_dir(agents) else {
-            continue;
-        };
-        for agent in entries.flatten() {
-            if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+    for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
+        for container in ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
+            let Ok(entries) = std::fs::read_dir(orca_dir.join(container)) else {
                 continue;
-            }
-            let conversations = agent.path().join("conversations");
-            if conversations
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_dir())
-            {
-                roots.push(conversations);
+            };
+            for agent in entries.flatten() {
+                if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let conversations = agent.path().join("conversations");
+                if conversations
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
+                {
+                    roots.push(conversations);
+                }
             }
         }
     }
@@ -1083,11 +1198,27 @@ pub fn built_in_extra_scan_paths_for(
     let mut paths = Vec::new();
 
     if enabled.contains(&ClientId::AntigravityCli) {
+        let gemini_home = ClientId::AntigravityCli
+            .data()
+            .root
+            .resolve_with_env_strategy(home_dir, use_env_roots);
+        let acp = join_native_path(Path::new(&gemini_home), "antigravity-acp/conversations");
+        if acp.is_dir() {
+            paths.push((ClientId::AntigravityCli, acp));
+        }
         paths.extend(
-            discover_t3_antigravity_cli_conversation_roots(home_dir)
+            discover_t3_antigravity_cli_conversation_roots(home_dir, use_env_roots)
                 .into_iter()
                 .chain(orca_conversation_roots(home_dir, use_env_roots))
                 .map(|path| (ClientId::AntigravityCli, path)),
+        );
+    }
+
+    if enabled.contains(&ClientId::AntigravityExtension) {
+        paths.extend(
+            additional_antigravity_extension_conversation_roots(home_dir, use_env_roots)
+                .into_iter()
+                .map(|path| (ClientId::AntigravityExtension, path)),
         );
     }
 
@@ -1711,6 +1842,60 @@ pub(crate) fn discover_micode_dbs_in_dirs(dirs: impl IntoIterator<Item = PathBuf
     dedup_dbs_by_canonical_path(dirs.into_iter().flat_map(|dir| discover_micode_dbs(&dir)))
 }
 
+/// Discover Orca-managed OpenCode `data/opencode` directories across Orca
+/// application-data roots (`managed-data-accounts/opencode/<account-id>/data/opencode`).
+fn discover_orca_opencode_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut data_dirs = Vec::new();
+    for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
+        let Ok(entries) = std::fs::read_dir(join_native_path(
+            &orca_dir,
+            "managed-data-accounts/opencode",
+        )) else {
+            continue;
+        };
+        let mut accounts: Vec<_> = entries
+            .flatten()
+            .map(|entry| join_native_path(&entry.path(), "data/opencode"))
+            .filter(|path| path.is_dir())
+            .collect();
+        accounts.sort_unstable();
+        data_dirs.extend(accounts);
+    }
+    dedup_dbs_by_canonical_path(data_dirs)
+}
+
+/// Discover OpenCode SQLite databases across the primary XDG data dir,
+/// Orca-managed account data dirs, and explicit `scanner.opencodeDbPaths`.
+///
+/// Deduplicates databases by canonical path so symlinked aliases and repeated
+/// configurations collapse deterministically.
+pub fn discover_all_opencode_dbs(
+    home_dir: &str,
+    use_env_roots: bool,
+    extra_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let orca_data_dirs = discover_orca_opencode_data_dirs(home_dir, use_env_roots);
+    discover_opencode_dbs_across_roots(home_dir, use_env_roots, extra_paths, &orca_data_dirs)
+}
+
+fn discover_opencode_dbs_across_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+    extra_paths: &[PathBuf],
+    orca_data_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let xdg_data = PathRoot::XdgData.resolve_with_env_strategy(home_dir, use_env_roots);
+    let primary = join_native_path(Path::new(&xdg_data), "opencode");
+    let mut dbs = dedup_dbs_by_canonical_path(
+        std::iter::once(&primary)
+            .chain(orca_data_dirs)
+            .flat_map(|dir| discover_opencode_dbs(dir)),
+    );
+    merge_user_opencode_db_paths(&mut dbs, extra_paths);
+    dbs.sort_unstable();
+    dbs
+}
+
 /// Discover Devin CLI `sessions.db` files from the default path and any
 /// configured extra scan roots. Extra roots preserve the generic scanner's
 /// behavior: a root may be the database itself or a directory containing one
@@ -2215,7 +2400,7 @@ fn supports_extra_dir_scanning(client_id: ClientId) -> bool {
 
 fn push_unique_scan_task(
     tasks: &mut Vec<(ClientId, String, &'static str)>,
-    seen: &mut HashSet<(ClientId, PathBuf)>,
+    seen: &mut HashSet<(ClientId, PathBuf, &'static str)>,
     client_id: ClientId,
     raw_path: impl Into<PathBuf>,
 ) {
@@ -2237,7 +2422,7 @@ fn push_unique_scan_task(
 
 fn push_unique_scan_task_with_pattern(
     tasks: &mut Vec<(ClientId, String, &'static str)>,
-    seen: &mut HashSet<(ClientId, PathBuf)>,
+    seen: &mut HashSet<(ClientId, PathBuf, &'static str)>,
     client_id: ClientId,
     raw_path: impl Into<PathBuf>,
     pattern: &'static str,
@@ -2248,7 +2433,16 @@ fn push_unique_scan_task_with_pattern(
     }
 
     let key = std::fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
-    if seen.insert((client_id, key)) {
+    // Grok registers distinct file patterns (`updates.jsonl`, `grok-home-root`,
+    // `updates.jsonl|usage.json`, `usage.json`, `unified.jsonl`) that can
+    // share one canonical path, so its roots stay unique per pattern. Every
+    // other client keeps the one-walk-per-root dedup.
+    let pattern_key = if client_id == ClientId::Grok {
+        pattern
+    } else {
+        ""
+    };
+    if seen.insert((client_id, key, pattern_key)) {
         tasks.push((client_id, raw_path.to_string_lossy().to_string(), pattern));
     }
 }
@@ -2256,45 +2450,149 @@ fn push_unique_scan_task_with_pattern(
 /// Derive the Grok home directory from a scanned root path.
 ///
 /// The primary resolution (`ClientDef::resolve_path_with_env_strategy`) returns
-/// `<home>/sessions`, so a configured alternate root may point at the home
-/// itself, its `sessions` directory, or any nested workspace/session directory.
-/// The nearest ancestor named `sessions` (case-insensitively) is treated as the
-/// home's child in all of those cases.
-fn grok_home_from_scan_root(path: &Path) -> PathBuf {
-    if let Some(sessions_dir) = path.ancestors().find(|candidate| {
-        candidate
-            .file_name()
+/// `<home>/sessions`, while newer Grok Build releases store per-session usage
+/// under `<home>/agent-host/sessions/<id>/usage.json`. A configured alternate
+/// root may point at the home itself, its `sessions` or `agent-host`
+/// directory, `agent-host/sessions`, `logs/unified.jsonl`, or any nested
+/// workspace/session directory.
+pub fn grok_home_from_scan_root(path: &Path) -> PathBuf {
+    let is_named = |p: &Path, expected: &str| {
+        p.file_name()
             .and_then(|name| name.to_str())
-            .map(|name| name.eq_ignore_ascii_case("sessions"))
-            .unwrap_or(false)
-    }) {
-        if let Some(grok_home) = sessions_dir.parent() {
-            return grok_home.to_path_buf();
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    };
+    // If `path` itself already has Grok home children, keep it instead of
+    // climbing to an unrelated ancestor named `sessions` or `agent-host`.
+    if path.join("logs").join("unified.jsonl").is_file()
+        || path.join("agent-host").is_dir()
+        || (!is_named(path, "agent-host") && path.join("sessions").is_dir())
+    {
+        return path.to_path_buf();
+    }
+    // Single bottom-up pass so the nearest `sessions`, `agent-host`, or `logs`
+    // boundary wins instead of climbing past `agent-host` to an ancestor named
+    // `sessions`.
+    for ancestor in path.ancestors() {
+        if is_named(ancestor, "sessions") {
+            if let Some(parent) = ancestor.parent() {
+                if is_named(parent, "agent-host")
+                    && !parent.join("agent-host").is_dir()
+                    && !parent.join("logs").join("unified.jsonl").is_file()
+                {
+                    if let Some(grok_home) = parent.parent() {
+                        return grok_home.to_path_buf();
+                    }
+                }
+                return parent.to_path_buf();
+            }
+        } else if is_named(ancestor, "agent-host")
+            || (is_named(ancestor, "logs")
+                && (is_named(path, "unified.jsonl") || ancestor.join("unified.jsonl").is_file()))
+        {
+            if let Some(grok_home) = ancestor.parent() {
+                return grok_home.to_path_buf();
+            }
         }
     }
-
     path.to_path_buf()
 }
 
-/// Register the dual-source scan tasks for one Grok root.
+/// Whether an extra Grok root gets a dedicated `<grok_home>/agent-host/sessions`
+/// scan task from `push_grok_scan_tasks`, matching case-insensitive directory
+/// names even when the configured root itself does not exist yet. `tokscale
+/// clients` uses the same rule, so the paths it lists are the paths scanned.
+pub fn grok_extra_root_scans_agent_host_sessions(root: &Path, grok_home: &Path) -> bool {
+    let canonical_or_self = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canonical_root = canonical_or_self(root);
+    let canonical_home = canonical_or_self(grok_home);
+    if canonical_root == canonical_home
+        || canonical_root == canonical_or_self(&grok_home.join("sessions"))
+        || canonical_root == canonical_or_self(&grok_home.join("agent-host"))
+    {
+        return true;
+    }
+    root.parent() == Some(grok_home)
+        && root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("sessions") || name.eq_ignore_ascii_case("agent-host")
+            })
+}
+
+fn is_grok_legacy_sessions_path(root: &Path, grok_home: &Path) -> bool {
+    let canonical_or_self = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canonical_root = canonical_or_self(root);
+    if canonical_root == canonical_or_self(grok_home) {
+        return false;
+    }
+    if canonical_root.starts_with(canonical_or_self(&grok_home.join("sessions"))) {
+        return true;
+    }
+    root.strip_prefix(grok_home)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .is_some_and(|first| {
+            matches!(
+                first,
+                std::path::Component::Normal(name)
+                    if name
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("sessions"))
+            )
+        })
+}
+
+/// Register the multi-source scan tasks for one Grok root.
 ///
-/// A Grok root contributes both the legacy per-session rollups
-/// (`sessions/**/updates.jsonl`) and the per-inference token breakdowns
-/// (`logs/unified.jsonl`). The original root is always registered for
-/// `updates.jsonl` — `extraScanPaths` rows are recursive roots, so arbitrary
-/// nested layouts must keep matching — and the sibling `<home>/logs/unified.jsonl`
-/// task is derived from the root via [`grok_home_from_scan_root`].
+/// A Grok root contributes legacy per-session rollups
+/// (`sessions/**/updates.jsonl`), agent-host per-session usage snapshots
+/// (`agent-host/sessions/**/usage.json`), and per-inference token breakdowns
+/// (`logs/unified.jsonl`). Legacy `<home>/sessions` roots and any nested paths
+/// inside them are registered for `updates.jsonl` only, and `<home>` roots use
+/// `grok-home-root` to ignore `usage.json` under `<home>/sessions/**`, so Grok
+/// 1.x companion `usage.json` files are never parsed as agent-host snapshots.
+/// Other `extraScanPaths` roots are registered for `updates.jsonl|usage.json`
+/// (skipping any `usage.json` with a sibling `updates.jsonl`), while sibling
+/// `<home>/logs/unified.jsonl` and `<home>/agent-host/sessions` tasks are
+/// derived via [`grok_home_from_scan_root`].
 ///
 /// Running every Grok root — the resolved primary home and each
 /// `scanner.extraScanPaths.grok` entry — through this helper keeps alternate
-/// roots on the same dual-source discovery as the primary home.
-fn push_grok_dual_source_scan_tasks(
+/// roots on the same multi-source discovery as the primary home.
+fn push_grok_scan_tasks(
     tasks: &mut Vec<(ClientId, String, &'static str)>,
-    seen: &mut HashSet<(ClientId, PathBuf)>,
+    seen: &mut HashSet<(ClientId, PathBuf, &'static str)>,
     root: &Path,
+    known_home: Option<&Path>,
 ) {
-    push_unique_scan_task(tasks, seen, ClientId::Grok, root);
-    let grok_home = grok_home_from_scan_root(root);
+    let canonical_or_self = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let grok_home = known_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| grok_home_from_scan_root(root));
+    let root_pattern = if known_home.is_some() || is_grok_legacy_sessions_path(root, &grok_home) {
+        "updates.jsonl"
+    } else if canonical_or_self(root) == canonical_or_self(&grok_home) {
+        "grok-home-root"
+    } else {
+        "updates.jsonl|usage.json"
+    };
+    push_unique_scan_task_with_pattern(tasks, seen, ClientId::Grok, root, root_pattern);
+    // Register `<home>/agent-host/sessions` as its own root whenever the
+    // configured root names the home, its `sessions`, or its `agent-host`
+    // directory. The recursive walk does not follow symlinked child
+    // directories and a case-variant root may not exist at all, so relying on
+    // the root walk alone would miss usage files that `tokscale clients`
+    // reports as scanned. Per-file canonical dedup absorbs any overlap.
+    if known_home.is_some() || grok_extra_root_scans_agent_host_sessions(root, &grok_home) {
+        push_unique_scan_task_with_pattern(
+            tasks,
+            seen,
+            ClientId::Grok,
+            grok_home.join("agent-host").join("sessions"),
+            "usage.json",
+        );
+    }
     push_unique_scan_task_with_pattern(
         tasks,
         seen,
@@ -2447,8 +2745,8 @@ pub(crate) fn merge_user_opencode_db_paths(discovered: &mut Vec<PathBuf>, extra_
     }
 }
 
-pub(crate) fn discover_copilot_session_state_files(home_dir: &str) -> Vec<PathBuf> {
-    let session_state_dir = PathBuf::from(join_native(home_dir, ".copilot/session-state"));
+pub(crate) fn discover_copilot_session_state_files(copilot_home: &Path) -> Vec<PathBuf> {
+    let session_state_dir = copilot_home.join("session-state");
     let mut files = Vec::new();
     let entries = match std::fs::read_dir(&session_state_dir) {
         Ok(entries) => entries,
@@ -2702,7 +3000,7 @@ fn scan_all_clients_with_env_strategy_inner(
     const SCAN_WORKER_CEILING: usize = 4;
 
     let mut tasks: Vec<(ClientId, String, &str)> = Vec::new();
-    let mut seen_scan_roots: HashSet<(ClientId, PathBuf)> = HashSet::new();
+    let mut seen_scan_roots: HashSet<(ClientId, PathBuf, &'static str)> = HashSet::new();
     let mut devin_cli_roots: Vec<PathBuf> = Vec::new();
     let mut bb_roots: Vec<PathBuf> = Vec::new();
     // Every OpenClaw agents root the scan covers; each is also searched for
@@ -2750,9 +3048,15 @@ fn scan_all_clients_with_env_strategy_inner(
                 .data()
                 .resolve_path_with_env_strategy(home_dir, use_env_roots),
         );
-        // The resolved path is `<home>/sessions`; `push_grok_dual_source_scan_tasks`
-        // keeps it registered for `updates.jsonl` and derives `logs/unified.jsonl`.
-        push_grok_dual_source_scan_tasks(&mut tasks, &mut seen_scan_roots, &grok_sessions);
+        // The resolved path is `<home>/sessions`; pass its parent explicitly so
+        // a custom `GROK_HOME` named `agent-host` or `sessions` is never
+        // misclassified by the fallback path heuristic.
+        push_grok_scan_tasks(
+            &mut tasks,
+            &mut seen_scan_roots,
+            &grok_sessions,
+            grok_sessions.parent(),
+        );
     }
 
     for (client_id, path) in extra_scan_paths_for(scanner_settings, &enabled_with_lookups) {
@@ -2775,7 +3079,7 @@ fn scan_all_clients_with_env_strategy_inner(
         } else if client_id == ClientId::Bb {
             bb_roots.push(path);
         } else if client_id == ClientId::Grok {
-            push_grok_dual_source_scan_tasks(&mut tasks, &mut seen_scan_roots, &path);
+            push_grok_scan_tasks(&mut tasks, &mut seen_scan_roots, &path, None);
         } else if client_id == ClientId::Senpi {
             let user_state_dir = senpi_user_state_dir(home_dir);
             for child_root in discover_senpi_omo_children_roots(&path, user_state_dir.as_deref()) {
@@ -2921,11 +3225,7 @@ fn scan_all_clients_with_env_strategy_inner(
             } else if client_id == ClientId::Bb {
                 bb_roots.push(PathBuf::from(path));
             } else if client_id == ClientId::Grok {
-                push_grok_dual_source_scan_tasks(
-                    &mut tasks,
-                    &mut seen_scan_roots,
-                    &PathBuf::from(path),
-                );
+                push_grok_scan_tasks(&mut tasks, &mut seen_scan_roots, &PathBuf::from(path), None);
             } else {
                 if client_id == ClientId::OpenClaw {
                     openclaw_agent_roots.push(PathBuf::from(&path));
@@ -2936,36 +3236,20 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     if enabled.contains(&ClientId::OpenCode) {
-        let xdg_data = if use_env_roots {
-            std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| join_native(home_dir, ".local/share"))
-        } else {
-            join_native(home_dir, ".local/share")
-        };
-
         // OpenCode 1.2+: SQLite database(s) at ~/.local/share/opencode/opencode*.db
+        // plus Orca-managed accounts (`<orca>/managed-data-accounts/opencode/<id>/data/opencode`)
+        // and user-configured `scanner.opencodeDbPaths`.
         //
-        // opencode picks its db filename at build time based on the release
-        // channel: `latest`/`beta` use `opencode.db`, other channels use
-        // `opencode-<channel>.db` (e.g. `opencode-stable.db`). A single user
-        // can run multiple channels side by side, so we pick up every match
-        // under the data dir. See `getChannelPath` in
-        // opencode/packages/opencode/src/storage/db.ts for the source of
-        // the naming rule.
-        let opencode_data_dir = PathBuf::from(join_native(&xdg_data, "opencode"));
-        result.opencode_dbs = discover_opencode_dbs(&opencode_data_dir);
-
-        // Merge user-configured `scanner.opencodeDbPaths` here, INSIDE the
-        // `enabled.contains(&ClientId::OpenCode)` guard, so a request like
-        // `tokscale --claude` does not pull in OpenCode dbs the user pinned
-        // for unrelated reasons. Inflated OpenCode `counts` and wasted
-        // SQLite parsing work otherwise sneak past the message-level
-        // client filter that runs much later in the pipeline.
-        merge_user_opencode_db_paths(
-            &mut result.opencode_dbs,
+        // Merged INSIDE the `enabled.contains(&ClientId::OpenCode)` guard so a
+        // request like `tokscale --claude` does not report OpenCode DBs in the
+        // OpenCode scan result.
+        let orca_data_dirs = discover_orca_opencode_data_dirs(home_dir, use_env_roots);
+        result.opencode_dbs = discover_opencode_dbs_across_roots(
+            home_dir,
+            use_env_roots,
             &scanner_settings.opencode_db_paths,
+            &orca_data_dirs,
         );
-        result.opencode_dbs.sort_unstable();
-        result.opencode_dbs.dedup();
 
         // OpenCode legacy: JSON files at ~/.local/share/opencode/storage/message/*/*.json
         let opencode_path = ClientId::OpenCode
@@ -2978,6 +3262,17 @@ fn scan_all_clients_with_env_strategy_inner(
             ClientId::OpenCode,
             opencode_path,
         );
+        for orca_data_dir in orca_data_dirs {
+            let legacy_json_dir = orca_data_dir.join("storage").join("message");
+            if legacy_json_dir.is_dir() {
+                push_unique_scan_task(
+                    &mut tasks,
+                    &mut seen_scan_roots,
+                    ClientId::OpenCode,
+                    legacy_json_dir,
+                );
+            }
+        }
     }
 
     // MiMo Code: SQLite database(s). The primary location is the XDG data dir
@@ -3792,17 +4087,23 @@ fn scan_all_clients_with_env_strategy_inner(
     }
 
     if enabled.contains(&ClientId::Copilot) {
-        let desktop_db = PathBuf::from(join_native(home_dir, ".copilot/data.db"));
+        let copilot_home = PathBuf::from(
+            ClientId::Copilot
+                .data()
+                .root
+                .resolve_with_env_strategy(home_dir, use_env_roots),
+        );
+        let desktop_db = copilot_home.join("data.db");
         if desktop_db.is_file() {
             result.copilot_desktop_db = Some(desktop_db);
         }
 
-        let session_store_db = PathBuf::from(join_native(home_dir, ".copilot/session-store.db"));
+        let session_store_db = copilot_home.join("session-store.db");
         if session_store_db.is_file() {
             result.copilot_session_store_db = Some(session_store_db);
         }
 
-        result.copilot_session_state_files = discover_copilot_session_state_files(home_dir);
+        result.copilot_session_state_files = discover_copilot_session_state_files(&copilot_home);
         result.copilot_vscode_sessions = discover_copilot_vscode_sessions(home_dir, use_env_roots);
 
         if let Some(path) = copilot_exporter_path_with_env_strategy(use_env_roots) {
@@ -3836,15 +4137,7 @@ fn scan_all_clients_with_env_strategy_inner(
         let opencode_dbs = if enabled.contains(&ClientId::OpenCode) {
             result.opencode_dbs.clone()
         } else {
-            let xdg_data = if use_env_roots {
-                std::env::var("XDG_DATA_HOME")
-                    .unwrap_or_else(|_| join_native(home_dir, ".local/share"))
-            } else {
-                join_native(home_dir, ".local/share")
-            };
-            let mut dbs = discover_opencode_dbs(&PathBuf::from(join_native(&xdg_data, "opencode")));
-            merge_user_opencode_db_paths(&mut dbs, &scanner_settings.opencode_db_paths);
-            dbs
+            discover_all_opencode_dbs(home_dir, use_env_roots, &scanner_settings.opencode_db_paths)
         };
         crate::sessions::opencode_claude_agent::drop_claimed_claude_paths(
             result.get_mut(ClientId::Claude),
@@ -5447,6 +5740,570 @@ mod tests {
         assert!(files.iter().any(|p| p.ends_with("unified.jsonl")));
     }
 
+    #[test]
+    #[serial]
+    fn test_grok_extra_roots_scan_agent_host_sessions_exactly_where_clients_reports_them() {
+        let mut env = EnvGuard::capture(&["GROK_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("GROK_HOME");
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let empty_home = TempDir::new().unwrap();
+        let scan = |root: &Path| {
+            let settings: ScannerSettings =
+                serde_json::from_value(serde_json::json!({"extraScanPaths": {"grok": [root]}}))
+                    .unwrap();
+            scan_all_clients_with_scanner_settings(
+                empty_home.path().to_str().unwrap(),
+                &["grok".to_string()],
+                false,
+                &settings,
+            )
+            .get(ClientId::Grok)
+            .to_vec()
+        };
+
+        // A root spelled `Agent-Host` names the home's `agent-host` directory, even where
+        // that spelling does not exist on a case-sensitive filesystem.
+        let alt = TempDir::new().unwrap();
+        fs::create_dir_all(alt.path().join("agent-host/sessions/s1")).unwrap();
+        File::create(alt.path().join("agent-host/sessions/s1/usage.json")).unwrap();
+        let case_variant = alt.path().join("Agent-Host");
+        let home = grok_home_from_scan_root(&case_variant);
+        assert!(grok_extra_root_scans_agent_host_sessions(
+            &case_variant,
+            &home
+        ));
+        let found = scan(&case_variant);
+        assert_eq!(
+            found.iter().filter(|p| p.ends_with("usage.json")).count(),
+            1,
+            "{found:?}"
+        );
+
+        // A Grok home whose `agent-host` directory is a symlink (moved to another disk).
+        #[cfg(unix)]
+        {
+            let linked_home = TempDir::new().unwrap();
+            let real = TempDir::new().unwrap();
+            fs::create_dir_all(real.path().join("sessions/s2")).unwrap();
+            File::create(real.path().join("sessions/s2/usage.json")).unwrap();
+            std::os::unix::fs::symlink(real.path(), linked_home.path().join("agent-host")).unwrap();
+            fs::create_dir_all(linked_home.path().join("logs")).unwrap();
+            File::create(linked_home.path().join("logs/unified.jsonl")).unwrap();
+            let home = grok_home_from_scan_root(linked_home.path());
+            assert!(grok_extra_root_scans_agent_host_sessions(
+                linked_home.path(),
+                &home
+            ));
+            let found = scan(linked_home.path());
+            assert_eq!(
+                found.iter().filter(|p| p.ends_with("usage.json")).count(),
+                1,
+                "{found:?}"
+            );
+            assert!(found.iter().any(|p| p.ends_with("unified.jsonl")));
+        }
+    }
+
+    #[test]
+    fn test_scan_root_dedup_walks_a_non_grok_root_once_across_patterns() {
+        let root = TempDir::new().unwrap();
+        let mut tasks = Vec::new();
+        let mut seen = HashSet::new();
+        for pattern in ["*.jsonl", "*.json"] {
+            push_unique_scan_task_with_pattern(
+                &mut tasks,
+                &mut seen,
+                ClientId::Codex,
+                root.path(),
+                pattern,
+            );
+        }
+        assert_eq!(tasks.len(), 1, "other clients still walk a root once");
+    }
+
+    #[test]
+    #[serial]
+    fn test_grok_default_and_extra_scan_paths_discover_agent_host_usage() {
+        let mut env = EnvGuard::capture(&["GROK_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("GROK_HOME");
+        env.remove("TOKSCALE_EXTRA_DIRS");
+
+        // Default home discovers agent-host usage.json even when ~/.grok/sessions is absent.
+        let home = TempDir::new().unwrap();
+        fs::create_dir_all(home.path().join(".grok/agent-host/sessions/sess-default")).unwrap();
+        File::create(
+            home.path()
+                .join(".grok/agent-host/sessions/sess-default/usage.json"),
+        )
+        .unwrap();
+        fs::create_dir_all(home.path().join(".grok/logs")).unwrap();
+        File::create(home.path().join(".grok/logs/unified.jsonl")).unwrap();
+
+        let default_files = scan_all_clients_with_scanner_settings(
+            home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        let default_grok = default_files.get(ClientId::Grok);
+        assert_eq!(default_grok.len(), 2, "{default_grok:?}");
+        assert!(default_grok.iter().any(|p| p.ends_with("usage.json")));
+        assert!(default_grok.iter().any(|p| p.ends_with("unified.jsonl")));
+
+        // extraScanPaths pointing at a single agent-host session discovers its usage.json and
+        // sibling logs/unified.jsonl without pulling in other sessions; pointing at alt_home
+        // discovers all sessions.
+        let alt_home = TempDir::new().unwrap();
+        let target = alt_home.path().join("agent-host/sessions/sess-target");
+        let sibling = alt_home.path().join("agent-host/sessions/sess-sibling");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        File::create(target.join("usage.json")).unwrap();
+        File::create(sibling.join("usage.json")).unwrap();
+        fs::create_dir_all(alt_home.path().join("logs")).unwrap();
+        File::create(alt_home.path().join("logs/unified.jsonl")).unwrap();
+
+        let empty_home = TempDir::new().unwrap();
+        let scoped: ScannerSettings =
+            serde_json::from_value(serde_json::json!({"extraScanPaths": {"grok": [target]}}))
+                .unwrap();
+        let scoped_result = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &scoped,
+        );
+        let scoped_grok = scoped_result.get(ClientId::Grok);
+        assert_eq!(scoped_grok.len(), 2, "{scoped_grok:?}");
+        assert!(scoped_grok
+            .iter()
+            .any(|p| p.ends_with("sess-target/usage.json")));
+        assert!(scoped_grok.iter().any(|p| p.ends_with("unified.jsonl")));
+
+        let full: ScannerSettings = serde_json::from_value(
+            serde_json::json!({"extraScanPaths": {"grok": [alt_home.path()]}}),
+        )
+        .unwrap();
+        let full_result = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &full,
+        );
+        let full_grok = full_result.get(ClientId::Grok);
+        assert_eq!(
+            full_grok
+                .iter()
+                .filter(|p| p.ends_with("usage.json"))
+                .count(),
+            2,
+            "{full_grok:?}"
+        );
+        assert!(full_grok.iter().any(|p| p.ends_with("unified.jsonl")));
+
+        // Custom GROK_HOME whose basename is literally `agent-host` must still
+        // resolve its own agent-host/sessions and logs/unified.jsonl.
+        let custom_parent = TempDir::new().unwrap();
+        let custom_home = custom_parent.path().join("agent-host");
+        fs::create_dir_all(custom_home.join("agent-host/sessions/sess-custom")).unwrap();
+        File::create(custom_home.join("agent-host/sessions/sess-custom/usage.json")).unwrap();
+        fs::create_dir_all(custom_home.join("logs")).unwrap();
+        File::create(custom_home.join("logs/unified.jsonl")).unwrap();
+        env.set("GROK_HOME", custom_home.to_str().unwrap());
+
+        let custom_result = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        let custom_grok = custom_result.get(ClientId::Grok);
+        assert_eq!(custom_grok.len(), 2, "{custom_grok:?}");
+        assert!(custom_grok
+            .iter()
+            .any(|p| p.ends_with("sess-custom/usage.json")));
+        assert!(custom_grok.iter().any(|p| p.ends_with("unified.jsonl")));
+        env.remove("GROK_HOME");
+
+        // extraScanPaths pointing at `<alt_home>/sessions` discovers sibling
+        // `agent-host/sessions/**/usage.json` and `logs/unified.jsonl`.
+        let alt_sessions = alt_home.path().join("sessions");
+        fs::create_dir_all(&alt_sessions).unwrap();
+        let via_sessions: ScannerSettings =
+            serde_json::from_value(serde_json::json!({"extraScanPaths": {"grok": [alt_sessions]}}))
+                .unwrap();
+        let via_sessions_grok = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &via_sessions,
+        );
+        let via_sessions_files = via_sessions_grok.get(ClientId::Grok);
+        assert_eq!(
+            via_sessions_files
+                .iter()
+                .filter(|p| p.ends_with("usage.json"))
+                .count(),
+            2,
+            "{via_sessions_files:?}"
+        );
+        assert!(via_sessions_files
+            .iter()
+            .any(|p| p.ends_with("unified.jsonl")));
+
+        // extraScanPaths pointing at `<alt_home>/agent-host` discovers usage.json
+        // and sibling `logs/unified.jsonl`, even when an unrelated ancestor dir
+        // is named `sessions` (must not climb past `agent-host`).
+        let nested_parent = TempDir::new().unwrap();
+        let nested_home = nested_parent.path().join("sessions/laptop/.grok");
+        fs::create_dir_all(nested_home.join("agent-host/sessions/s1")).unwrap();
+        File::create(nested_home.join("agent-host/sessions/s1/usage.json")).unwrap();
+        fs::create_dir_all(nested_home.join("logs")).unwrap();
+        File::create(nested_home.join("logs/unified.jsonl")).unwrap();
+
+        for root in [nested_home.join("agent-host"), nested_home.clone()] {
+            let settings: ScannerSettings =
+                serde_json::from_value(serde_json::json!({"extraScanPaths": {"grok": [root]}}))
+                    .unwrap();
+            let result = scan_all_clients_with_scanner_settings(
+                empty_home.path().to_str().unwrap(),
+                &["grok".to_string()],
+                true,
+                &settings,
+            );
+            let grok_files = result.get(ClientId::Grok);
+            assert_eq!(grok_files.len(), 2, "{grok_files:?}");
+            assert!(grok_files.iter().any(|p| p.ends_with("s1/usage.json")));
+            assert!(grok_files.iter().any(|p| p.ends_with("unified.jsonl")));
+        }
+
+        // Listing `logs/unified.jsonl` before `<alt_home>` must not let the
+        // `updates.jsonl|usage.json` task shadow the `unified.jsonl` task on
+        // the same canonical path.
+        let unified_first: ScannerSettings = serde_json::from_value(serde_json::json!({
+            "extraScanPaths": {
+                "grok": [alt_home.path().join("logs/unified.jsonl"), alt_home.path()]
+            }
+        }))
+        .unwrap();
+        let unified_first_result = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &unified_first,
+        );
+        let unified_first_grok = unified_first_result.get(ClientId::Grok);
+        assert!(
+            unified_first_grok
+                .iter()
+                .any(|p| p.ends_with("unified.jsonl")),
+            "{unified_first_grok:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_grok_scanner_skips_legacy_usage_json_across_primary_and_extra_roots() {
+        let mut env = EnvGuard::capture(&["GROK_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("GROK_HOME");
+        env.remove("TOKSCALE_EXTRA_DIRS");
+
+        // Primary home with legacy paired `{updates.jsonl, usage.json}`, a legacy
+        // `usage.json`-only dir under `sessions/`, and a real `agent-host/sessions`
+        // `usage.json`.
+        let home = TempDir::new().unwrap();
+        let legacy_paired = home.path().join(".grok/sessions/%2Ftmp%2Fproj/sess-paired");
+        let legacy_only_usage = home
+            .path()
+            .join(".grok/sessions/%2Ftmp%2Fproj/sess-only-usage");
+        let ah_session = home.path().join(".grok/agent-host/sessions/sess-ah");
+        fs::create_dir_all(&legacy_paired).unwrap();
+        fs::create_dir_all(&legacy_only_usage).unwrap();
+        fs::create_dir_all(&ah_session).unwrap();
+        File::create(legacy_paired.join("updates.jsonl")).unwrap();
+        File::create(legacy_paired.join("usage.json")).unwrap();
+        File::create(legacy_only_usage.join("usage.json")).unwrap();
+        File::create(ah_session.join("usage.json")).unwrap();
+
+        let primary = scan_all_clients_with_scanner_settings(
+            home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        let primary_files = primary.get(ClientId::Grok);
+        assert_eq!(primary_files.len(), 2, "{primary_files:?}");
+        assert!(primary_files
+            .iter()
+            .any(|p| p.ends_with("sess-paired/updates.jsonl")));
+        assert!(primary_files
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!primary_files
+            .iter()
+            .any(|p| p.ends_with("sess-paired/usage.json")));
+        assert!(!primary_files
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        // Alternate Grok home containing both legacy paired sessions and agent-host.
+        let empty_home = TempDir::new().unwrap();
+        let alt_home = TempDir::new().unwrap();
+        let alt_legacy = alt_home
+            .path()
+            .join("sessions/%2Ftmp%2Falt/sess-alt-legacy");
+        let alt_ah = alt_home.path().join("agent-host/sessions/sess-alt-ah");
+        fs::create_dir_all(&alt_legacy).unwrap();
+        fs::create_dir_all(&alt_ah).unwrap();
+        File::create(alt_legacy.join("updates.jsonl")).unwrap();
+        File::create(alt_legacy.join("usage.json")).unwrap();
+        File::create(alt_ah.join("usage.json")).unwrap();
+
+        let scan_extra = |root: &Path| {
+            let settings: ScannerSettings =
+                serde_json::from_value(serde_json::json!({"extraScanPaths": {"grok": [root]}}))
+                    .unwrap();
+            scan_all_clients_with_scanner_settings(
+                empty_home.path().to_str().unwrap(),
+                &["grok".to_string()],
+                false,
+                &settings,
+            )
+            .get(ClientId::Grok)
+            .to_vec()
+        };
+
+        // (a) `<alt_home>` skips legacy `usage.json` and keeps legacy `updates.jsonl`
+        // plus `agent-host/sessions/**/usage.json`.
+        let from_alt_home = scan_extra(alt_home.path());
+        assert_eq!(from_alt_home.len(), 2, "{from_alt_home:?}");
+        assert!(from_alt_home
+            .iter()
+            .any(|p| p.ends_with("sess-alt-legacy/updates.jsonl")));
+        assert!(from_alt_home
+            .iter()
+            .any(|p| p.ends_with("sess-alt-ah/usage.json")));
+        assert!(!from_alt_home
+            .iter()
+            .any(|p| p.ends_with("sess-alt-legacy/usage.json")));
+
+        // (b) `<sessions_home>/sessions` and real uppercase `<case_home>/Sessions`
+        // skip even a `usage.json`-only legacy directory while still discovering
+        // sibling `agent-host/sessions/**/usage.json`.
+        let sessions_home = TempDir::new().unwrap();
+        let sessions_only_usage = sessions_home
+            .path()
+            .join("sessions/%2Ftmp%2Falt/sess-only-usage");
+        let sessions_ah = sessions_home.path().join("agent-host/sessions/sess-ah");
+        fs::create_dir_all(&sessions_only_usage).unwrap();
+        fs::create_dir_all(&sessions_ah).unwrap();
+        File::create(sessions_only_usage.join("usage.json")).unwrap();
+        File::create(sessions_ah.join("usage.json")).unwrap();
+
+        let from_sessions_only = scan_extra(&sessions_home.path().join("sessions"));
+        assert_eq!(from_sessions_only.len(), 1, "{from_sessions_only:?}");
+        assert!(from_sessions_only
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_sessions_only
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        let case_home = TempDir::new().unwrap();
+        let case_only_usage = case_home
+            .path()
+            .join("Sessions/%2Ftmp%2Falt/sess-only-usage");
+        let case_ah = case_home.path().join("agent-host/sessions/sess-ah");
+        fs::create_dir_all(&case_only_usage).unwrap();
+        fs::create_dir_all(&case_ah).unwrap();
+        File::create(case_only_usage.join("usage.json")).unwrap();
+        File::create(case_ah.join("usage.json")).unwrap();
+
+        let from_case_sessions = scan_extra(&case_home.path().join("Sessions"));
+        assert_eq!(from_case_sessions.len(), 1, "{from_case_sessions:?}");
+        assert!(from_case_sessions
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_case_sessions
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        let from_alt_sessions = scan_extra(&alt_home.path().join("sessions"));
+        assert_eq!(from_alt_sessions.len(), 2, "{from_alt_sessions:?}");
+        assert!(from_alt_sessions
+            .iter()
+            .any(|p| p.ends_with("sess-alt-legacy/updates.jsonl")));
+        assert!(from_alt_sessions
+            .iter()
+            .any(|p| p.ends_with("sess-alt-ah/usage.json")));
+        assert!(!from_alt_sessions
+            .iter()
+            .any(|p| p.ends_with("sess-alt-legacy/usage.json")));
+
+        // (c) Direct `<alt_home>/agent-host` and `<alt_home>/agent-host/sessions`
+        // are not classified as legacy sessions roots and still discover `usage.json`.
+        let from_direct_ah = scan_extra(&alt_home.path().join("agent-host"));
+        assert_eq!(from_direct_ah.len(), 1, "{from_direct_ah:?}");
+        assert!(from_direct_ah
+            .iter()
+            .any(|p| p.ends_with("sess-alt-ah/usage.json")));
+
+        let from_direct_ah_sessions = scan_extra(&alt_home.path().join("agent-host/sessions"));
+        assert_eq!(
+            from_direct_ah_sessions.len(),
+            1,
+            "{from_direct_ah_sessions:?}"
+        );
+        assert!(from_direct_ah_sessions
+            .iter()
+            .any(|p| p.ends_with("sess-alt-ah/usage.json")));
+
+        // (d) Scoped legacy session directories and direct legacy `usage.json` files
+        // skip both paired and `usage.json`-only legacy directories, and `<home>`
+        // itself also skips `usage.json`-only legacy directories under `sessions/`
+        // and `Sessions/`.
+        let from_scoped = scan_extra(&alt_legacy);
+        assert_eq!(from_scoped.len(), 1, "{from_scoped:?}");
+        assert!(from_scoped
+            .iter()
+            .any(|p| p.ends_with("sess-alt-legacy/updates.jsonl")));
+
+        let from_direct_legacy_usage = scan_extra(&alt_legacy.join("usage.json"));
+        assert!(
+            from_direct_legacy_usage.is_empty(),
+            "{from_direct_legacy_usage:?}"
+        );
+
+        let from_sessions_home = scan_extra(sessions_home.path());
+        assert_eq!(from_sessions_home.len(), 1, "{from_sessions_home:?}");
+        assert!(from_sessions_home
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_sessions_home
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        let from_case_home = scan_extra(case_home.path());
+        assert_eq!(from_case_home.len(), 1, "{from_case_home:?}");
+
+        // (e) Multi-home archive root skips nested `<machine>/.grok/sessions/**/usage.json`
+        // while keeping `<machine>/.grok/agent-host/sessions/**/usage.json`.
+        let archive_root = TempDir::new().unwrap();
+        let archive_legacy = archive_root
+            .path()
+            .join("mac/.grok/sessions/%2Ftmp%2Fproj/sess-legacy-only");
+        let archive_ah = archive_root
+            .path()
+            .join("mac/.grok/agent-host/sessions/sess-ah");
+        fs::create_dir_all(&archive_legacy).unwrap();
+        fs::create_dir_all(&archive_ah).unwrap();
+        File::create(archive_legacy.join("usage.json")).unwrap();
+        File::create(archive_ah.join("usage.json")).unwrap();
+        let from_archive = scan_extra(archive_root.path());
+        assert_eq!(from_archive.len(), 1, "{from_archive:?}");
+        assert!(from_archive
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_archive
+            .iter()
+            .any(|p| p.ends_with("sess-legacy-only/usage.json")));
+        assert!(from_case_home
+            .iter()
+            .any(|p| p.ends_with("sess-ah/usage.json")));
+        assert!(!from_case_home
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        assert!(
+            scan_extra(&sessions_only_usage).is_empty(),
+            "nested usage.json-only dir under <home>/sessions must be skipped"
+        );
+        assert!(
+            scan_extra(&sessions_only_usage.join("usage.json")).is_empty(),
+            "direct usage.json under <home>/sessions must be skipped"
+        );
+        assert!(
+            scan_extra(&case_only_usage).is_empty(),
+            "nested usage.json-only dir under <home>/Sessions must be skipped"
+        );
+
+        // (e) Custom Grok home literally named `sessions`: via both `GROK_HOME` and
+        // `extraScanPaths`, legacy `sessions/**/usage.json` (paired or `usage.json`-only)
+        // is skipped while `updates.jsonl` and `agent-host/sessions/**/usage.json` are kept.
+        let custom_parent = TempDir::new().unwrap();
+        let custom_home = custom_parent.path().join("sessions");
+        let custom_paired = custom_home.join("sessions/%2Ftmp%2Fproj/sess-paired");
+        let custom_only_usage = custom_home.join("sessions/%2Ftmp%2Fproj/sess-only-usage");
+        let custom_ah = custom_home.join("agent-host/sessions/sess-custom-ah");
+        fs::create_dir_all(&custom_paired).unwrap();
+        fs::create_dir_all(&custom_only_usage).unwrap();
+        fs::create_dir_all(&custom_ah).unwrap();
+        File::create(custom_paired.join("updates.jsonl")).unwrap();
+        File::create(custom_paired.join("usage.json")).unwrap();
+        File::create(custom_only_usage.join("usage.json")).unwrap();
+        File::create(custom_ah.join("usage.json")).unwrap();
+
+        env.set("GROK_HOME", custom_home.to_str().unwrap());
+        let from_custom_env = scan_all_clients_with_scanner_settings(
+            empty_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        let from_custom_env_files = from_custom_env.get(ClientId::Grok);
+        assert_eq!(from_custom_env_files.len(), 2, "{from_custom_env_files:?}");
+        assert!(from_custom_env_files
+            .iter()
+            .any(|p| p.ends_with("sess-paired/updates.jsonl")));
+        assert!(from_custom_env_files
+            .iter()
+            .any(|p| p.ends_with("sess-custom-ah/usage.json")));
+        assert!(!from_custom_env_files
+            .iter()
+            .any(|p| p.ends_with("sess-paired/usage.json")));
+        assert!(!from_custom_env_files
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+        env.remove("GROK_HOME");
+
+        let custom_extra_parent = TempDir::new().unwrap();
+        let custom_extra_home = custom_extra_parent.path().join("sessions");
+        let custom_extra_paired = custom_extra_home.join("sessions/%2Ftmp%2Fproj/sess-paired");
+        let custom_extra_only_usage =
+            custom_extra_home.join("sessions/%2Ftmp%2Fproj/sess-only-usage");
+        let custom_extra_ah = custom_extra_home.join("agent-host/sessions/sess-custom-ah");
+        fs::create_dir_all(&custom_extra_paired).unwrap();
+        fs::create_dir_all(&custom_extra_only_usage).unwrap();
+        fs::create_dir_all(&custom_extra_ah).unwrap();
+        File::create(custom_extra_paired.join("updates.jsonl")).unwrap();
+        File::create(custom_extra_paired.join("usage.json")).unwrap();
+        File::create(custom_extra_only_usage.join("usage.json")).unwrap();
+        File::create(custom_extra_ah.join("usage.json")).unwrap();
+
+        let from_custom_extra = scan_extra(&custom_extra_home);
+        assert_eq!(from_custom_extra.len(), 2, "{from_custom_extra:?}");
+        assert!(from_custom_extra
+            .iter()
+            .any(|p| p.ends_with("sess-paired/updates.jsonl")));
+        assert!(from_custom_extra
+            .iter()
+            .any(|p| p.ends_with("sess-custom-ah/usage.json")));
+        assert!(!from_custom_extra
+            .iter()
+            .any(|p| p.ends_with("sess-paired/usage.json")));
+        assert!(!from_custom_extra
+            .iter()
+            .any(|p| p.ends_with("sess-only-usage/usage.json")));
+
+        // (f) Standalone exported `usage.json` directory without sibling `updates.jsonl`
+        // is still discovered.
+        let export_dir = TempDir::new().unwrap();
+        File::create(export_dir.path().join("usage.json")).unwrap();
+        let from_export = scan_extra(export_dir.path());
+        assert_eq!(from_export.len(), 1, "{from_export:?}");
+        assert!(from_export.iter().any(|p| p.ends_with("usage.json")));
+    }
+
     fn setup_mock_jcode_dir(base: &std::path::Path) {
         let jcode_sessions = base.join(".jcode/sessions");
         fs::create_dir_all(&jcode_sessions).unwrap();
@@ -6542,6 +7399,166 @@ mod tests {
         assert_eq!(hermes_only.hermes_db_paths(), vec![profile_db]);
     }
 
+    fn setup_t3_antigravity_profile(t3_home: &Path, profile: &str) -> PathBuf {
+        let conversations = join_native_path(
+            t3_home,
+            &format!("userdata/providers/antigravity/{profile}/antigravity-acp/conversations"),
+        );
+        fs::create_dir_all(&conversations).unwrap();
+        conversations
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_scans_stable_and_insiders_conversations() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        env.remove("GEMINI_CLI_HOME");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let stable = home.join(".gemini/antigravity/conversations");
+        let insiders = home.join(".gemini/antigravity-insiders/conversations");
+        fs::create_dir_all(&stable).unwrap();
+        fs::create_dir_all(&insiders).unwrap();
+
+        let stable_db = stable.join("stable.db");
+        let insiders_db = insiders.join("insiders.db");
+        File::create(&stable_db).unwrap();
+        File::create(&insiders_db).unwrap();
+        for name in ["stable.db-wal", "stable.db-shm", "legacy.pb"] {
+            File::create(stable.join(name)).unwrap();
+        }
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["antigravity-extension".to_string()],
+            true,
+        );
+        let mut found = result.get(ClientId::AntigravityExtension).clone();
+        found.sort_unstable();
+        let mut expected = vec![stable_db, insiders_db];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_gemini_cli_home_adds_roots_and_home_isolation() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let env_gemini_home = dir.path().join("env-gemini");
+        env.set("GEMINI_CLI_HOME", &env_gemini_home);
+
+        let mut default_dbs = Vec::new();
+        let mut env_dbs = Vec::new();
+        for app_dir in ["antigravity", "antigravity-insiders"] {
+            let default_root = home.join(".gemini").join(app_dir).join("conversations");
+            let env_root = env_gemini_home.join(app_dir).join("conversations");
+            fs::create_dir_all(&default_root).unwrap();
+            fs::create_dir_all(&env_root).unwrap();
+            let default_db = default_root.join("default.db");
+            let env_db = env_root.join("env.db");
+            File::create(&default_db).unwrap();
+            File::create(&env_db).unwrap();
+            default_dbs.push(default_db);
+            env_dbs.push(env_db);
+        }
+
+        let scan = |use_env_roots| {
+            let result = scan_all_clients_with_env_strategy(
+                home.to_str().unwrap(),
+                &["antigravity-extension".to_string()],
+                use_env_roots,
+            );
+            let mut found = result.get(ClientId::AntigravityExtension).clone();
+            found.sort_unstable();
+            found
+        };
+
+        let mut all_dbs = default_dbs.clone();
+        all_dbs.extend(env_dbs);
+        all_dbs.sort_unstable();
+        assert_eq!(scan(true), all_dbs);
+
+        default_dbs.sort_unstable();
+        assert_eq!(
+            scan(false),
+            default_dbs,
+            "an explicit --home must ignore GEMINI_CLI_HOME"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_antigravity_extension_deduplicates_gemini_cli_home_default_overlap() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        env.set("GEMINI_CLI_HOME", home.join(".gemini"));
+
+        let stable_db = home.join(".gemini/antigravity/conversations/stable.db");
+        let insiders_db = home.join(".gemini/antigravity-insiders/conversations/insiders.db");
+        fs::create_dir_all(stable_db.parent().unwrap()).unwrap();
+        fs::create_dir_all(insiders_db.parent().unwrap()).unwrap();
+        File::create(&stable_db).unwrap();
+        File::create(&insiders_db).unwrap();
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["antigravity-extension".to_string()],
+            true,
+        );
+        let mut found = result.get(ClientId::AntigravityExtension).clone();
+        found.sort_unstable();
+        let mut expected = vec![stable_db, insiders_db];
+        expected.sort_unstable();
+        assert_eq!(found, expected, "overlapping Gemini homes must scan once");
+    }
+
+    #[test]
+    #[serial]
+    fn test_t3_antigravity_home_env_override_blank_tilde_and_home_isolation() {
+        let home = TempDir::new().unwrap();
+        let custom = TempDir::new().unwrap();
+        let custom_profile = setup_t3_antigravity_profile(custom.path(), "profile-a");
+        let home_profile = setup_t3_antigravity_profile(&home.path().join(".t3"), "profile-b");
+        let mut env = EnvGuard::capture(&["T3CODE_HOME"]);
+        env.set("T3CODE_HOME", custom.path());
+        let enabled = HashSet::from([ClientId::AntigravityCli]);
+
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+            vec![(ClientId::AntigravityCli, custom_profile)],
+            "T3CODE_HOME must relocate the provider root when env roots are enabled"
+        );
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, false),
+            vec![(ClientId::AntigravityCli, home_profile.clone())],
+            "an explicit --home must resolve T3 roots against it and ignore T3CODE_HOME"
+        );
+
+        for value in ["", "   "] {
+            env.set("T3CODE_HOME", value);
+            assert_eq!(
+                built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+                vec![(ClientId::AntigravityCli, home_profile.clone())],
+                "blank T3CODE_HOME ({value:?}) must fall back to <home>/.t3"
+            );
+        }
+
+        let tilde_profile =
+            setup_t3_antigravity_profile(&home.path().join("custom-t3"), "profile-c");
+        env.set("T3CODE_HOME", "~/custom-t3");
+        assert_eq!(
+            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+            vec![(ClientId::AntigravityCli, tilde_profile)],
+            "T3CODE_HOME must expand ~ against the scan home"
+        );
+    }
+
     #[test]
     #[serial]
     fn orca_discovery_respects_home_scope_and_skips_non_conversation_data() {
@@ -6606,8 +7623,9 @@ mod tests {
     #[test]
     #[serial]
     fn test_scan_all_clients_with_scanner_settings_discovers_t3_antigravity_conversation_roots() {
-        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME", "T3CODE_HOME"]);
         env.remove("TOKSCALE_EXTRA_DIRS");
+        env.remove("T3CODE_HOME");
         let dir = TempDir::new().unwrap();
         let home = dir.path();
         env.set("GEMINI_CLI_HOME", home.join(".gemini"));
@@ -11055,5 +12073,237 @@ mod tests {
             fs::canonicalize(&first.get(ClientId::Codex)[0]).unwrap(),
             fs::canonicalize(&real).unwrap()
         );
+    }
+
+    #[test]
+    fn test_discover_all_opencode_dbs_unions_xdg_and_orca_accounts_and_dedups_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let xdg_opencode = home.join(".local/share/opencode");
+        fs::create_dir_all(&xdg_opencode).unwrap();
+        let xdg_db = xdg_opencode.join("opencode.db");
+        fs::write(&xdg_db, b"").unwrap();
+        fs::write(xdg_opencode.join("opencode.db-wal"), b"").unwrap();
+
+        let acct1_dir = home.join(
+            "Library/Application Support/orca/managed-data-accounts/opencode/acct-1/data/opencode",
+        );
+        fs::create_dir_all(&acct1_dir).unwrap();
+        let orca_db = acct1_dir.join("opencode.db");
+        let orca_channel_db = acct1_dir.join("opencode-nightly.db");
+        fs::write(&orca_db, b"").unwrap();
+        fs::write(&orca_channel_db, b"").unwrap();
+        fs::write(acct1_dir.join("opencode.db-shm"), b"").unwrap();
+
+        // Symlinked Orca mirror under `.config/orca` aliases acct-1 and must collapse.
+        let config_accounts = home.join(".config/orca/managed-data-accounts/opencode");
+        fs::create_dir_all(&config_accounts).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            home.join("Library/Application Support/orca/managed-data-accounts/opencode/acct-1"),
+            config_accounts.join("acct-symlink"),
+        )
+        .unwrap();
+
+        let outside_dir = TempDir::new().unwrap();
+        let extra_db = outside_dir.path().join("opencode-stable.db");
+        fs::write(&extra_db, b"").unwrap();
+
+        let dbs = discover_all_opencode_dbs(
+            home.to_str().unwrap(),
+            false,
+            &[extra_db.clone(), orca_db.clone()],
+        );
+        let canonical_set: HashSet<PathBuf> =
+            dbs.iter().map(|p| fs::canonicalize(p).unwrap()).collect();
+
+        assert_eq!(dbs.len(), 4);
+        assert!(canonical_set.contains(&fs::canonicalize(&xdg_db).unwrap()));
+        assert!(canonical_set.contains(&fs::canonicalize(&orca_db).unwrap()));
+        assert!(canonical_set.contains(&fs::canonicalize(&orca_channel_db).unwrap()));
+        assert!(canonical_set.contains(&fs::canonicalize(&extra_db).unwrap()));
+    }
+
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_claude_drops_orca_opencode_claimed_transcripts() {
+        let mut env = EnvGuard::capture(&[
+            "TOKSCALE_CONFIG_DIR",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "CLAUDE_CONFIG_DIR",
+        ]);
+        let config_dir = TempDir::new().unwrap();
+        env.set("TOKSCALE_CONFIG_DIR", config_dir.path());
+        env.remove("XDG_DATA_HOME");
+        env.remove("XDG_CONFIG_HOME");
+        env.remove("CLAUDE_CONFIG_DIR");
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let claude_project = home.join(".claude/projects/proj-a");
+        fs::create_dir_all(&claude_project).unwrap();
+        let claimed = claude_project.join("claimed-sess.jsonl");
+        let unclaimed = claude_project.join("unclaimed-sess.jsonl");
+        fs::write(&claimed, b"{}\n").unwrap();
+        fs::write(&unclaimed, b"{}\n").unwrap();
+
+        let orca_db_dir = home.join(
+            "Library/Application Support/orca/managed-data-accounts/opencode/acct-1/data/opencode",
+        );
+        fs::create_dir_all(&orca_db_dir).unwrap();
+        let orca_db = orca_db_dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&orca_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, data TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "msg-claim",
+                "ses-1",
+                "assistant",
+                r#"{"model":{"id":"opus","providerID":"claude-agent"},"content":[{"type":"text","text":"ok","native":{"sessionID":"claimed-sess","messageID":"m1"}}],"tokens":{"input":10,"output":5,"cache":{"read":0,"write":0}},"time":{"created":1700000000000}}"#,
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["claude".to_string()],
+            false,
+            &ScannerSettings::default(),
+        );
+        assert_eq!(result.get(ClientId::Claude), &[unclaimed]);
+    }
+
+    #[test]
+    fn test_scan_all_clients_antigravity_discovers_orca_acp_and_ide_databases() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let expected_cli_dbs = [
+            home.join(".gemini/antigravity-cli/conversations/cli.db"),
+            home.join(".gemini/antigravity-acp/conversations/acp.db"),
+            home.join("Library/Application Support/orca/agy-sessions/sess-1/conversations/agy.db"),
+            home.join(
+                "Library/Application Support/orca/antigravity-chat/slot-1/conversations/chat.db",
+            ),
+        ];
+        for path in &expected_cli_dbs {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap();
+        }
+
+        let expected_ext_dbs = [
+            home.join(".gemini/antigravity/conversations/ext.db"),
+            home.join(".gemini/antigravity-ide/conversations/ide.db"),
+            home.join(".gemini/antigravity-insiders/conversations/ins.db"),
+        ];
+        for path in &expected_ext_dbs {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap();
+        }
+
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &[
+                "antigravity-cli".to_string(),
+                "antigravity-extension".to_string(),
+            ],
+            false,
+            &ScannerSettings::default(),
+        );
+
+        let cli_db_set: HashSet<PathBuf> = result
+            .get(ClientId::AntigravityCli)
+            .iter()
+            .cloned()
+            .collect();
+        for expected in &expected_cli_dbs {
+            assert!(
+                cli_db_set.contains(expected),
+                "missing CLI db: {expected:?}"
+            );
+        }
+        assert_eq!(cli_db_set.len(), expected_cli_dbs.len());
+
+        let ext_db_set: HashSet<PathBuf> = result
+            .get(ClientId::AntigravityExtension)
+            .iter()
+            .cloned()
+            .collect();
+        for expected in &expected_ext_dbs {
+            assert!(
+                ext_db_set.contains(expected),
+                "missing Ext db: {expected:?}"
+            );
+        }
+        assert_eq!(ext_db_set.len(), expected_ext_dbs.len());
+    }
+
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_copilot_honors_copilot_home_when_env_roots_enabled() {
+        let mut env = EnvGuard::capture(&["COPILOT_HOME", "COPILOT_OTEL_FILE_EXPORTER_PATH"]);
+        env.remove("COPILOT_OTEL_FILE_EXPORTER_PATH");
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let default_copilot = home.join(".copilot");
+        let default_store = default_copilot.join("session-store.db");
+        let default_otel = default_copilot.join("otel/default.jsonl");
+        fs::create_dir_all(default_otel.parent().unwrap()).unwrap();
+        File::create(&default_store).unwrap();
+        File::create(&default_otel).unwrap();
+
+        let custom_copilot = TempDir::new().unwrap();
+        let custom_store = custom_copilot.path().join("session-store.db");
+        let custom_desktop = custom_copilot.path().join("data.db");
+        let custom_state = custom_copilot
+            .path()
+            .join("session-state/sess-1/events.jsonl");
+        let custom_otel = custom_copilot.path().join("otel/trace.jsonl");
+        fs::create_dir_all(custom_state.parent().unwrap()).unwrap();
+        fs::create_dir_all(custom_otel.parent().unwrap()).unwrap();
+        File::create(&custom_store).unwrap();
+        File::create(&custom_desktop).unwrap();
+        File::create(&custom_state).unwrap();
+        File::create(&custom_otel).unwrap();
+
+        env.set("COPILOT_HOME", custom_copilot.path());
+
+        let with_env = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["copilot".to_string()],
+            true,
+            &ScannerSettings::default(),
+        );
+        assert_eq!(
+            with_env.copilot_session_store_db.as_ref(),
+            Some(&custom_store)
+        );
+        assert_eq!(with_env.copilot_desktop_db.as_ref(), Some(&custom_desktop));
+        assert_eq!(with_env.copilot_session_state_files, vec![custom_state]);
+        assert_eq!(with_env.get(ClientId::Copilot), &[custom_otel]);
+
+        let without_env = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["copilot".to_string()],
+            false,
+            &ScannerSettings::default(),
+        );
+        assert_eq!(
+            without_env.copilot_session_store_db.as_ref(),
+            Some(&default_store)
+        );
+        assert!(without_env.copilot_desktop_db.is_none());
+        assert!(without_env.copilot_session_state_files.is_empty());
+        assert_eq!(without_env.get(ClientId::Copilot), &[default_otel]);
     }
 }

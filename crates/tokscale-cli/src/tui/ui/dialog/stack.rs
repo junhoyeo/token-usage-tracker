@@ -74,12 +74,25 @@ impl DialogStack {
             return;
         };
 
-        // Render backdrop
-        overlay::render_backdrop(frame, viewport, &self.theme);
-
-        // Calculate centered position
         let (width, height) = top.desired_size(viewport);
-        let area = overlay::centered_rect(viewport, width, height);
+        let area = if let Some(anchor) = top.anchor() {
+            let width = width.max(anchor.width).min(viewport.width);
+            let below = viewport.bottom().saturating_sub(anchor.bottom());
+            let above = anchor.y.saturating_sub(viewport.y);
+            let (y, height) = if below >= height || below >= above {
+                (anchor.bottom().min(viewport.bottom()), height.min(below))
+            } else {
+                let height = height.min(above);
+                (anchor.y.saturating_sub(height), height)
+            };
+            let x = anchor
+                .x
+                .clamp(viewport.x, viewport.right().saturating_sub(width));
+            Rect::new(x, y, width, height)
+        } else {
+            overlay::render_backdrop(frame, viewport, &self.theme);
+            overlay::centered_rect(viewport, width, height)
+        };
         self.top_rect = Some(area);
 
         // Render dialog surface and content
@@ -89,11 +102,12 @@ impl DialogStack {
 
     /// Handle a dialog key and return any change to the shared cache preference.
     pub fn handle_key(&mut self, key: KeyCode) -> Option<CacheMetric> {
-        if key == KeyCode::Esc {
-            self.close();
-            return None;
-        }
-        let result = self.stack.last_mut()?.handle_key(key);
+        let top = self.stack.last_mut()?;
+        let result = if key == KeyCode::Esc {
+            top.handle_escape()
+        } else {
+            top.handle_key(key)
+        };
         self.apply_result(result)
     }
 

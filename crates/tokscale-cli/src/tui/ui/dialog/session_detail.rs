@@ -656,6 +656,7 @@ mod tests {
 
     fn test_session() -> SessionUsage {
         SessionUsage {
+            stats_models: Vec::new(),
             session_id: "sess-abc-123".to_string(),
             client: "opencode".to_string(),
             title: Some("Implement hotkey inspector".to_string()),

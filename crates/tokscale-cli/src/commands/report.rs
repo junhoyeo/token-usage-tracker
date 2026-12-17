@@ -79,7 +79,7 @@ pub fn run_report(opts: ReportOptions) -> Result<()> {
         }
     }
     if should_auto_sync_factory_cloud_for_report(&opts.home_dir, &opts.client) {
-        if let Some(warning) = crate::factory_cloud::auto_sync_for_local_report() {
+        if let Some(warning) = crate::factory_cloud::auto_sync_for_local_report().warning {
             eprintln!("{warning}");
         }
     }
@@ -1713,7 +1713,7 @@ fn compute_msg_cost(msg: &ParsedMessage, pricing: Option<&PricingService>) -> f6
         return msg.cost;
     }
     let Some(pricing) = pricing else {
-        tokscale_core::pricing::warn_incomplete_pricing();
+        tokscale_core::pricing::warn_incomplete_pricing(&msg.model_id);
         return 0.0;
     };
     // Preserve Gemini headless and Grok turn aggregate scope when repricing.

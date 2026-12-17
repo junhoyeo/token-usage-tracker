@@ -1659,10 +1659,11 @@ mod tests {
     #[test]
     fn qoder_recovers_partial_native_input_without_replacing_other_buckets() {
         let mut file = NamedTempFile::new().unwrap();
-        writeln!(file, "{}", r#"{"type":"token-stats","promptTokenCount":500}
+        let jsonl = r#"{"type":"token-stats","promptTokenCount":500}
 {"type":"assistant","message":{"id":"a","model":"m","usage":{"context_usage_ratio":0.5,"output_tokens":30,"cache_read_input_tokens":100,"cache_creation_input_tokens":15}}}
 {"type":"assistant","message":{"id":"b","model":"m","usage":{"context_usage_ratio":0.25,"input_tokens":0,"output_tokens":20,"cache_read_input_tokens":200}}}
-{"type":"assistant","message":{"id":"c","model":"m","usage":{"context_usage_ratio":0.5,"input_tokens":2000}}}"#).unwrap();
+{"type":"assistant","message":{"id":"c","model":"m","usage":{"context_usage_ratio":0.5,"input_tokens":2000}}}"#;
+        writeln!(file, "{jsonl}").unwrap();
         let rows = parse_qoder_file(file.path());
         assert_eq!(
             rows[0].tokens,
@@ -1688,9 +1689,10 @@ mod tests {
     #[test]
     fn qoder_structured_fragments_use_native_measurement_once() {
         let mut file = NamedTempFile::new().unwrap();
-        writeln!(file,"{}",r#"{"type":"model.response.completed","request_id":"a","data":{"model":"m","output_tokens":19}}
+        let jsonl = r#"{"type":"model.response.completed","request_id":"a","data":{"model":"m","output_tokens":19}}
 {"type":"model.response.completed","request_id":"a","data":{"model":"m","context_usage_ratio":0.5,"input_tokens":1000,"cache_read_input_tokens":900}}
-{"type":"model.response.completed","request_id":"b","data":{"model":"m","context_usage_ratio":0.2,"output_tokens":3}}"#).unwrap();
+{"type":"model.response.completed","request_id":"b","data":{"model":"m","context_usage_ratio":0.2,"output_tokens":3}}"#;
+        writeln!(file, "{jsonl}").unwrap();
         let rows = parse_qoder_file(file.path());
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -1742,9 +1744,10 @@ mod tests {
     #[test]
     fn qoder_prefers_explicit_prompt_stats_to_ratio() {
         let mut file = NamedTempFile::new().unwrap();
-        writeln!(file, "{}", r#"{"type":"token-stats","promptTokenCount":123}
+        let jsonl = r#"{"type":"token-stats","promptTokenCount":123}
 {"type":"assistant","message":{"id":"a","role":"assistant","model":"m","content":"ok","usage":{"context_usage_ratio":0.5,"input_tokens":0}}}
-{"type":"assistant","message":{"id":"b","role":"assistant","model":"m","content":"ok","usage":{"context_usage_ratio":0.2,"input_tokens":2000}}}"#).unwrap();
+{"type":"assistant","message":{"id":"b","role":"assistant","model":"m","content":"ok","usage":{"context_usage_ratio":0.2,"input_tokens":2000}}}"#;
+        writeln!(file, "{jsonl}").unwrap();
         assert_eq!(parse_qoder_file(file.path())[0].tokens.input, 123);
     }
 

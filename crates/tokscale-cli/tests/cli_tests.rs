@@ -2,7 +2,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -1124,11 +1124,14 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("COPILOT_HOME")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1174,11 +1177,14 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("COPILOT_HOME")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -2731,6 +2737,102 @@ fn test_clients_home_override_ignores_copilot_exporter_env() {
 }
 
 #[test]
+fn test_clients_json_copilot_home_reports_the_authoritative_paths() {
+    let home = create_empty_fixture_dir();
+    let custom = TempDir::new().unwrap();
+    let default = home.path().join(".copilot");
+    fs::create_dir_all(default.join("otel")).unwrap();
+    fs::create_dir_all(custom.path().join("session-state")).unwrap();
+    for name in ["session-store.db", "data.db"] {
+        fs::write(custom.path().join(name), []).unwrap();
+    }
+
+    for (explicit, root) in [(false, custom.path()), (true, default.as_path())] {
+        let mut cmd = cmd_with_home(home.path());
+        cmd.env("COPILOT_HOME", custom.path());
+        if explicit {
+            cmd.arg("--home").arg(home.path());
+        }
+        let output = cmd
+            .args(["clients", "--json", "--no-spinner"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let copilot = json["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client"] == "copilot")
+            .unwrap();
+        assert_eq!(
+            copilot["sessionsPath"],
+            serde_json::json!(root.join("otel"))
+        );
+        // The default OTEL directory exists; the override's OTEL directory doesn't.
+        assert_eq!(copilot["sessionsPathExists"], explicit);
+        assert_eq!(
+            copilot["additionalPaths"],
+            serde_json::json!(["session-state", "session-store.db", "data.db"]
+                .map(|name| { serde_json::json!({"path": root.join(name), "exists": !explicit}) }))
+        );
+    }
+}
+
+#[test]
+fn test_clients_json_lists_default_and_orca_opencode_databases() {
+    let home = create_empty_fixture_dir();
+    let primary = home.path().join(".local/share/opencode/opencode.db");
+    let orca = home.path().join(
+        "Library/Application Support/orca/managed-data-accounts/opencode/test/data/opencode/opencode-stable.db",
+    );
+    fs::create_dir_all(orca.parent().unwrap()).unwrap();
+    for path in [&primary, &orca] {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)",
+        )
+        .unwrap();
+    }
+
+    let output = cmd_with_home(home.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let opencode = json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "opencode")
+        .unwrap();
+    let paths = opencode["additionalPaths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    let actual: Vec<_> = paths
+        .iter()
+        .map(|row| {
+            assert_eq!(row["exists"], true);
+            fs::canonicalize(row["path"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    for fixture in [&primary, &orca] {
+        assert!(
+            actual.contains(&fs::canonicalize(fixture).unwrap()),
+            "{paths:?}"
+        );
+    }
+}
+
+#[test]
 fn test_models_with_since_only() {
     let tmp = create_temp_fixture_dir();
     cmd_with_home(tmp.path())
@@ -4057,6 +4159,106 @@ fn test_models_json_offline_without_pricing_cache_still_succeeds() {
         (total_cost - 0.10).abs() < 1e-9,
         "unexpected totalCost without pricing: {total_cost}"
     );
+}
+
+#[test]
+fn test_factory_cloud_local_reports_ignore_unverified_sidecar() {
+    let real_home = TempDir::new().unwrap();
+    let report_home = TempDir::new().unwrap();
+    let report_home_path = report_home.path().to_str().unwrap();
+    let cache = PathBuf::from(
+        tokscale_core::ClientId::FactoryCloud
+            .data()
+            .resolve_path_with_env_strategy(report_home_path, false),
+    );
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // --home intentionally skips Factory auth preflight. Its still-readable
+    // stale identity must not become a fallback in either CLI report path.
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(real_home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline", "--home", report_home_path])
+            .args(args)
+            .args(["--client", "factory-cloud", "--no-spinner"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let models = run(&["models", "--json"]);
+    assert_eq!(models["totalInput"], 12);
+    assert_eq!(models["totalOutput"], 3);
+    assert_eq!(models["entries"].as_array().unwrap().len(), 1);
+    let graph = run(&["graph"]);
+    assert_eq!(graph["summary"]["totalTokens"], 15);
+    let sources = graph["contributions"][0]["clients"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["client"], "factory-cloud");
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
+}
+
+#[test]
+fn test_factory_cloud_diagnostics_ignore_unverified_sidecar() {
+    let home = TempDir::new().unwrap();
+    let cache = sandbox_config_dir(home.path()).join("factory-cloud-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let counts = run(&["clients", "--json", "--no-spinner"]);
+    let factory = counts["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "factory-cloud")
+        .unwrap();
+    assert_eq!(factory["messageCount"], 1);
+
+    let explain = run(&["pricing", "explain", "--json", "--no-spinner"]);
+    let models: Vec<_> = explain
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["client"] == "factory-cloud")
+        .map(|row| row["rawModelId"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["claude-sonnet-4-5"]);
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
 }
 
 #[test]
@@ -6366,6 +6568,266 @@ fn test_clients_json_includes_hermes_settings_extra_profile_path() {
 }
 
 #[test]
+fn test_clients_json_includes_grok_agent_host_paths_and_deduped_counts() {
+    let tmp = create_empty_fixture_dir();
+
+    // Empty home still lists primary `~/.grok/agent-host/sessions` with `exists: false`.
+    let empty_out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(empty_out.status.success());
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    let empty_grok = empty_json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    let primary_ah = tmp.path().join(".grok").join("agent-host").join("sessions");
+    assert!(
+        empty_grok["additionalPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == serde_json::json!(primary_ah) && p["exists"] == false),
+        "{empty_grok:#}"
+    );
+
+    // Populate primary agent-host + partial unified (overlapping Turn 1 + Turn 2 remainder),
+    // plus alternate Grok roots covering:
+    // - non-existent case-variant `<alt>/Sessions` with existing `<alt>/agent-host/sessions`
+    // - `<alt>/agent-host` (deduped against `<alt>/Sessions`)
+    // - direct `<direct_alt>/agent-host/sessions` (must stay only in extraPaths, not additionalPaths)
+    // - scoped `<scoped_alt>/agent-host/sessions/sess-only` (must NOT surface parent agent-host/sessions)
+    // - non-canonical alias of primary `~/.grok` (deduped against primary additionalPaths)
+    let primary_s1 = primary_ah.join("sess-1");
+    fs::create_dir_all(&primary_s1).unwrap();
+    fs::write(
+        primary_s1.join("usage.json"),
+        r#"{"sessionId":"sess-1","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":200,"outputTokens":20,"totalTokens":220,"modelCalls":2,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:00:05Z","turnId":"t1","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"},{"turnNumber":2,"endedAt":"2026-12-04T13:05:00Z","turnId":"t2","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+    )
+    .unwrap();
+    let primary_logs = tmp.path().join(".grok").join("logs");
+    fs::create_dir_all(&primary_logs).unwrap();
+    fs::write(
+        primary_logs.join("unified.jsonl"),
+        r#"{"ts":"2026-12-04T13:00:00Z","pid":7,"sid":"sess-1","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":0,"completion_tokens":10,"reasoning_tokens":0}}"#,
+    )
+    .unwrap();
+
+    let alt_home = TempDir::new().unwrap();
+    let alt_sessions_missing_case = alt_home.path().join("Sessions");
+    let alt_ah = alt_home.path().join("agent-host").join("sessions");
+    fs::create_dir_all(&alt_ah).unwrap();
+
+    let direct_alt = TempDir::new().unwrap();
+    let direct_alt_ah = direct_alt.path().join("agent-host").join("sessions");
+    fs::create_dir_all(&direct_alt_ah).unwrap();
+
+    let scoped_alt = TempDir::new().unwrap();
+    let scoped_alt_ah = scoped_alt.path().join("agent-host").join("sessions");
+    let scoped_alt_sess = scoped_alt_ah.join("sess-only");
+    fs::create_dir_all(&scoped_alt_sess).unwrap();
+
+    let primary_alias = tmp.path().join(".grok").join("..").join(".grok");
+    write_settings_json(
+        tmp.path(),
+        &format!(
+            r#"{{
+                "scanner": {{
+                    "extraScanPaths": {{
+                        "grok": [{}, {}, {}, {}, {}]
+                    }}
+                }}
+            }}"#,
+            serde_json::to_string(&alt_sessions_missing_case).unwrap(),
+            serde_json::to_string(&alt_home.path().join("agent-host")).unwrap(),
+            serde_json::to_string(&direct_alt_ah).unwrap(),
+            serde_json::to_string(&scoped_alt_sess).unwrap(),
+            serde_json::to_string(&primary_alias).unwrap(),
+        ),
+    );
+
+    let out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let grok = json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    let add_paths = grok["additionalPaths"].as_array().unwrap();
+    // Primary + alt agent-host/sessions each appear exactly once (canonical dedup);
+    // direct_alt_ah stays in extraPaths only, and scoped_alt_ah is NOT added.
+    assert_eq!(add_paths.len(), 2, "{add_paths:#?}");
+    assert!(add_paths
+        .iter()
+        .any(|p| p["path"] == serde_json::json!(primary_ah) && p["exists"] == true));
+    assert!(add_paths
+        .iter()
+        .any(|p| p["path"] == serde_json::json!(alt_ah) && p["exists"] == true));
+    // Turn 1 deduplicates unified + agent-host; Turn 2 remains -> 2 messages total.
+    assert_eq!(grok["messageCount"], serde_json::json!(2), "{grok:#}");
+}
+
+#[test]
+fn test_grok_cli_skips_legacy_usage_json_and_preserves_agent_host() {
+    let tmp = create_empty_fixture_dir();
+
+    // Legacy Grok 1.x session with a cancelled-turn rollup and `-build` model
+    // in its companion `usage.json`.
+    let legacy_dir = tmp
+        .path()
+        .join(".grok")
+        .join("sessions")
+        .join("%2Ftmp%2Fproj")
+        .join("sess-legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("summary.json"),
+        r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-10T12:05:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("updates.jsonl"),
+        concat!(
+            r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-cancel","stopReason":"cancelled","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1,"costUsdTicks":1000000000}},"_meta":{"agentTimestampMs":1789041600000,"modelId":"grok-4.6"}}}"#,
+            "\n",
+            r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-end","stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":20,"cachedReadTokens":40,"reasoningTokens":4,"totalTokens":220,"modelCalls":2,"costUsdTicks":2000000000}},"_meta":{"agentTimestampMs":1789041660000,"modelId":"grok-4.6"}}}"#,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("usage.json"),
+        r#"{"sessionId":"sess-legacy","updatedAt":"2026-09-10T12:01:00Z","session":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"costUsdTicks":3000000000,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":2,"endedAt":"2026-09-10T12:01:00Z","inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"turnCount":1,"costUsdTicks":3000000000,"primaryModelId":"grok-4.6-build"}]}"#,
+    )
+    .unwrap();
+
+    // Real Grok 2.x agent-host session.
+    let ah_dir = tmp
+        .path()
+        .join(".grok")
+        .join("agent-host")
+        .join("sessions")
+        .join("sess-ah");
+    fs::create_dir_all(&ah_dir).unwrap();
+    fs::write(
+        ah_dir.join("meta.json"),
+        r#"{"workspacePaths":["/tmp/project-ah"]}"#,
+    )
+    .unwrap();
+    fs::write(ah_dir.join("grok-session-model"), "grok-4.7\n").unwrap();
+    fs::write(
+        ah_dir.join("usage.json"),
+        r#"{"sessionId":"sess-ah","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:05:00Z","turnId":"t1","inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"primaryModelId":"grok-4.7"}]}"#,
+    )
+    .unwrap();
+
+    // Alternate Grok home configured via `extraScanPaths.grok` with a paired legacy dir.
+    let alt_home = TempDir::new().unwrap();
+    let alt_legacy = alt_home
+        .path()
+        .join("sessions")
+        .join("%2Ftmp%2Falt")
+        .join("sess-alt");
+    fs::create_dir_all(&alt_legacy).unwrap();
+    fs::write(
+        alt_legacy.join("summary.json"),
+        r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-11T12:00:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(
+        alt_legacy.join("updates.jsonl"),
+        r#"{"method":"session/update","params":{"sessionId":"sess-alt","update":{"sessionUpdate":"turn_completed","promptId":"p-alt","usage":{"inputTokens":50,"outputTokens":5,"cachedReadTokens":10,"reasoningTokens":1,"totalTokens":55,"modelCalls":1,"costUsdTicks":500000000}},"_meta":{"agentTimestampMs":1789128000000,"modelId":"grok-4.6"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        alt_legacy.join("usage.json"),
+        r#"{"sessionId":"sess-alt","updatedAt":"2026-09-11T12:00:00Z","session":{"inputTokens":150,"outputTokens":15,"cachedReadTokens":30,"reasoningTokens":3,"totalTokens":165,"modelCalls":3,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":1,"endedAt":"2026-09-11T12:00:00Z","inputTokens":150,"outputTokens":15,"cachedReadTokens":30,"reasoningTokens":3,"totalTokens":165,"modelCalls":3,"primaryModelId":"grok-4.6-build"}]}"#,
+    )
+    .unwrap();
+
+    let settings = serde_json::json!({
+        "scanner": {
+            "extraScanPaths": {
+                "grok": [alt_home.path()]
+            }
+        }
+    });
+    write_settings_json(tmp.path(), &settings.to_string());
+
+    let clients_out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(
+        clients_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clients_out.stderr)
+    );
+    let clients_json: serde_json::Value = serde_json::from_slice(&clients_out.stdout).unwrap();
+    let grok = clients_json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    assert_eq!(grok["messageCount"], serde_json::json!(6), "{grok:#}");
+
+    let models_out = cmd_with_home(tmp.path())
+        .args([
+            "models",
+            "-c",
+            "grok",
+            "--offline",
+            "--no-spinner",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        models_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&models_out.stderr)
+    );
+    let models_json: serde_json::Value = serde_json::from_slice(&models_out.stdout).unwrap();
+    let entries = models_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{models_json:#}");
+
+    let mut models: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["model"].as_str().unwrap())
+        .collect();
+    models.sort_unstable();
+    assert_eq!(models, vec!["grok-4.6", "grok-4.7"], "{models_json:#}");
+
+    let grok46 = entries
+        .iter()
+        .find(|entry| entry["model"] == "grok-4.6")
+        .unwrap();
+    assert_eq!(grok46["input"], serde_json::json!(280), "{grok46:#}");
+    assert_eq!(grok46["output"], serde_json::json!(28), "{grok46:#}");
+    assert_eq!(grok46["cacheRead"], serde_json::json!(70), "{grok46:#}");
+    assert_eq!(grok46["reasoning"], serde_json::json!(7), "{grok46:#}");
+    assert_eq!(grok46["messageCount"], serde_json::json!(4), "{grok46:#}");
+
+    let grok47 = entries
+        .iter()
+        .find(|entry| entry["model"] == "grok-4.7")
+        .unwrap();
+    assert_eq!(grok47["input"], serde_json::json!(300), "{grok47:#}");
+    assert_eq!(grok47["output"], serde_json::json!(30), "{grok47:#}");
+    assert_eq!(grok47["cacheRead"], serde_json::json!(100), "{grok47:#}");
+    assert_eq!(grok47["reasoning"], serde_json::json!(10), "{grok47:#}");
+    assert_eq!(grok47["messageCount"], serde_json::json!(2), "{grok47:#}");
+}
+
+#[test]
 fn test_clients_command_includes_settings_extra_paths_text() {
     let tmp = create_empty_fixture_dir();
     write_settings_json(
@@ -6942,8 +7404,122 @@ fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_detail
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
+        stdout.contains(
+            "Preserved hermes: 9 daily token decreases on this device from 2026-05-01 through 2026-05-09 (stored -> incoming)"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout
+            .matches("Run with --debug to see every date and value.")
+            .count(),
+        1,
+        "exactly one --debug hint: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Day 2026-05-01: Preserved hermes because"),
+        "the full repeated prose should not also be printed: {stdout}"
+    );
+    for day in 1..=9 {
+        assert!(
+            !stdout.contains(&format!("2026-05-{day:02}: 1,000 -> {day}00")),
+            "default output should stay bounded and not list daily details: {stdout}"
+        );
+    }
+    assert!(stdout.contains("Ignored Amp changes"), "{stdout}");
+    assert!(
+        stdout.contains("Day 2026-06-01: Preserved workbuddy because"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Day 2026-06-02: Preserved unrelated warning"),
+        "{stdout}"
+    );
+}
+
+/// The same fixture run with `--debug` must keep every daily entry visible.
+#[test]
+fn test_submit_debug_flag_keeps_repeated_daily_regression_details() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = create_temp_fixture_dir();
+    write_fake_credentials(tmp.path());
+    let warnings: Vec<String> = (1..=9)
+        .map(|day| format!("Day 2026-05-{day:02}: Preserved hermes because this same-device resubmit would reduce 1,000 tokens to {day}00."))
+        .chain([
+            "Ignored Amp changes because this snapshot cannot advance the device high-water.".to_string(),
+            "Day 2026-06-01: Preserved workbuddy because this same-device resubmit would reduce 90 tokens to 80.".to_string(),
+            "Day 2026-06-02: Preserved unrelated warning with a different format.".to_string(),
+        ])
+        .collect();
+    let body = serde_json::json!({"success":true,"warnings":warnings}).to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("submit did not reach the fixture server: {error}"),
+            }
+        };
+        // Windows accepted sockets inherit the listener's nonblocking mode.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; content_length];
+            reader.read_exact(&mut request).unwrap();
+        }
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+
+    let output = cmd_with_home(tmp.path())
+        .env("TOKSCALE_API_URL", api)
+        .env("TOKSCALE_API_TOKEN", "fixture-token")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .args(["--no-spinner", "--debug", "submit", "--client", "opencode"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
         stdout.contains("Preserved hermes: 9 daily token decreases"),
         "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Run with --debug to see every date and value."),
+        "--debug output shows every detail and needs no hint: {stdout}"
     );
     assert!(
         !stdout.contains("Day 2026-05-01: Preserved hermes because"),
@@ -6952,7 +7528,7 @@ fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_detail
     for day in 1..=9 {
         assert!(
             stdout.contains(&format!("2026-05-{day:02}: 1,000 -> {day}00")),
-            "{stdout}"
+            "--debug should keep every daily detail: {stdout}"
         );
     }
     assert!(stdout.contains("Ignored Amp changes"), "{stdout}");
@@ -7055,8 +7631,156 @@ fn test_submit_compacts_missing_client_and_active_time_preservation_warnings() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
+        stdout.contains(
+            "Preserved codex: 4 days missing from this device's resubmit from 2026-03-01 through 2026-03-04"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout
+            .matches("Run with --debug to see every date and value.")
+            .count(),
+        1,
+        "exactly one --debug hint: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Day 2026-03-01: Preserved codex because it disappeared"),
+        "the full repeated prose should not also be printed: {stdout}"
+    );
+    for day in 1..=4 {
+        assert!(
+            !stdout.contains(&format!("2026-03-{day:02}: {day},154,188,083")),
+            "default output should stay bounded and not list daily details: {stdout}"
+        );
+    }
+    assert!(
+        stdout.contains(
+            "Preserved active time: 4 daily decreases on this device from 2026-10-01 through 2026-10-04 (stored -> incoming ms)"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Day 2026-10-01: Preserved 116300880ms active time because"),
+        "the full repeated prose should not also be printed: {stdout}"
+    );
+    for day in 1..=4 {
+        assert!(
+            !stdout.contains(&format!("2026-10-{day:02}: {day}16300880 -> {day}0206166")),
+            "default output should stay bounded and not list daily details: {stdout}"
+        );
+    }
+    assert!(
+        stdout.contains("Day 2026-03-27: Preserved opencode because it disappeared from this same-device resubmit; kept 58,503,692 tokens."),
+        "uncompacted single disappeared warning must be printed verbatim: {stdout}"
+    );
+    assert!(
+        stdout.contains("Day 2026-04-01: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400."),
+        "uncompacted single decrease warning must be printed verbatim: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "Ignored Amp changes because this snapshot cannot advance the device high-water."
+        ),
+        "unrecognized warning must be printed verbatim: {stdout}"
+    );
+}
+
+/// The same fixture run with `--debug` must keep every daily entry visible.
+#[test]
+fn test_submit_debug_keeps_missing_client_and_active_time_details() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = create_temp_fixture_dir();
+    write_fake_credentials(tmp.path());
+    let mut warnings: Vec<String> = (1..=4)
+        .map(|day| {
+            format!("Day 2026-03-{day:02}: Preserved codex because it disappeared from this same-device resubmit; kept {day},154,188,083 tokens.")
+        })
+        .collect();
+    warnings.push("Day 2026-03-27: Preserved opencode because it disappeared from this same-device resubmit; kept 58,503,692 tokens.".to_string());
+    warnings.push("Day 2026-04-01: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400.".to_string());
+    for day in 1..=4 {
+        warnings.push(format!("Day 2026-10-{day:02}: Preserved {day}16300880ms active time because this same-device resubmit reported only {day}0206166ms."));
+    }
+    warnings.push(
+        "Ignored Amp changes because this snapshot cannot advance the device high-water."
+            .to_string(),
+    );
+
+    let body = serde_json::json!({"success":true,"warnings":warnings}).to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("submit did not reach the fixture server: {error}"),
+            }
+        };
+        // Windows accepted sockets inherit the listener's nonblocking mode.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; content_length];
+            reader.read_exact(&mut request).unwrap();
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+
+    let output = cmd_with_home(tmp.path())
+        .env("TOKSCALE_API_URL", api)
+        .env("TOKSCALE_API_TOKEN", "fixture-token")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .args(["--no-spinner", "--debug", "submit", "--client", "opencode"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
         stdout.contains("Preserved codex: 4 days missing from this device's resubmit"),
         "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Run with --debug to see every date and value."),
+        "--debug output shows every detail and needs no hint: {stdout}"
     );
     assert!(
         !stdout.contains("Day 2026-03-01: Preserved codex because it disappeared"),
@@ -7065,7 +7789,7 @@ fn test_submit_compacts_missing_client_and_active_time_preservation_warnings() {
     for day in 1..=4 {
         assert!(
             stdout.contains(&format!("2026-03-{day:02}: {day},154,188,083")),
-            "{stdout}"
+            "--debug should keep every daily detail: {stdout}"
         );
     }
     assert!(
@@ -7079,7 +7803,7 @@ fn test_submit_compacts_missing_client_and_active_time_preservation_warnings() {
     for day in 1..=4 {
         assert!(
             stdout.contains(&format!("2026-10-{day:02}: {day}16300880 -> {day}0206166")),
-            "{stdout}"
+            "--debug should keep every daily detail: {stdout}"
         );
     }
     assert!(

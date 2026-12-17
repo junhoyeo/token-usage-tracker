@@ -226,6 +226,23 @@ pub fn usage_cache_identity(path: &Path) -> Option<String> {
     usage_cache_identities(path).identity
 }
 
+/// Freshness must cover both lanes when a Droid session and analytics key
+/// coexist. The outer analytics fingerprint does not change on a Droid switch.
+pub fn usage_cache_matches_scope(
+    path: &Path,
+    cache_identity: &str,
+    subscription_identity: Option<&str>,
+) -> bool {
+    let identities = usage_cache_identities(path);
+    identities.identity.as_deref() == Some(cache_identity)
+        && subscription_identity.is_none_or(|active| {
+            subscription_provenance(
+                identities.identity.as_deref(),
+                identities.subscription_identity.as_deref(),
+            ) == Some(active)
+        })
+}
+
 pub fn cache_identity_is_eligible(
     cache_identity: Option<&str>,
     credentials: Option<&FactoryCloudCredentials>,
@@ -235,10 +252,8 @@ pub fn cache_identity_is_eligible(
     })
 }
 
-/// Identity the CLI last resolved for the active Factory session, written to
-/// `active-identity` next to the cache at the start of every report. The core
-/// cannot decrypt auth.v2 itself, so this sidecar is the only way to learn
-/// which user (and organization) is signed in right now.
+/// Last Droid user/org identity recorded by a CLI report. This sidecar is a
+/// local compatibility hint, not authority to publish subscription usage.
 fn active_identity_sidecar(cache_dir: &Path) -> Option<String> {
     let content = std::fs::read_to_string(cache_dir.join("active-identity")).ok()?;
     Some(content.trim().to_string())
@@ -250,7 +265,7 @@ fn active_identity_sidecar(cache_dir: &Path) -> Option<String> {
 /// `user:` file identity. Mixed caches from that version (key fingerprint,
 /// subscription rows, no stamp) cannot prove their rows' provenance, so their
 /// subscription rows stay rejected until the next sync rewrites the cache.
-fn subscription_provenance<'a>(
+pub fn subscription_provenance<'a>(
     cache_identity: Option<&'a str>,
     subscription_identity: Option<&'a str>,
 ) -> Option<&'a str> {
@@ -260,34 +275,56 @@ fn subscription_provenance<'a>(
 /// Analytics rows (`items`) are admitted when the cache identity matches the
 /// fingerprint of the analytics credential present in the cache dir or the
 /// environment. With no credential at all there is nothing to compare
-/// against, so rows are admitted as before (legacy behavior).
+/// against, so rows are admitted as before (legacy behavior), except that
+/// session-only (`user:`) identities cannot authorize analytics rows.
 fn analytics_rows_admitted(cache_dir: &Path, cache_identity: Option<&str>) -> bool {
+    if cache_identity.is_some_and(|id| id.starts_with("user:")) {
+        return false;
+    }
     let credentials = load_credentials(cache_dir).map(|(credentials, _)| credentials);
     cache_identity_is_eligible(cache_identity, credentials.as_ref())
 }
 
-/// Subscription rows are admitted only when the session they were fetched
-/// under still matches the CLI's active-identity sidecar. Without a sidecar —
-/// or with an empty one, meaning no Droid session is active — the rows could
-/// belong to a signed-out or replaced account and must not count.
-fn subscription_rows_admitted(cache_dir: &Path, provenance: Option<&str>) -> bool {
-    let Some(provenance) = provenance else {
-        return false;
-    };
-    match active_identity_sidecar(cache_dir) {
-        Some(active) => !active.is_empty() && active == provenance,
-        None => false,
+#[derive(Clone, Copy)]
+pub(crate) enum SubscriptionScope<'a> {
+    LocalSidecar,
+    /// The active session verified for this operation. `None` never falls
+    /// back to the sidecar: it may still name a signed-out session.
+    Verified(Option<&'a str>),
+}
+
+impl SubscriptionScope<'_> {
+    fn admits(self, cache_dir: &Path, provenance: Option<&str>) -> bool {
+        let Some(provenance) = provenance else {
+            return false;
+        };
+        let matches_provenance = |active: &str| !active.is_empty() && active == provenance;
+        match self {
+            Self::LocalSidecar => active_identity_sidecar(cache_dir)
+                .as_deref()
+                .is_some_and(matches_provenance),
+            Self::Verified(active) => active.is_some_and(matches_provenance),
+        }
     }
 }
 
 /// The two sections of a cache are scoped independently: `items` by the
 /// analytics credential comparison, `subscriptionItems` by the session
-/// sidecar. A file is eligible when either section admits rows. Session-only
-/// caches are written under a `user:` identity and their `items` section is
-/// empty by construction (the CLI prefers the analytics fingerprint whenever
-/// both sources exist), so the analytics gate — which passes vacuously when
-/// no credentials exist — must not make them eligible on its own.
+/// sidecar. A file is eligible when either section admits rows.
 pub fn usage_cache_is_eligible(path: &Path) -> bool {
+    usage_cache_is_eligible_with_scope(path, SubscriptionScope::LocalSidecar)
+}
+
+/// Check both cache lanes using a freshly verified session, without trusting
+/// the sidecar. `None` does not affect otherwise eligible analytics rows.
+pub fn usage_cache_is_eligible_for_session(path: &Path, verified_session: Option<&str>) -> bool {
+    usage_cache_is_eligible_with_scope(path, SubscriptionScope::Verified(verified_session))
+}
+
+fn usage_cache_is_eligible_with_scope(
+    path: &Path,
+    subscription_scope: SubscriptionScope<'_>,
+) -> bool {
     let Some(cache_dir) = path.parent() else {
         return false;
     };
@@ -296,30 +333,24 @@ pub fn usage_cache_is_eligible(path: &Path) -> bool {
         identities.identity.as_deref(),
         identities.subscription_identity.as_deref(),
     );
-    let subscription_admitted = subscription_rows_admitted(cache_dir, provenance);
-    if identities
-        .identity
-        .as_deref()
-        .is_some_and(|id| id.starts_with("user:"))
-    {
-        return subscription_admitted;
-    }
-    subscription_admitted || analytics_rows_admitted(cache_dir, identities.identity.as_deref())
+    subscription_scope.admits(cache_dir, provenance)
+        || analytics_rows_admitted(cache_dir, identities.identity.as_deref())
 }
 
+/// Analytics scope for the TUI cache. Subscription rows never enter this aggregate.
 pub fn report_scope_identity(path: &Path) -> String {
     let active = path
         .parent()
         .and_then(load_credentials)
         .map(|(credentials, _)| credentials_identity(&credentials));
-    let identities = usage_cache_identities(path);
-    let cached = identities.identity;
-    let mut scope = match active {
+    let cached = usage_cache_identity(path);
+    match active {
         Some(active) if cached.as_deref() == Some(active.as_str()) => {
             format!("active:{active}:eligible")
         }
         Some(active) => format!("active:{active}:ineligible"),
         None => match cached.as_deref() {
+            Some(cached) if cached.starts_with("user:") => "retained:ineligible".to_owned(),
             Some(cached) => {
                 let digest = Sha256::digest(cached.as_bytes());
                 format!(
@@ -329,46 +360,35 @@ pub fn report_scope_identity(path: &Path) -> String {
             }
             None => "retained:unscoped".to_string(),
         },
-    };
-    // When the cache carries session-scoped subscription rows, which rows the
-    // parser admits depends on the active session rather than the file
-    // identity alone. Folding the sidecar into the scope forces a TUI cache
-    // miss after the user signs out, signs in, or switches organization —
-    // even before the next sync rewrites the cache.
-    let provenance = subscription_provenance(
-        cached.as_deref(),
-        identities.subscription_identity.as_deref(),
-    );
-    if provenance.is_some() {
-        if let Some(cache_dir) = path.parent() {
-            let session = active_identity_sidecar(cache_dir).unwrap_or_default();
-            let digest = Sha256::digest(session.as_bytes());
-            scope.push_str(&format!(
-                ":sess:{:02x}{:02x}{:02x}{:02x}",
-                digest[0], digest[1], digest[2], digest[3]
-            ));
-        }
     }
-    scope
 }
 
 pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
+    parse_factory_cloud_file_with_scope(path, SubscriptionScope::LocalSidecar)
+}
+
+pub(crate) fn parse_factory_cloud_file_with_scope(
+    path: &Path,
+    subscription_scope: SubscriptionScope<'_>,
+) -> Vec<UnifiedMessage> {
     let Some(cache_dir) = path.parent() else {
         return Vec::new();
     };
-    let identities = usage_cache_identities(path);
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    // A sync can replace the file. Read identities and rows from the same
+    // contents so one version cannot authorize another version's rows.
+    let identities = usage_cache_identities_from_reader(content.as_bytes());
     let provenance = subscription_provenance(
         identities.identity.as_deref(),
         identities.subscription_identity.as_deref(),
     );
     let analytics_admitted = analytics_rows_admitted(cache_dir, identities.identity.as_deref());
-    let subscription_admitted = subscription_rows_admitted(cache_dir, provenance);
+    let subscription_admitted = subscription_scope.admits(cache_dir, provenance);
     if !analytics_admitted && !subscription_admitted {
         return Vec::new();
     }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
     let Ok(cache) = serde_json::from_str::<FactoryCloudUsageCache>(&content) else {
         return Vec::new();
     };
@@ -470,9 +490,7 @@ fn subscription_row_to_message(row: &FactoryCloudSubscriptionRow) -> Option<Unif
         breakdown,
         0.0,
     );
-    let interval_key = serde_json::to_string(&("subscription", date))
-        .expect("Factory Cloud subscription dedup tuple is serializable");
-    message.dedup_key = Some(format!("factory-cloud:{interval_key}"));
+    message.dedup_key = Some(format!("factory-cloud:subscription:{date}"));
     Some(message)
 }
 
@@ -561,40 +579,19 @@ mod tests {
     }
 
     #[test]
-    fn report_scope_identity_tracks_the_sidecar_for_session_scoped_caches() {
-        // The TUI cache key must change when the active session changes even
-        // before a sync rewrites the cache, or rows fetched under another
-        // session would keep displaying.
+    fn analytics_scope_does_not_depend_on_subscription_owner() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("usage.json");
         std::fs::write(
             &path,
-            r#"{"identity":"user:user-a:org:org-1","items":[],"subscriptionItems":[]}"#,
+            r#"{"identity":"analytics-key","subscriptionIdentity":"user:first","items":[]}"#,
         )
         .unwrap();
-        let no_sidecar = report_scope_identity(&path);
-        std::fs::write(dir.path().join("active-identity"), "user:user-a:org:org-1").unwrap();
-        let session_a = report_scope_identity(&path);
-        std::fs::write(dir.path().join("active-identity"), "user:user-b:org:org-1").unwrap();
-        let session_b = report_scope_identity(&path);
-        assert_ne!(no_sidecar, session_a);
-        assert_ne!(session_a, session_b);
-        // An absent sidecar and an empty one are the same session state
-        // (signed out), so they hash identically.
-        std::fs::write(dir.path().join("active-identity"), "").unwrap();
-        assert_eq!(report_scope_identity(&path), no_sidecar);
-    }
-
-    #[test]
-    fn report_scope_identity_ignores_the_sidecar_without_session_rows() {
-        // Caches whose rows are all analytics-scoped never depend on the
-        // session, so the sidecar must not churn their TUI cache key either.
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("usage.json");
-        std::fs::write(&path, r#"{"identity":"0123456789abcdef","items":[]}"#).unwrap();
         let before = report_scope_identity(&path);
-        std::fs::write(dir.path().join("active-identity"), "user:user-a:org:org-1").unwrap();
-        assert_eq!(report_scope_identity(&path), before);
+        for owner in ["user:first", "user:second", ""] {
+            std::fs::write(dir.path().join("active-identity"), owner).unwrap();
+            assert_eq!(report_scope_identity(&path), before);
+        }
     }
 
     #[test]
@@ -603,13 +600,17 @@ mod tests {
         // session identity in `identity` itself; that fallback keeps them
         // parsing without a rewrite.
         let json = r#"{
-            "version": 1, "syncedAt": "x", "identity": "user:test-user:org:org-1", "items": [],
+            "version": 1, "syncedAt": "x", "identity": "user:test-user:org:org-1",
+            "items": [
+                {"date": "2026-12-06", "group_key": "claude-opus-4-5", "input_tokens": 10, "output_tokens": 5}
+            ],
             "subscriptionItems": [
                 {"date": "2026-12-06", "billable_tokens": 633297}
             ]
         }"#;
         let messages = parse_json_with_active_session(json, "user:test-user:org:org-1");
         assert_eq!(messages.len(), 1);
+        assert_eq!(&*messages[0].model_id, SUBSCRIPTION_MODEL);
         assert!(parse_json_with_active_session(json, "user:test-user:org:org-2").is_empty());
     }
 

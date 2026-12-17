@@ -111,16 +111,23 @@ impl CacheMetric {
     }
 
     pub fn format_for_width(self, tokens: &TokenBreakdown, glyphs: Glyphs, width: usize) -> String {
-        let read = u128::from(tokens.cache_read);
-        let fresh = u128::from(tokens.input) + u128::from(tokens.cache_write);
-        if fresh + read == 0 || (self == Self::HitRate && tokens.cache_hit_rate_incomplete) {
-            return glyphs.missing.to_string();
-        }
         match self {
-            Self::Multiplier if fresh == 0 => glyphs.infinity.to_string(),
-            Self::Multiplier => format!("{:.1}x", read as f64 / fresh as f64),
+            Self::Multiplier => {
+                let read = u128::from(tokens.cache_read);
+                let fresh = u128::from(tokens.input) + u128::from(tokens.cache_write);
+                if read + fresh == 0 {
+                    glyphs.missing.to_string()
+                } else if fresh == 0 {
+                    glyphs.infinity.to_string()
+                } else {
+                    format!("{:.1}x", read as f64 / fresh as f64)
+                }
+            }
             Self::HitRate => {
-                let rate = 100.0 * read as f64 / (read + fresh) as f64;
+                let Some(rate) = tokens.cache_hit_rate() else {
+                    return glyphs.missing.to_string();
+                };
+                let rate = rate * 100.0;
                 for precision in (0..=2).rev() {
                     let value = format!("{rate:.precision$}%");
                     if value.len() <= width {

@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tokscale_core::ClientId;
@@ -19,16 +19,21 @@ use super::codex_login::{
     CodexLoginOutcome,
 };
 use super::data::{
-    AgentUsage, DailyUsage, DataLoader, HourlyUsage, MinutelyUsage, ModelDayUsage, ModelUsage,
-    MonthlyUsage, ProjectUsage, SessionUsage, TokenBreakdown, UsageData,
+    AgentUsage, DailyUsage, DataLoader, HourlySourceUsage, HourlyUsage, MinutelyUsage,
+    ModelDayUsage, ModelUsage, MonthlyUsage, ProjectUsage, SessionUsage, TokenBreakdown, UsageData,
 };
 use super::glyph_probe::AmbientWidth;
 use super::i18n::{format_count, tr, MessageKey, TuiLanguage};
 use super::privacy::looks_like_email;
 use super::settings::{CacheMetric, Settings};
+use super::stats::{StatsPicker, StatsState};
 use super::themes::{terminal_prefers_light, Theme, ThemeName};
-use super::ui::dialog::{ClientPickerDialog, ConfirmDialog, DialogStack, LanguagePickerDialog};
-use super::ui::widgets::{get_model_color, get_provider_from_model, get_provider_shade};
+use super::ui::dialog::{
+    ClientPickerDialog, ConfirmDialog, DialogStack, LanguagePickerDialog, StatsPickerDialog,
+};
+use super::ui::widgets::{
+    get_client_display_name, get_model_color, get_provider_from_model, get_provider_shade,
+};
 use crate::ui_glyphs::Glyphs;
 
 /// Configuration for TUI initialization
@@ -217,6 +222,8 @@ pub enum ClickAction {
     Tab(Tab),
     Sort(SortField),
     GraphCell { week: usize, day: usize },
+    HourlyRow(HourlyRowKey),
+    StatsPicker { picker: StatsPicker, anchor: Rect },
     UsageRefresh,
     CodexStartLogin,
     CodexDismissLogin,
@@ -314,6 +321,39 @@ struct MinutelySortCache {
     indices: Vec<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HourlyRowKey {
+    hour: NaiveDateTime,
+    source: Option<String>,
+}
+
+pub(crate) struct HourlyRow<'a> {
+    pub hour: &'a HourlyUsage,
+    pub source: Option<(&'a str, &'a HourlySourceUsage)>,
+}
+
+impl HourlyRow<'_> {
+    pub fn key(&self) -> HourlyRowKey {
+        HourlyRowKey {
+            hour: self.hour.datetime,
+            source: self.source.map(|(source, _)| source.to_string()),
+        }
+    }
+
+    fn matches(&self, key: &HourlyRowKey) -> bool {
+        self.hour.datetime == key.hour && self.source.map(|(name, _)| name) == key.source.as_deref()
+    }
+}
+
+#[derive(Default)]
+struct HourlyViewport {
+    selected: Option<HourlyRowKey>,
+    top: Option<HourlyRowKey>,
+    visible_rows: usize,
+}
+
+const HOURLY_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+
 pub struct App {
     pub should_quit: bool,
     pub current_tab: Tab,
@@ -359,6 +399,7 @@ pub struct App {
 
     pub selected_graph_cell: Option<(usize, usize)>,
     pub stats_breakdown_total_lines: usize,
+    pub(crate) stats: StatsState,
 
     pub auto_refresh: bool,
     pub auto_refresh_interval: Duration,
@@ -392,6 +433,9 @@ pub struct App {
     pub dialog_needs_save_language: Rc<RefCell<bool>>,
 
     pub hourly_view_mode: HourlyViewMode,
+    pub(crate) expanded_hour: Option<NaiveDateTime>,
+    saved_hourly_viewport: HourlyViewport,
+    last_hour_click: Option<(NaiveDateTime, Instant)>,
 
     /// When true, the Sessions tab shows subagent sessions rolled into their
     /// parent session (combined tokens/cost) instead of as separate rows.
@@ -548,6 +592,7 @@ impl App {
             models_list_sort: (SortField::Cost, SortDirection::Descending),
             selected_graph_cell: None,
             stats_breakdown_total_lines: 0,
+            stats: StatsState::default(),
             auto_refresh,
             auto_refresh_interval,
             last_auto_refresh: Instant::now(),
@@ -571,6 +616,9 @@ impl App {
             dialog_language_selected,
             dialog_needs_save_language,
             hourly_view_mode: HourlyViewMode::default(),
+            expanded_hour: None,
+            saved_hourly_viewport: HourlyViewport::default(),
+            last_hour_click: None,
             roll_up_subagents: false,
             model_shade_map: HashMap::new(),
             subscription_usage: {
@@ -623,7 +671,21 @@ impl App {
     }
 
     pub fn update_data(&mut self, data: UsageData) {
+        let hourly_viewport = self.is_hourly_table().then(|| self.hourly_viewport());
         self.data = data;
+        if self.expanded_hour.is_some_and(|expanded| {
+            !self
+                .data
+                .hourly
+                .iter()
+                .any(|hour| hour.datetime == expanded && !hour.source_breakdown.is_empty())
+        }) {
+            self.expanded_hour = None;
+        }
+        if let Some(viewport) = hourly_viewport {
+            self.restore_hourly_viewport(&viewport);
+        }
+        self.stats.invalidate();
         self.data_version = self.data_version.saturating_add(1);
         self.last_refresh = Instant::now();
         self.needs_redraw = true;
@@ -894,6 +956,7 @@ impl App {
     }
 
     pub fn handle_key_event(&mut self, key: KeyEvent) -> bool {
+        self.last_hour_click = None;
         // Remap the produced character to its US-QWERTY physical position so
         // single-letter hotkeys keep working under non-Latin layouts (Russian,
         // Greek, …). Modifiers and non-char keys are unaffected. Dialogs still
@@ -939,23 +1002,19 @@ impl App {
             }
             KeyCode::Tab => {
                 let next = self.next_visible_tab();
-                self.switch_tab(next);
-                self.reset_selection();
+                self.navigate_to_tab(next);
             }
             KeyCode::BackTab => {
                 let prev = self.prev_visible_tab();
-                self.switch_tab(prev);
-                self.reset_selection();
+                self.navigate_to_tab(prev);
             }
             KeyCode::Left => {
                 let prev = self.prev_visible_tab();
-                self.switch_tab(prev);
-                self.reset_selection();
+                self.navigate_to_tab(prev);
             }
             KeyCode::Right => {
                 let next = self.next_visible_tab();
-                self.switch_tab(next);
-                self.reset_selection();
+                self.navigate_to_tab(next);
             }
             KeyCode::Up => {
                 self.move_selection_up();
@@ -1037,11 +1096,15 @@ impl App {
                 };
             }
             KeyCode::Char('v') if self.current_tab == Tab::Hourly => {
+                if self.is_hourly_table() {
+                    self.saved_hourly_viewport = self.hourly_viewport();
+                }
                 self.hourly_view_mode = match self.hourly_view_mode {
                     HourlyViewMode::Table => HourlyViewMode::Profile,
                     HourlyViewMode::Profile => HourlyViewMode::Table,
                 };
                 self.reset_selection();
+                self.restore_saved_hourly_viewport();
             }
             KeyCode::Char('g') => {
                 self.open_group_by_picker();
@@ -1087,6 +1150,15 @@ impl App {
             KeyCode::Char('a') if self.current_tab == Tab::Usage => {
                 self.start_codex_login();
             }
+            KeyCode::Char('m') if self.current_tab == Tab::Stats => {
+                self.open_stats_picker(StatsPicker::Metric, None);
+            }
+            KeyCode::Char('f') if self.current_tab == Tab::Stats => {
+                self.open_stats_picker(StatsPicker::Harness, None);
+            }
+            KeyCode::Char('M') if self.current_tab == Tab::Stats => {
+                self.open_stats_picker(StatsPicker::Model, None);
+            }
             KeyCode::Char('m') if self.current_tab == Tab::Usage => {
                 self.toggle_usage_email_privacy();
             }
@@ -1107,6 +1179,12 @@ impl App {
             }
             KeyCode::Char('i') | KeyCode::Char('I') if self.current_tab == Tab::Sessions => {
                 self.open_selected_session_detail();
+            }
+            KeyCode::Enter if self.is_hourly_table() => {
+                self.toggle_selected_hour();
+            }
+            KeyCode::Esc if self.is_hourly_table() && self.expanded_hour.is_some() => {
+                self.set_expanded_hour(None);
             }
             KeyCode::Enter if self.current_tab == Tab::Stats => {
                 self.handle_graph_selection();
@@ -1321,10 +1399,8 @@ impl App {
 
     fn handle_click_action(&mut self, action: ClickAction) {
         match action {
-            ClickAction::Tab(tab) => {
-                self.switch_tab(tab);
-                self.reset_selection();
-            }
+            ClickAction::Tab(tab) => self.navigate_to_tab(tab),
+            ClickAction::HourlyRow(key) => self.click_hourly_row(&key, Instant::now()),
             ClickAction::Sort(field) => {
                 self.set_sort(field);
             }
@@ -1333,6 +1409,9 @@ impl App {
                 self.stats_breakdown_total_lines = 0;
                 self.selected_index = 0;
                 self.scroll_offset = 0;
+            }
+            ClickAction::StatsPicker { picker, anchor } => {
+                self.open_stats_picker(picker, Some(anchor));
             }
             ClickAction::UsageRefresh => {
                 self.last_auto_refresh = Instant::now();
@@ -1744,14 +1823,19 @@ impl App {
                     })
                     .map(|area| area.action.clone());
 
+                if !matches!(&action, Some(ClickAction::HourlyRow(_))) {
+                    self.last_hour_click = None;
+                }
                 if let Some(action) = action {
                     self.handle_click_action(action);
                 }
             }
             MouseEventKind::ScrollUp => {
+                self.last_hour_click = None;
                 self.move_selection_up();
             }
             MouseEventKind::ScrollDown => {
+                self.last_hour_click = None;
                 self.move_selection_down();
             }
             _ => {}
@@ -1819,6 +1903,97 @@ impl App {
         self.models_list_scroll_offset = 0;
         self.selected_graph_cell = None;
         self.stats_breakdown_total_lines = 0;
+    }
+
+    fn navigate_to_tab(&mut self, target: Tab) {
+        if self.is_hourly_table() {
+            self.saved_hourly_viewport = self.hourly_viewport();
+        }
+        self.switch_tab(target);
+        self.reset_selection();
+        self.restore_saved_hourly_viewport();
+    }
+
+    fn is_hourly_table(&self) -> bool {
+        self.current_tab == Tab::Hourly && self.hourly_view_mode == HourlyViewMode::Table
+    }
+
+    fn hourly_viewport(&self) -> HourlyViewport {
+        let rows = self.get_hourly_rows();
+        HourlyViewport {
+            selected: rows.get(self.selected_index).map(HourlyRow::key),
+            top: rows.get(self.scroll_offset).map(HourlyRow::key),
+            visible_rows: self.max_visible_items,
+        }
+    }
+
+    fn restore_saved_hourly_viewport(&mut self) {
+        if self.is_hourly_table() {
+            let viewport = std::mem::take(&mut self.saved_hourly_viewport);
+            if viewport.visible_rows > 0 {
+                self.max_visible_items = viewport.visible_rows;
+            }
+            self.restore_hourly_viewport(&viewport);
+        }
+    }
+
+    fn restore_hourly_viewport(&mut self, viewport: &HourlyViewport) {
+        let rows = self.get_hourly_rows();
+        let find = |key: &HourlyRowKey| {
+            rows.iter().position(|row| row.matches(key)).or_else(|| {
+                rows.iter()
+                    .position(|row| row.hour.datetime == key.hour && row.source.is_none())
+            })
+        };
+        let selected = viewport.selected.as_ref().and_then(find).unwrap_or(0);
+        let top = viewport.top.as_ref().and_then(find).unwrap_or(selected);
+        let max_scroll = rows.len().saturating_sub(self.max_visible_items.max(1));
+        self.selected_index = selected;
+        self.scroll_offset = top.min(selected).min(max_scroll);
+        if selected >= self.scroll_offset + self.max_visible_items.max(1) {
+            self.scroll_offset = selected.saturating_sub(self.max_visible_items.saturating_sub(1));
+        }
+    }
+
+    fn toggle_selected_hour(&mut self) {
+        let Some(hour) = self
+            .get_hourly_rows()
+            .get(self.selected_index)
+            .map(|row| row.hour)
+            .filter(|hour| !hour.source_breakdown.is_empty())
+        else {
+            return;
+        };
+        let date = hour.datetime;
+        let expanded = (self.expanded_hour != Some(date)).then_some(date);
+        self.set_expanded_hour(expanded);
+    }
+
+    fn set_expanded_hour(&mut self, expanded: Option<NaiveDateTime>) {
+        let viewport = self.hourly_viewport();
+        self.expanded_hour = expanded;
+        self.restore_hourly_viewport(&viewport);
+    }
+
+    fn click_hourly_row(&mut self, key: &HourlyRowKey, now: Instant) {
+        let Some(index) = self
+            .get_hourly_rows()
+            .iter()
+            .position(|row| row.matches(key))
+        else {
+            return;
+        };
+        self.selected_index = index;
+        let previous = self.last_hour_click.take();
+        if key.source.is_none() {
+            if previous.is_some_and(|(hour, first)| {
+                hour == key.hour && now.duration_since(first) <= HOURLY_DOUBLE_CLICK_INTERVAL
+            }) {
+                self.toggle_selected_hour();
+            } else {
+                self.last_hour_click = Some((key.hour, now));
+            }
+        }
     }
 
     fn switch_tab(&mut self, target: Tab) {
@@ -2017,7 +2192,21 @@ impl App {
                 self.get_sorted_daily_detail_rows().len()
             }
             Tab::Daily => self.data.daily.len(),
-            Tab::Hourly => self.data.hourly.len(),
+            Tab::Hourly => {
+                let child_count = if self.is_hourly_table() {
+                    self.expanded_hour
+                        .and_then(|expanded| {
+                            self.data
+                                .hourly
+                                .iter()
+                                .find(|hour| hour.datetime == expanded)
+                        })
+                        .map_or(0, |hour| hour.source_breakdown.len())
+                } else {
+                    0
+                };
+                self.data.hourly.len() + child_count
+            }
             Tab::Minutely => self.data.minutely.len(),
             Tab::Monthly if self.is_monthly_detail_active() => {
                 self.get_sorted_monthly_detail_days().len()
@@ -2041,6 +2230,7 @@ impl App {
     }
 
     fn set_sort(&mut self, field: SortField) {
+        let hourly_viewport = self.is_hourly_table().then(|| self.hourly_viewport());
         if self.sort_field == field {
             self.sort_direction = match self.sort_direction {
                 SortDirection::Ascending => SortDirection::Descending,
@@ -2051,7 +2241,9 @@ impl App {
             self.sort_direction = SortDirection::Descending;
         }
         self.persist_current_sort();
-        if (self.current_tab == Tab::Daily && self.is_daily_detail_active())
+        if let Some(viewport) = hourly_viewport {
+            self.restore_hourly_viewport(&viewport);
+        } else if (self.current_tab == Tab::Daily && self.is_daily_detail_active())
             || (self.current_tab == Tab::Monthly && self.is_monthly_detail_active())
             || (self.current_tab == Tab::Models && self.is_model_trend_active())
         {
@@ -2146,6 +2338,35 @@ impl App {
         } else {
             self.set_status(&format!("Light mode: {}", state));
         }
+    }
+
+    fn open_stats_picker(&mut self, picker: StatsPicker, anchor: Option<Rect>) {
+        let values = match picker {
+            StatsPicker::Metric => Vec::new(),
+            StatsPicker::Harness => self
+                .stats
+                .harness_options(&self.data)
+                .into_iter()
+                .map(|id| {
+                    let label = get_client_display_name(&id);
+                    (id, label)
+                })
+                .collect(),
+            StatsPicker::Model => self
+                .stats
+                .model_options(&self.data)
+                .into_iter()
+                .map(|model| (model.clone(), model))
+                .collect(),
+        };
+
+        self.dialog_stack.show(Box::new(StatsPickerDialog::new(
+            picker,
+            Rc::clone(&self.stats.selection),
+            anchor,
+            self.settings.tui_language,
+            values,
+        )));
     }
 
     fn open_client_picker(&mut self) {
@@ -2464,6 +2685,19 @@ impl App {
                 .get_sorted_daily()
                 .get(self.selected_index)
                 .map(|d| format!("{}: {} tokens, ${:.4}", d.date, d.tokens.total(), d.cost)),
+            Tab::Hourly if self.is_hourly_table() => {
+                self.get_hourly_rows().get(self.selected_index).map(|row| {
+                    let (label, tokens, cost) = row.source.map_or_else(
+                        || (String::new(), &row.hour.tokens, row.hour.cost),
+                        |(source, usage)| (format!(" / {source}"), &usage.tokens, usage.cost),
+                    );
+                    format!(
+                        "{}{label}: {} tokens, ${cost:.4}",
+                        row.hour.datetime.format("%Y-%m-%d %H:%M"),
+                        tokens.total()
+                    )
+                })
+            }
             Tab::Hourly => self.get_sorted_hourly().get(self.selected_index).map(|h| {
                 format!(
                     "{}: {} tokens, ${:.4}",
@@ -2794,6 +3028,21 @@ impl App {
             (SortField::Date, _) => rows.sort_by(tie_breaker),
         }
 
+        rows
+    }
+
+    pub(crate) fn get_hourly_rows(&self) -> Vec<HourlyRow<'_>> {
+        let hours = self.get_sorted_hourly();
+        let mut rows = Vec::with_capacity(hours.len());
+        for hour in hours {
+            rows.push(HourlyRow { hour, source: None });
+            if self.expanded_hour == Some(hour.datetime) {
+                rows.extend(hour.source_breakdown.iter().map(|(name, usage)| HourlyRow {
+                    hour,
+                    source: Some((name.as_str(), usage)),
+                }));
+            }
+        }
         rows
     }
 

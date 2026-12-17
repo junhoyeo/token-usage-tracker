@@ -615,8 +615,11 @@ define_clients!(
     Copilot = 17 => {
         id: "copilot",
         display: "Copilot CLI",
-        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::Home,
-        relative: ".copilot/otel",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::EnvVar {
+            var: "COPILOT_HOME",
+            fallback_relative: ".copilot",
+        },
+        relative: "otel",
         pattern: "*.jsonl",
         headless: false,
         parse_local: true,
@@ -1003,14 +1006,15 @@ define_clients!(
     // aggregates per-request token usage into one snapshot per session under
     // `~/.fx/sessions/<sessionId>/usage-v2.json`; the sibling `session.json`
     // (`workspace_root`) and the shared `sessions/index.json` (session title)
-    // give the parser real workspace/session attribution.
+    // give the parser real workspace/session attribution. New fx stores
+    // cumulative usage in `v2/<sessionId>/log.jsonl` instead.
     Fx = 48 => {
         id: "fx",
         display: "Fx",
         logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-fx.png"),
         root: PathRoot::Home,
         relative: ".fx/sessions",
-        pattern: "usage-v2.json",
+        pattern: "fx-usage",
         headless: false,
         parse_local: true,
         submit_default: true
