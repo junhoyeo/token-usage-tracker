@@ -11910,10 +11910,48 @@ mod tests {
         assert_eq!(intact.full_history_clients.len(), 2);
     }
 
+    struct SubmitGraphEnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for SubmitGraphEnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..).rev() {
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    // Call only from serial tests; HOME and pricing settings are process-wide.
+    fn isolate_submit_graph_env(home: &Path, config: &Path) -> SubmitGraphEnvRestore {
+        let values = [
+            ("HOME", home.as_os_str().to_owned()),
+            ("TOKSCALE_CONFIG_DIR", config.as_os_str().to_owned()),
+            ("TOKSCALE_PRICING_CACHE_ONLY", "1".into()),
+            ("TOKSCALE_EXTRA_DIRS", "".into()),
+            ("TOKSCALE_HEADLESS_DIR", "".into()),
+        ];
+        let restore = SubmitGraphEnvRestore(
+            values
+                .iter()
+                .map(|(key, _)| (*key, std::env::var_os(key)))
+                .collect(),
+        );
+        for (key, value) in values {
+            unsafe { std::env::set_var(key, value) };
+        }
+        restore
+    }
+
     #[test]
     #[serial_test::serial]
     fn copilot_submission_recounts_only_a_complete_native_snapshot() {
         let home = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
         let path = home
             .path()
             .join(".copilot/session-state/copilot-synthetic/events.jsonl");
@@ -11977,38 +12015,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn partial_devin_graph_withholds_serialized_submission_authority() {
-        struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                for (key, previous) in self.0.drain(..).rev() {
-                    unsafe {
-                        match previous {
-                            Some(value) => std::env::set_var(key, value),
-                            None => std::env::remove_var(key),
-                        }
-                    }
-                }
-            }
-        }
-
         let home = tempfile::TempDir::new().unwrap();
         let config = tempfile::TempDir::new().unwrap();
-        let values = [
-            ("HOME", home.path().as_os_str().to_owned()),
-            ("TOKSCALE_CONFIG_DIR", config.path().as_os_str().to_owned()),
-            ("TOKSCALE_PRICING_CACHE_ONLY", "1".into()),
-            ("TOKSCALE_EXTRA_DIRS", "".into()),
-            ("TOKSCALE_HEADLESS_DIR", "".into()),
-        ];
-        let _restore = EnvRestore(
-            values
-                .iter()
-                .map(|(key, _)| (*key, std::env::var_os(key)))
-                .collect(),
-        );
-        for (key, value) in values {
-            unsafe { std::env::set_var(key, value) };
-        }
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
 
         let db = home.path().join(".local/share/devin/cli/sessions.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
