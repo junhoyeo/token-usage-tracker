@@ -251,24 +251,63 @@ fn snapshot_intact(cache_dir: &Path, index: &AmpSyncIndex) -> bool {
             .all(|id| is_valid_thread_id(id) && dir.join(format!("{id}.json")).is_file())
 }
 
-/// Publish only after all exports finished. The writer holds sync.lock and
-/// readers claiming full history hold a shared lease. Persist the incomplete
-/// marker first so a crash during renames cannot certify a mixed snapshot.
-fn publish_staged(cache_dir: &Path, index: &mut AmpSyncIndex) -> Result<()> {
-    let staged = std::mem::take(&mut index.staged);
-    index.complete = false;
-    for id in staged.keys() {
-        index.threads.remove(id);
+// A staged map on an incomplete index is the publication journal. The
+// thread stamps still name the last complete generation. Under sync.lock,
+// roll any moved files back before another sync or an offline submit.
+fn recover_publication(cache_dir: &Path, index: &mut AmpSyncIndex) -> Result<()> {
+    if index.complete || index.staged.is_empty() {
+        return Ok(());
     }
-    write_index(cache_dir, index)?;
-    let from = cache_dir.join("pending");
-    let to = threads_dir(cache_dir);
-    for (id, updated) in staged {
+    let pending = cache_dir.join("pending");
+    let published = threads_dir(cache_dir);
+    for id in index.staged.keys() {
+        anyhow::ensure!(is_valid_thread_id(id), "invalid staged Amp thread id");
         let file = format!("{id}.json");
-        fs::rename(from.join(&file), to.join(&file))?;
-        index.threads.insert(id, updated);
+        let backup = pending.join(format!("{id}.previous"));
+        let next = pending.join(&file);
+        let live = published.join(&file);
+        if !next.exists() && live.is_file() && (backup.exists() || !index.threads.contains_key(id))
+        {
+            fs::rename(&live, next)?;
+        }
+        if backup.exists() {
+            fs::rename(backup, live)?;
+        }
     }
     index.complete = true;
+    write_index(cache_dir, index)
+}
+
+/// Called only after the entire listing has been exported. The previous
+/// projections stay recoverable until the new index is committed.
+fn publish_staged(cache_dir: &Path, index: &mut AmpSyncIndex) -> Result<()> {
+    let pending = cache_dir.join("pending");
+    let published = threads_dir(cache_dir);
+    for id in index.staged.keys() {
+        let old = pending.join(format!("{id}.previous"));
+        if old.try_exists()? {
+            fs::remove_file(old)?;
+        }
+    }
+    index.complete = false;
+    index.interrupted = true;
+    write_index(cache_dir, index)?;
+    for id in index.staged.keys() {
+        let file = format!("{id}.json");
+        let live = published.join(&file);
+        if live.try_exists()? {
+            fs::rename(&live, pending.join(format!("{id}.previous")))?;
+        }
+        fs::rename(pending.join(file), live)?;
+    }
+    let staged = std::mem::take(&mut index.staged);
+    index.threads.extend(staged.clone());
+    index.complete = true;
+    index.interrupted = false;
+    write_index(cache_dir, index)?;
+    for id in staged.keys() {
+        let _ = fs::remove_file(pending.join(format!("{id}.previous")));
+    }
     Ok(())
 }
 
@@ -335,6 +374,10 @@ where
         }
     };
     let mut index = load_index(cache_dir);
+    if let Err(error) = recover_publication(cache_dir, &mut index) {
+        result.error = Some(format!("failed to recover Amp snapshot: {error}"));
+        return result;
+    }
     if index.complete && !snapshot_intact(cache_dir, &index) {
         // Do not let restoring a missing file revive the old marker if this
         // process is interrupted before it can finish a new full listing.
@@ -488,8 +531,13 @@ where
         if result.complete && !index.staged.is_empty() {
             if let Err(error) = publish_staged(cache_dir, &mut index) {
                 result.complete = false;
-                problems.push(format!("failed to publish Amp exports: {error}"));
+                let mut message = format!("failed to publish Amp exports: {error}");
+                if let Err(recovery) = recover_publication(cache_dir, &mut load_index(cache_dir)) {
+                    message.push_str(&format!("; recovery failed: {recovery}"));
+                }
+                result.error = Some(message);
             }
+            return result;
         }
     } else {
         index.threads.extend(exported);
@@ -577,6 +625,18 @@ fn snapshot_for_submit(cache_dir: &Path) -> Option<fs::File> {
 
 fn refresh_if_due(cache_dir: &Path, submit: bool) -> Option<String> {
     let index = load_index(cache_dir);
+    if !index.complete && !index.staged.is_empty() {
+        let recovery = || -> Result<()> {
+            let lock = OpenOptions::new()
+                .write(true)
+                .open(cache_dir.join("sync.lock"))?;
+            lock.try_lock_exclusive()?;
+            recover_publication(cache_dir, &mut load_index(cache_dir))
+        };
+        if let Err(error) = recovery() {
+            return Some(format!("  Amp snapshot recovery unavailable: {error}"));
+        }
+    }
     if tokscale_core::network::is_offline()
         || find_amp_binary().is_none()
         || !(auto_sync_is_due(&index) || (submit && index.interrupted))
@@ -838,6 +898,38 @@ mod tests {
         assert!(threads_dir(cache).join("T-c.json").is_file());
         assert_eq!(index_threads(cache)["T-a"], "2");
         assert_eq!(index_threads(cache)["T-b"], "2");
+    }
+
+    #[test]
+    fn interrupted_publication_restores_both_old_and_new_thread_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cache = temp.path();
+        let live = threads_dir(cache);
+        let pending = cache.join("pending");
+        assert!(sync(cache, &FakeAmp::new(vec![summary("T-a", "1")])).complete);
+        let old = fs::read(live.join("T-a.json")).unwrap();
+        fs::create_dir(&pending).unwrap();
+        let mut index = load_index(cache);
+        index.complete = false;
+        index.interrupted = true;
+        for id in ["T-a", "T-b", "T-c"] {
+            index.staged.insert(id.to_string(), "2".to_string());
+        }
+        write_index(cache, &index).unwrap();
+        fs::rename(live.join("T-a.json"), pending.join("T-a.previous")).unwrap();
+        fs::write(live.join("T-a.json"), b"new-a").unwrap();
+        fs::write(live.join("T-b.json"), b"new-b").unwrap();
+        fs::write(pending.join("T-c.json"), b"new-c").unwrap();
+        assert!(snapshot_for_submit(cache).is_none());
+
+        recover_publication(cache, &mut load_index(cache)).unwrap();
+        assert!(snapshot_for_submit(cache).is_some());
+        assert_eq!(fs::read(live.join("T-a.json")).unwrap(), old);
+        assert!(!live.join("T-b.json").exists());
+        assert_eq!(fs::read(pending.join("T-a.json")).unwrap(), b"new-a");
+        assert_eq!(fs::read(pending.join("T-b.json")).unwrap(), b"new-b");
+        assert_eq!(fs::read(pending.join("T-c.json")).unwrap(), b"new-c");
+        assert!(load_index(cache).interrupted);
     }
 
     #[test]
