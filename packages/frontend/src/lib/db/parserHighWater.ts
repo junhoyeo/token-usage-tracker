@@ -688,8 +688,8 @@ export function partitionRecountProof(
 
 /**
  * Copilot corrects only fully priced days at the v2-to-v3 transition. The
- * old side must match the previous observation, ledger, and durable day;
- * the new side has already passed `recountProofDayMatchesSnapshot`.
+ * old side must match the durable day and, when v2 established them, the
+ * previous observation and ledger. The new side already matches the snapshot.
  */
 function copilotRecountMatchesDay(
   proofDay: Record<string, RecountProofEntry>,
@@ -1737,9 +1737,9 @@ export function planParserHighWaterSubmission(args: {
   // side. After the transition it can only restate a floored cost (see
   // `applyRecountProofToCell`).
   const growth = PER_DAY_GROWTH_CLIENTS.has(args.client) ? "per-day" : "lifetime";
+  const pendingCopilotUpgrade = copilotUpgrade && args.state?.baselineEstablished === false;
   const copilotRecountState =
-    copilotUpgrade && args.state?.stateVersion === PARSER_HIGH_WATER_STATE_VERSION &&
-    args.state.baselineEstablished !== false
+    copilotUpgrade && args.state?.stateVersion === PARSER_HIGH_WATER_STATE_VERSION
       ? args.state
       : undefined;
   const proof =
@@ -1755,7 +1755,7 @@ export function planParserHighWaterSubmission(args: {
       const matches = !costIncompleteDates.has(date) && copilotRecountMatchesDay(
         proof[date],
         ownValue(args.incomingDays, date),
-        [
+        pendingCopilotUpgrade ? [] : [
           ownValue(copilotRecountState.days, date),
           ownValue(copilotRecountState.observedDays ?? {}, date),
         ],
@@ -1771,6 +1771,26 @@ export function planParserHighWaterSubmission(args: {
     args.state?.version !== 3 && Object.keys(args.incomingDays).length === 0
   ) {
     return { mode: "freeze", increments: {} };
+  }
+  if (pendingCopilotUpgrade) {
+    // A pending v2 state has no observation to match. Use exact durable
+    // evidence for a recount and do not spend the one transition on an
+    // overlapping old day the current snapshot neither proves nor covers.
+    // Fresh devices and disjoint days still take the preserving baseline.
+    const accepted = new Set(recount.accepted);
+    for (const [date, stored] of Object.entries(args.existingLegacyDays)) {
+      const incoming = ownValue(args.incomingDays, date);
+      if (!incoming || accepted.has(date)) continue;
+      const submitted = modelsForHighWater(incoming);
+      const covered = Object.entries(modelsForHighWater(stored)).every(([modelId, model]) => {
+        const next = ownValue(submitted, modelId);
+        return next && next.messages >= model.messages &&
+          PROOF_TOKEN_FIELDS.every((field) => next[field] >= model[field]);
+      });
+      if (!covered) return { mode: "freeze", increments: {},
+        ...(recount.rejected.length ? { rejectedRecountDays: recount.rejected } : {}),
+      };
+    }
   }
   const costUnsafeModels = proof && !copilotRecountState
     ? recountCostUnsafeModels(

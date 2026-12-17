@@ -217,6 +217,29 @@ describe("Copilot inclusive-output parser transition", () => {
     expect(next(v2State, oldDays).mode).toBe("incremental");
   });
 
+  it("recounts a pending v2 device only with a matching durable cell", () => {
+    const pending = planParserHighWaterSubmission({
+      client: "copilot", incomingVersion: 2, fullHistory: false,
+      existingLegacyDays: oldDays, incomingDays: {},
+    }).nextState!;
+    expect(pending.baselineEstablished).toBe(false);
+    expect(upgrade({ state: pending, recountProof: undefined })).toEqual({ mode: "freeze", increments: {} });
+    const correctedPlan = upgrade({ state: pending });
+    expect(correctedPlan.recountTransition).toBe(true);
+    expect(correctedPlan.nextState?.aggregate.tokens).toBe(52_647);
+    expect(correctedPlan.nextState?.version).toBe(3);
+    expect(upgrade({ state: pending, existingLegacyDays: {} }).mode).toBe("baseline-new");
+
+    const disjoint = upgrade({
+      state: pending,
+      incomingDays: snapshot(contribution("2026-12-04", 60_000)),
+      recountProof: undefined,
+    });
+    expect(disjoint.mode).toBe("baseline-legacy");
+    expect(disjoint.nextState?.days[date].tokens).toBe(53_100);
+    expect(disjoint.increments["2026-12-04"].tokens).toBe(6_900);
+  });
+
   it("keeps old credit on mismatched, differently priced, absent, or inadmissible proof", () => {
     const options = [
       { recountProof: undefined },
