@@ -171,6 +171,12 @@ fn run_amp_thread_export(binary: &Path, id: &str, timeout: Duration) -> Result<V
     let args = ["threads", "export", id];
     let mut cmd = Command::new(binary);
     cmd.args(args).stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // An npm launcher may spawn the actual exporter as a child.
+        cmd.process_group(0);
+    }
     let id = id.to_owned();
     let (status, projected, stderr) =
         crate::commands::report::run_command_with_stdout(cmd, timeout, None, |stdout| {

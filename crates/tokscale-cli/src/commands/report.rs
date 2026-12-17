@@ -1129,6 +1129,14 @@ async fn drain_subprocess_pipe(
 }
 
 async fn terminate_and_reap(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        // Only target a group created for this child, never the caller's
+        // group. The leader is still unreaped, so its PID cannot be reused.
+        if pid > 1 && unsafe { libc::getpgid(pid) } == pid {
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+    }
     let _ = child.start_kill();
     let _ = child.wait().await;
 }
@@ -1175,53 +1183,26 @@ where
         .stderr
         .take()
         .ok_or_else(|| std::io::Error::other("failed to capture subprocess stderr"))?;
-    let mut stdout_drain = Box::pin(drain_stdout(stdout));
-    let mut stderr_drain = Box::pin(drain_subprocess_pipe(stderr));
-    let mut status = None;
-    let mut stdout = None;
-    let mut stderr = None;
-
-    while status.is_none() || stdout.is_none() || stderr.is_none() {
-        tokio::select! {
-            result = child.wait(), if status.is_none() => {
-                match result {
-                    Ok(value) => status = Some(value),
-                    Err(error) => {
-                        terminate_and_reap(&mut child).await;
-                        return Err(error);
-                    }
-                }
-            }
-            result = &mut stdout_drain, if stdout.is_none() => {
-                match result {
-                    Ok(value) => stdout = Some(value),
-                    Err(error) => {
-                        terminate_and_reap(&mut child).await;
-                        return Err(error);
-                    }
-                }
-            }
-            result = &mut stderr_drain, if stderr.is_none() => {
-                match result {
-                    Ok(value) => stderr = Some(value),
-                    Err(error) => {
-                        terminate_and_reap(&mut child).await;
-                        return Err(error);
-                    }
-                }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                if status.is_none() {
-                    terminate_and_reap(&mut child).await;
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "subprocess or output drain timed out",
-                ));
-            }
-        }
+    // Keep ownership of the direct child until both pipes close. A wrapper
+    // may exit while a worker still holds the pipes open.
+    let capture = async {
+        let (stdout, stderr) =
+            tokio::try_join!(drain_stdout(stdout), drain_subprocess_pipe(stderr))?;
+        let status = child.wait().await?;
+        std::io::Result::Ok((status, stdout, stderr))
+    };
+    let result = tokio::time::timeout_at(deadline, capture)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess or output drain timed out",
+            ))
+        });
+    if result.is_err() {
+        terminate_and_reap(&mut child).await;
     }
-    Ok((status.unwrap(), stdout.unwrap(), stderr.unwrap()))
+    result
 }
 
 /// Spawn `cmd`, optionally write `stdin_bytes` to its stdin, and wait up to

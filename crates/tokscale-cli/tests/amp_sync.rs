@@ -26,7 +26,10 @@ case "$1:$2:$3" in
     threads:export:T-timeout)
         printf '%s\n' "$$" > "$HOME/timeout.pid"
         printf '{"id":"T-timeout","messages":[{"content":"synthetic partial output'
-        exec /bin/sleep 30 ;;
+        /bin/sleep 30 &
+        descendant=$!
+        printf '%s\n' "$descendant" > "$HOME/descendant.pid"
+        wait "$descendant" ;;
     threads:export:T-stderr) exec /bin/cat "$HOME/T-stderr.json" >&2 ;;
     threads:export:T-auth) printf 'synthetic not logged in\n' >&2; exit 1 ;;
     threads:export:*) exec /bin/cat "$HOME/$3.json" ;;
@@ -218,15 +221,23 @@ fn streamed_export_preserves_timeout_and_stderr_handling() {
     assert_eq!(result["complete"], false, "{result}");
     assert!(start.elapsed() < std::time::Duration::from_secs(15));
     assert!(!amp.cache().join("threads/T-timeout.json").exists());
-    let pid: libc::pid_t = fs::read_to_string(amp.home.path().join("timeout.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // Signal 0 only checks existence; the subprocess runner should have reaped it.
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    // The wrapper must be reaped; its pipe-holding descendant may take a
+    // moment to be reaped by the system after the process group exits.
+    for name in ["timeout.pid", "descendant.pid"] {
+        let pid: libc::pid_t = fs::read_to_string(amp.home.path().join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // Signal 0 checks existence without sending a signal.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(std::time::Instant::now() < until, "{name} still running");
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
 }
