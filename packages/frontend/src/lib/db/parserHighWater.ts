@@ -717,6 +717,17 @@ function copilotRecountMatchesDay(
   if (!removesOverlap || !durableDay || !applyCopilotOutputRecountToCell(durableDay, proofDay).changed) {
     return false;
   }
+  // With a pending baseline, no v2 observation can corroborate the charge.
+  // Compare the unrounded durable prices before modelsForHighWater rounds them.
+  if (previousDays.length === 0) {
+    for (const [modelId, { previous }] of entries) {
+      const charge = ownValue(durableDay.models, modelId)?.cost;
+      if (charge === undefined || !Number.isFinite(charge) ||
+          Math.abs(charge - previous.cost) > Number.EPSILON * Math.max(1, previous.cost)) {
+        return false;
+      }
+    }
+  }
   return [...previousDays, durableDay].every((day) => {
     if (!day || day.provenance?.costIsComplete === false) return false;
     const models = modelsForHighWater(day);

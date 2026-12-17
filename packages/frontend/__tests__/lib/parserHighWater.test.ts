@@ -224,7 +224,17 @@ describe("Copilot inclusive-output parser transition", () => {
     }).nextState!;
     expect(pending.baselineEstablished).toBe(false);
     expect(upgrade({ state: pending, recountProof: undefined })).toEqual({ mode: "freeze", increments: {} });
-    const correctedPlan = upgrade({ state: pending });
+    const storedDay = (price: number) => ({
+      [date]: foldIncomingClientContributions(
+        bucketContribution(date, previous, price, 2, modelId).clients
+      ).copilot,
+    });
+    // Both charges round to $0.0029, but the pending state has no prior
+    // observation. Only the raw charge can corroborate the proof.
+    const mismatch = upgrade({ state: pending, existingLegacyDays: storedDay(0.00288) });
+    expect(mismatch.mode).toBe("freeze");
+    expect(mismatch.nextState).toBeUndefined();
+    const correctedPlan = upgrade({ state: pending, existingLegacyDays: storedDay(cost) });
     expect(correctedPlan.recountTransition).toBe(true);
     expect(correctedPlan.nextState?.aggregate.tokens).toBe(52_647);
     expect(correctedPlan.nextState?.version).toBe(3);
