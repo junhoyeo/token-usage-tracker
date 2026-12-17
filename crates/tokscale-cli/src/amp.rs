@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
@@ -19,6 +18,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod export;
 
 const AMP_SYNC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reports and the TUI wait only briefly; submit uses the manual sync budget
@@ -29,8 +30,8 @@ const AMP_AUTO_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const AMP_AUTO_SYNC_FRESHNESS: Duration = Duration::from_secs(5 * 60);
 const LIST_PAGE_SIZE: usize = 200;
 const MAX_CONCURRENT_EXPORTS: usize = 4;
-/// Bump when the cached thread projection changes; a mismatched index makes
-/// every thread pending again.
+/// Bump when older cached projections can no longer be reused; a mismatched
+/// index makes every thread pending again.
 const INDEX_VERSION: u32 = 1;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -161,8 +162,28 @@ pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result
     cmd.args(args).stdin(Stdio::null());
     let output = crate::commands::report::run_command_with_timeout(cmd, timeout, None)
         .with_context(|| format!("`amp {}` failed", args.join(" ")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    check_amp_status(args, output.status, &output.stderr)?;
+    Ok(output.stdout)
+}
+
+fn run_amp_thread_export(binary: &Path, id: &str, timeout: Duration) -> Result<Vec<u8>> {
+    anyhow::ensure!(is_valid_thread_id(id), "invalid Amp thread id");
+    let args = ["threads", "export", id];
+    let mut cmd = Command::new(binary);
+    cmd.args(args).stdin(Stdio::null());
+    let id = id.to_owned();
+    let (status, projected, stderr) =
+        crate::commands::report::run_command_with_stdout(cmd, timeout, None, |stdout| {
+            export::drain_export(stdout, id)
+        })
+        .with_context(|| format!("`amp {}` failed", args.join(" ")))?;
+    check_amp_status(&args, status, &stderr)?;
+    projected
+}
+
+fn check_amp_status(args: &[&str], status: std::process::ExitStatus, stderr: &[u8]) -> Result<()> {
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(stderr);
         let detail = stderr
             .lines()
             .map(str::trim)
@@ -171,11 +192,11 @@ pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result
         anyhow::bail!(
             "`amp {}` exited with {}: {}",
             args.join(" "),
-            output.status,
+            status,
             detail
         );
     }
-    Ok(output.stdout)
+    Ok(())
 }
 
 /// Thread ids become file names, so only accept Amp's `T-<uuid>` shape.
@@ -185,42 +206,6 @@ fn is_valid_thread_id(id: &str) -> bool {
         && id[2..]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Keep only the fields the core Amp parser reads. Full exports carry the
-/// whole conversation (often hundreds of KB per thread); the cache needs
-/// usage, not prompts and tool output.
-fn project_thread_export(bytes: &[u8], expected_id: &str) -> Result<Vec<u8>> {
-    let thread: Value = serde_json::from_slice(bytes).context("thread export is not valid JSON")?;
-    let id = thread.get("id").and_then(Value::as_str);
-    if id != Some(expected_id) {
-        anyhow::bail!("thread export has unexpected id {:?}", id);
-    }
-
-    let mut projected = Map::new();
-    for key in ["id", "created", "usageLedger"] {
-        if let Some(value) = thread.get(key) {
-            projected.insert(key.to_string(), value.clone());
-        }
-    }
-    let messages: Vec<Value> = thread
-        .get("messages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|message| message.get("usage").is_some_and(|usage| !usage.is_null()))
-        .map(|message| {
-            let mut kept = Map::new();
-            for key in ["role", "messageId", "usage"] {
-                if let Some(value) = message.get(key) {
-                    kept.insert(key.to_string(), value.clone());
-                }
-            }
-            Value::Object(kept)
-        })
-        .collect();
-    projected.insert("messages".to_string(), Value::Array(messages));
-    Ok(serde_json::to_vec(&Value::Object(projected))?)
 }
 
 fn list_threads<F>(run: &F, deadline: Instant) -> Result<Vec<AmpThreadSummary>>
@@ -314,11 +299,17 @@ fn lock_sync_transaction(file: std::fs::File, deadline: Instant) -> std::io::Res
     }
 }
 
-/// Sync core with an injectable `amp` runner. `run(args, timeout)` returns
-/// the command's stdout or an error.
-fn sync_amp_cache_with<F>(cache_dir: &Path, timeout: Duration, run: F) -> SyncAmpResult
+/// Sync core with injectable Amp runners for listing threads and exporting
+/// usage-only projections.
+fn sync_amp_cache_with<F, E>(
+    cache_dir: &Path,
+    timeout: Duration,
+    run: F,
+    export: E,
+) -> SyncAmpResult
 where
     F: Fn(&[&str], Duration) -> Result<Vec<u8>> + Sync,
+    E: Fn(&str, Duration) -> Result<Vec<u8>> + Sync,
 {
     let deadline = Instant::now() + timeout;
     let mut result = SyncAmpResult::default();
@@ -460,13 +451,11 @@ where
                         timed_out.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let outcome = run(&["threads", "export", &thread.id], remaining)
-                        .and_then(|bytes| project_thread_export(&bytes, &thread.id))
-                        .and_then(|bytes| {
-                            let path = export_dir.join(format!("{}.json", thread.id));
-                            crate::commands::usage::helpers::atomic_write_secret(&path, &bytes)
-                                .with_context(|| format!("failed to write {}", path.display()))
-                        });
+                    let outcome = export(&thread.id, remaining).and_then(|bytes| {
+                        let path = export_dir.join(format!("{}.json", thread.id));
+                        crate::commands::usage::helpers::atomic_write_secret(&path, &bytes)
+                            .with_context(|| format!("failed to write {}", path.display()))
+                    });
                     match outcome {
                         Ok(()) => exported
                             .lock()
@@ -546,9 +535,12 @@ fn sync_amp_cache(timeout: Duration) -> SyncAmpResult {
             ..SyncAmpResult::default()
         };
     };
-    sync_amp_cache_with(&get_amp_cache_dir(), timeout, |args, timeout| {
-        run_amp(&binary, args, timeout)
-    })
+    sync_amp_cache_with(
+        &get_amp_cache_dir(),
+        timeout,
+        |args, timeout| run_amp(&binary, args, timeout),
+        |id, timeout| run_amp_thread_export(&binary, id, timeout),
+    )
 }
 
 /// True when no sync attempt is recorded within [`AMP_AUTO_SYNC_FRESHNESS`].
@@ -669,6 +661,7 @@ pub fn run_amp_sync(json: bool, timeout_secs: Option<u64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::collections::HashMap;
 
     fn summary(id: &str, updated: &str) -> Value {
@@ -738,9 +731,15 @@ mod tests {
     }
 
     fn sync(cache: &Path, fake: &FakeAmp) -> SyncAmpResult {
-        sync_amp_cache_with(cache, AMP_SYNC_DEFAULT_TIMEOUT, |args, timeout| {
-            fake.run(args, timeout)
-        })
+        sync_amp_cache_with(
+            cache,
+            AMP_SYNC_DEFAULT_TIMEOUT,
+            |args, timeout| fake.run(args, timeout),
+            |id, timeout| {
+                let bytes = fake.run(&["threads", "export", id], timeout)?;
+                export::project_export(bytes.as_slice(), id)
+            },
+        )
     }
 
     fn index_threads(cache: &Path) -> HashMap<String, String> {
@@ -867,9 +866,12 @@ mod tests {
         assert!(threads_dir(cache).join("T-a.json").is_file());
         assert!(index_threads(cache).contains_key("T-a"));
 
-        let result = sync_amp_cache_with(cache, AMP_SYNC_DEFAULT_TIMEOUT, |_, _| {
-            anyhow::bail!("not logged in")
-        });
+        let result = sync_amp_cache_with(
+            cache,
+            AMP_SYNC_DEFAULT_TIMEOUT,
+            |_, _| anyhow::bail!("not logged in"),
+            |_, _| unreachable!("listing failed"),
+        );
         assert!(!result.synced);
         assert!(result.error.as_deref().unwrap().contains("not logged in"));
         assert!(load_index(cache).complete);
@@ -886,9 +888,12 @@ mod tests {
         index.version = INDEX_VERSION - 1;
         write_index(cache, &index).unwrap();
 
-        let result = sync_amp_cache_with(cache, AMP_SYNC_DEFAULT_TIMEOUT, |_, _| {
-            anyhow::bail!("offline")
-        });
+        let result = sync_amp_cache_with(
+            cache,
+            AMP_SYNC_DEFAULT_TIMEOUT,
+            |_, _| anyhow::bail!("offline"),
+            |_, _| unreachable!("listing failed"),
+        );
         assert!(!result.synced);
 
         let fake = FakeAmp::new(vec![summary("T-a", "1")]);
@@ -931,9 +936,9 @@ mod tests {
                         .collect();
                     Ok(serde_json::to_vec(&page)?)
                 }
-                ["threads", "export", id] => Ok(export(id)),
                 other => anyhow::bail!("unexpected args {other:?}"),
             },
+            |id, _| export::project_export(export(id).as_slice(), id),
         );
         assert_eq!(*offsets.lock().unwrap(), vec![0, LIST_PAGE_SIZE]);
         assert_eq!(result.listed, LIST_PAGE_SIZE + 3);

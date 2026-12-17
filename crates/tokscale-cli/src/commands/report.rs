@@ -1133,11 +1133,16 @@ async fn terminate_and_reap(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
-async fn run_command_async(
+async fn run_command_async<T, F, Fut>(
     mut cmd: Command,
     stdin_bytes: Option<Vec<u8>>,
     timeout: Duration,
-) -> std::io::Result<Output> {
+    drain_stdout: F,
+) -> std::io::Result<(std::process::ExitStatus, T, Vec<u8>)>
+where
+    F: FnOnce(tokio::process::ChildStdout) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
     use tokio::io::AsyncWriteExt;
 
     let deadline = tokio::time::Instant::now() + timeout;
@@ -1170,13 +1175,13 @@ async fn run_command_async(
         .stderr
         .take()
         .ok_or_else(|| std::io::Error::other("failed to capture subprocess stderr"))?;
-    let mut stdout_drain = Box::pin(drain_subprocess_pipe(stdout));
+    let mut stdout_drain = Box::pin(drain_stdout(stdout));
     let mut stderr_drain = Box::pin(drain_subprocess_pipe(stderr));
     let mut status = None;
     let mut stdout = None;
     let mut stderr = None;
 
-    loop {
+    while status.is_none() || stdout.is_none() || stderr.is_none() {
         tokio::select! {
             result = child.wait(), if status.is_none() => {
                 match result {
@@ -1215,15 +1220,8 @@ async fn run_command_async(
                 ));
             }
         }
-
-        if let (Some(status), Some(stdout), Some(stderr)) = (&status, &stdout, &stderr) {
-            return Ok(Output {
-                status: *status,
-                stdout: stdout.clone(),
-                stderr: stderr.clone(),
-            });
-        }
     }
+    Ok((status.unwrap(), stdout.unwrap(), stderr.unwrap()))
 }
 
 /// Spawn `cmd`, optionally write `stdin_bytes` to its stdin, and wait up to
@@ -1240,6 +1238,28 @@ pub(crate) fn run_command_with_timeout(
     timeout: Duration,
     stdin_bytes: Option<&[u8]>,
 ) -> std::io::Result<Output> {
+    let (status, stdout, stderr) =
+        run_command_with_stdout(cmd, timeout, stdin_bytes, drain_subprocess_pipe)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Use a custom stdout consumer with the same deadline, child cleanup, and
+/// bounded stderr capture as the default runner.
+pub(crate) fn run_command_with_stdout<T, F, Fut>(
+    cmd: Command,
+    timeout: Duration,
+    stdin_bytes: Option<&[u8]>,
+    drain_stdout: F,
+) -> std::io::Result<(std::process::ExitStatus, T, Vec<u8>)>
+where
+    T: Send,
+    F: FnOnce(tokio::process::ChildStdout) -> Fut + Send,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
     let stdin_bytes = stdin_bytes.map(<[u8]>::to_vec);
     std::thread::scope(|scope| {
         scope
@@ -1247,7 +1267,7 @@ pub(crate) fn run_command_with_timeout(
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(run_command_async(cmd, stdin_bytes, timeout))
+                runtime.block_on(run_command_async(cmd, stdin_bytes, timeout, drain_stdout))
             })
             .join()
             .map_err(|_| std::io::Error::other("subprocess runtime thread panicked"))?

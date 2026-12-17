@@ -7,70 +7,96 @@
 use super::utils::read_file_or_none;
 use super::UnifiedMessage;
 use crate::{provider_identity, TokenBreakdown};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Amp usage event from usageLedger
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AmpUsageEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<AmpTokens>,
     #[serde(rename = "operationType")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub _operation_type: Option<String>,
     #[serde(rename = "fromMessageId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub _from_message_id: Option<i64>,
     #[serde(rename = "toMessageId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub to_message_id: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AmpTokens {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<i64>,
     #[serde(rename = "cacheReadInputTokens")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<i64>,
     #[serde(rename = "cacheCreationInputTokens")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<i64>,
 }
 
 /// Amp message usage (per-message, more detailed)
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AmpMessageUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(rename = "inputTokens")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<i64>,
     #[serde(rename = "outputTokens")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<i64>,
     #[serde(rename = "cacheReadInputTokens")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<i64>,
     #[serde(rename = "cacheCreationInputTokens")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
     /// Present in `amp threads export` payloads; absent in legacy local files.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AmpMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(rename = "messageId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<AmpMessageUsage>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AmpUsageLedger {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<AmpUsageEvent>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AmpThread {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<AmpMessage>>,
     #[serde(rename = "usageLedger")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_ledger: Option<AmpUsageLedger>,
 }
 
