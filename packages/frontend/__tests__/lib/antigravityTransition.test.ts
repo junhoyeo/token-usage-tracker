@@ -741,7 +741,7 @@ describe("planAntigravityTransition generation boundary", () => {
       totals: { costIsComplete: true },
     },
   ];
-  const stored = (count: Count) => {
+  const stored = (count: Count, modelId: string = MODEL) => {
     const cell = {
       ...count.tokens,
       tokens: Object.values(count.tokens).reduce((sum, n) => sum + n, 0),
@@ -751,7 +751,7 @@ describe("planAntigravityTransition generation boundary", () => {
     return [
       {
         date: DATE,
-        sourceBreakdown: { "antigravity-cli": { ...cell, models: { [MODEL]: cell } } },
+        sourceBreakdown: { "antigravity-cli": { ...cell, models: { [modelId]: cell } } },
       },
     ];
   };
@@ -818,6 +818,31 @@ describe("planAntigravityTransition generation boundary", () => {
     expect(planAntigravityTransition({
       ...args,
       contributions: [...snapshot(correctedCount), { ...transcript, date: DATE }],
+    }).mode).toBe("freeze");
+  });
+
+  it("does not spend credit from a re-attributed model in a partial proof", () => {
+    const oldModel = "gemini-default";
+    const zero = { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }, cost: 0, messages: 0 };
+    const old = stored(previousCount, oldModel);
+    const movesModel = {
+      "antigravity-cli": {
+        [DATE]: {
+          [oldModel]: { previous: previousCount, corrected: zero },
+          [MODEL]: { previous: zero, corrected: correctedCount },
+        },
+      },
+    };
+    const args = {
+      ...baseArgs(),
+      persistedVersions: pins(PREVIOUS),
+      existingDays: old,
+      recountProofs: movesModel,
+    };
+    expect(planAntigravityTransition({ ...args, contributions: snapshot(correctedCount) }).mode).toBe("replace");
+    expect(planAntigravityTransition({
+      ...args,
+      contributions: [...snapshot(correctedCount), day("2026-08-11", "antigravity-cli", 30, 0.1)],
     }).mode).toBe("freeze");
   });
 

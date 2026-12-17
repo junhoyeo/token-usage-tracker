@@ -7,7 +7,7 @@ import {
   type RecountProofCell,
   type RecountProofEntry,
 } from "./parserHighWater";
-import { ownValue } from "../safeRecord";
+import { createSafeRecord, ownValue } from "../safeRecord";
 
 export const ANTIGRAVITY_FAMILY = [
   "antigravity",
@@ -167,6 +167,7 @@ export function validateAntigravityRecountProof(
   // never saw those days' full layout; only the date/model proofs supplied
   // for independently reconstructed database days can be used.
   if (!coversSubmittedLayout && client === "antigravity") return undefined;
+  const days = createSafeRecord<Record<string, RecountProofEntry>>();
   for (const date of Object.keys(proof)) {
     const proofModels = ownValue(proof, date) ?? {};
     const submittedModels = modelsForHighWater(ownValue(layoutDays, date));
@@ -176,6 +177,7 @@ export function validateAntigravityRecountProof(
     ]);
     const dayPrev = emptyCoverage();
     const dayCorr = emptyCoverage();
+    let modelAttributionChanged = false;
 
     for (const modelId of modelIds) {
       const entry = ownValue(proofModels, modelId);
@@ -187,9 +189,18 @@ export function validateAntigravityRecountProof(
       ) {
         return undefined;
       }
-      addCoverage(dayPrev, usageToCoverage(entry.previous));
-      addCoverage(dayCorr, usageToCoverage(entry.corrected));
+      const prev = usageToCoverage(entry.previous);
       const corr = usageToCoverage(entry.corrected);
+      addCoverage(dayPrev, prev);
+      addCoverage(dayCorr, corr);
+      // An older model ID disappearing or a new ID appearing can be ordinary
+      // re-attribution. A partial proof must not subtract from the old ID
+      // without carrying its unchanged usage to the new one.
+      if (!coversSubmittedLayout && (
+        sameCoverage(prev, emptyCoverage()) ||
+        sameCoverage(corr, emptyCoverage()) ||
+        !validAntigravityDayInvariants(client, prev, corr)
+      )) modelAttributionChanged = true;
       if (!model) {
         if (
           !sameCoverage(corr, emptyCoverage()) ||
@@ -212,8 +223,9 @@ export function validateAntigravityRecountProof(
     if (!validAntigravityDayInvariants(client, dayPrev, dayCorr)) {
       return undefined;
     }
+    if (!modelAttributionChanged) days[date] = proofModels;
   }
-  return { days: proof, coversSubmittedLayout };
+  return Object.keys(days).length > 0 ? { days, coversSubmittedLayout } : undefined;
 }
 
 function findMatchingProofEntry(
