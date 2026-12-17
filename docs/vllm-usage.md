@@ -18,14 +18,17 @@ For each completed Chat Completions response, write one JSON object with its
 `id`, `model`, `created` (Unix seconds), and `usage`. For streamed responses,
 request `stream_options.include_usage` and write only the final usage receipt.
 Use unique response IDs across the ledger. In particular, do not reuse a
-caller-supplied `request_id` for different requests. Copies with the same ID
-count once. The converter rejects conflicting copies of an ID instead of
-choosing one.
+caller-supplied `request_id` for different requests. Equal copies of a response
+count once. If receipts for an ID disagree on the model, timestamp, or token
+counts, Tokscale skips that ID and still counts other valid IDs. The converter
+fails without writing JSONL when its selected receipts conflict.
 
 Do not write prompts, completion text, headers, or credentials. If vLLM was
 started with a local `--model` path, prefer `--served-model-name` to give it a
 public model alias. Otherwise the converter and parser keep only the final
-component of path-like model names. Standard `org/model` identifiers are kept.
+component of path-like model names, and skip paths with no usable final name
+or with a one-character final name. Standard `org/model` identifiers and
+standalone aliases are kept.
 
 ```jsonl
 {"id":"chatcmpl-example","model":"local-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":30,"created_cache_tokens":45},"completion_tokens_details":{"reasoning_tokens":5}}}
@@ -42,7 +45,8 @@ charge; hardware, electricity, and hosting are not included.
 
 The example script `examples/vllm-usage-receipts.py` searches recursively for
 `*.response.json` by default. Pass `--glob '*.json'` to use a different filename
-pattern. Use it only on archives from your self-hosted endpoint. To keep Tokscale
+pattern. Pass `--model` to filter by the exact model ID in the saved response.
+Use it only on archives from your self-hosted endpoint. To keep Tokscale
 from reading a partial export, write the snapshot outside the scan glob, then
 rename it after the script succeeds:
 
