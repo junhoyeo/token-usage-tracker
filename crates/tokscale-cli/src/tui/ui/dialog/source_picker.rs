@@ -291,15 +291,9 @@ impl DialogContent for ClientPickerDialog {
     }
 }
 
-/// Display name for a `ClientFilter` row in the picker. Delegates to the
-/// existing `client_ui` registry for `ClientId`-backed variants.
 fn display_name(client: ClientFilter) -> &'static str {
-    match (client, client.to_client_id()) {
-        (ClientFilter::FidarynCode, _) => "FIDARYN Code",
-        (ClientFilter::NineRouter, _) => "9Router",
-        (_, Some(id)) => client_ui::display_name(id),
-        (_, None) => "Synthetic",
-    }
+    let source = client.as_filter_str();
+    client_ui::source_display_name(source).unwrap_or(source)
 }
 
 fn hotkey(client: ClientFilter) -> Option<char> {

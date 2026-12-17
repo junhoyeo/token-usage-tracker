@@ -910,7 +910,7 @@ pub fn get_client_color(client: &str) -> Color {
         "aside" => Color::Rgb(100, 116, 139),
         "opencode" => Color::Rgb(34, 197, 94), // #22c55e
         "claude" => Color::Rgb(218, 119, 86),  // #DA7756 Claude brand coral
-        "fidaryn-code" => Color::Rgb(208, 138, 90),
+        "fidaryn-code" => Color::Rgb(118, 143, 40),
         "codex" => Color::Rgb(59, 130, 246),       // #3b82f6
         "cursor" => Color::Rgb(168, 85, 247),      // #a855f7
         "gemini" => Color::Rgb(6, 182, 212),       // #06b6d4
@@ -944,17 +944,14 @@ pub fn get_client_color(client: &str) -> Color {
 }
 
 fn registered_client_display_name(client: &str) -> Option<&'static str> {
-    if client.eq_ignore_ascii_case("fidaryn-code") {
-        Some("FIDARYN Code")
-    } else {
-        ClientId::from_str(&client.to_lowercase()).map(|client_id| client_id.display_name())
-    }
+    client_ui::source_display_name(&client.to_lowercase())
 }
 
 fn registered_compact_client_display_name(client: &str) -> Option<&'static str> {
-    ClientId::from_str(&client.to_lowercase())
+    let client = client.to_lowercase();
+    ClientId::from_str(&client)
         .map(client_ui::compact_display_name)
-        .or_else(|| registered_client_display_name(client))
+        .or_else(|| client_ui::source_display_name(&client))
 }
 
 pub fn get_client_display_name(client: &str) -> String {
@@ -1172,6 +1169,14 @@ mod tests {
         }
         assert_eq!(ClientId::Senpi.display_name(), "Senpi (OmO Native)");
         assert_eq!(client_ui::compact_display_name(ClientId::Senpi), "Senpi");
+    }
+
+    #[test]
+    fn registered_client_display_names_cover_source_aliases() {
+        for (source, name) in [("fidaryn-code", "FIDARYN Code"), ("9router", "9Router")] {
+            assert_eq!(registered_client_display_name(source), Some(name));
+            assert_eq!(registered_compact_client_display_name(source), Some(name));
+        }
     }
 
     #[test]

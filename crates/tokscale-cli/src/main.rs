@@ -4977,17 +4977,9 @@ fn format_model_name(model: &str) -> String {
 }
 
 fn capitalize_client(client: &str) -> String {
-    tokscale_core::ClientId::from_str(client)
-        .map(|client_id| client_id.display_name().to_string())
-        .unwrap_or_else(|| match client {
-            // 9Router is a gjc-compatible source alias, not a separately
-            // scannable client, so it intentionally remains outside ClientDef.
-            "9router" => "9Router".to_string(),
-            // FIDARYN Code shares Claude Code's scan root (see ClientFilter).
-            "fidaryn-code" => "FIDARYN Code".to_string(),
-            "synthetic" => "Synthetic".to_string(),
-            other => other.to_string(),
-        })
+    client_ui::source_display_name(client)
+        .unwrap_or(client)
+        .to_string()
 }
 
 fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {

@@ -100,6 +100,16 @@ pub fn display_name(client: ClientId) -> &'static str {
     client.display_name()
 }
 
+/// Display a canonical source ID, including aliases without their own ClientId.
+pub(crate) fn source_display_name(client: &str) -> Option<&'static str> {
+    match client {
+        "9router" => Some("9Router"),
+        tokscale_core::sessions::claudecode::FIDARYN_CODE_CLIENT_ID => Some("FIDARYN Code"),
+        "synthetic" => Some("Synthetic"),
+        _ => ClientId::from_str(client).map(display_name),
+    }
+}
+
 /// Compact label for constrained TUI columns. Product-facing surfaces should
 /// use [`display_name`] so the canonical registry label is preserved.
 pub fn compact_display_name(client: ClientId) -> &'static str {

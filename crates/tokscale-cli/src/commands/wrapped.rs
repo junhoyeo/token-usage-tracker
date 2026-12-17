@@ -1,3 +1,4 @@
+use crate::tui::client_ui::source_display_name as client_display_name;
 use crate::{auth, cursor, factory_cloud};
 use ab_glyph::{point, Font, FontArc, GlyphId, PxScale, ScaleFont};
 use anyhow::{Context, Result};
@@ -1444,14 +1445,6 @@ fn format_number_with_commas_i64(value: i64) -> String {
     result
 }
 
-fn client_display_name(client: &str) -> Option<&'static str> {
-    ClientId::from_str(client)
-        .map(|client| client.display_name())
-        .or_else(|| (client == "9router").then_some("9Router"))
-        .or_else(|| (client == "fidaryn-code").then_some("FIDARYN Code"))
-        .or_else(|| (client == "synthetic").then_some("Synthetic"))
-}
-
 fn client_logo_url(client_name: &str) -> Option<&'static str> {
     ClientId::iter()
         .find(|client| client.display_name() == client_name)
@@ -1460,7 +1453,7 @@ fn client_logo_url(client_name: &str) -> Option<&'static str> {
             (client_name == "Synthetic").then_some("https://tokscale.ai/assets/logos/synthetic.png")
         })
         .or_else(|| {
-            (client_name == "FIDARYN Code").then_some(
+            (client_display_name("fidaryn-code") == Some(client_name)).then_some(
                 "https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-fidaryn-code.png",
             )
         })
