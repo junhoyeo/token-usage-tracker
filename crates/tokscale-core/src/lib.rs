@@ -10529,7 +10529,6 @@ fn parse_antigravity_family_messages(
         covered_session_ids,
         pricing,
         machine_labeler,
-        false,
     );
 
     let mut messages = Vec::new();
@@ -10543,7 +10542,6 @@ fn parse_antigravity_family_messages(
 
 struct AntigravityTranscriptFallback {
     messages: Vec<UnifiedMessage>,
-    v1_messages: Vec<UnifiedMessage>,
     client_reads: Vec<(ClientId, usize, usize)>,
 }
 
@@ -10552,10 +10550,8 @@ fn parse_uncovered_antigravity_transcripts(
     mut covered_session_ids: HashSet<SharedStr>,
     pricing: Option<&pricing::PricingService>,
     machine_labeler: &machine_label::MachineLabeler,
-    with_v1: bool,
 ) -> AntigravityTranscriptFallback {
     let mut all_messages = Vec::new();
-    let mut all_v1_messages = Vec::new();
     let mut client_reads = Vec::new();
 
     for (client, transcript_paths) in [
@@ -10596,30 +10592,20 @@ fn parse_uncovered_antigravity_transcripts(
         for (msgs, _) in parsed_transcripts {
             source_messages.extend(msgs);
         }
-        let mut source_v1 = if with_v1 {
-            source_messages.clone()
-        } else {
-            Vec::new()
-        };
+
         if let Some(pricing) = pricing {
             for message in &mut source_messages {
                 apply_pricing_if_available(message, Some(pricing));
-            }
-            for message in &mut source_v1 {
-                apply_pricing_if_available(message, Some(pricing));
-                let _ = pricing.take_cost_estimate_source(message);
             }
         }
         for message in &source_messages {
             covered_session_ids.insert(message.session_id.clone());
         }
         all_messages.extend(source_messages);
-        all_v1_messages.extend(source_v1);
     }
 
     AntigravityTranscriptFallback {
         messages: all_messages,
-        v1_messages: all_v1_messages,
         client_reads,
     }
 }
@@ -10750,7 +10736,6 @@ fn parse_antigravity_family_messages_with_recount_proofs(
         covered_session_ids,
         pricing,
         machine_labeler,
-        true,
     );
     for (client, discovered, failed) in transcript_fallback.client_reads {
         let summary = source_reads
@@ -10767,6 +10752,17 @@ fn parse_antigravity_family_messages_with_recount_proofs(
         *read_ok &= failed == 0;
     }
 
+    // Earlier versions did not read these transcripts. A SQLite recount is
+    // only a proof on days the fallback did not add to this client's snapshot.
+    let mut transcript_days = BTreeMap::<String, BTreeSet<String>>::new();
+    for message in &transcript_fallback.messages {
+        if let Some((date, _)) = flushed_message_identity(message, flush_context) {
+            transcript_days
+                .entry(message.client.to_string())
+                .or_default()
+                .insert(date);
+        }
+    }
     let mut messages = Vec::new();
     messages.extend(antigravity_authoritative);
     messages.extend(db_messages);
@@ -10776,7 +10772,6 @@ fn parse_antigravity_family_messages_with_recount_proofs(
     let mut v1_messages = Vec::new();
     v1_messages.extend(antigravity_v1);
     v1_messages.extend(db_v1_messages);
-    v1_messages.extend(transcript_fallback.v1_messages);
 
     let messages = dedupe_antigravity_family_messages(messages);
     let v1_messages = dedupe_antigravity_family_messages(v1_messages);
@@ -10804,7 +10799,10 @@ fn parse_antigravity_family_messages_with_recount_proofs(
         if !client_read_ok.get(&client).copied().unwrap_or(false) {
             continue;
         }
-        let proof = builder.finish();
+        let mut proof = builder.finish();
+        if let Some(dates) = transcript_days.get(&client) {
+            proof.retain(|date, _| !dates.contains(date));
+        }
         let has_diff = proof
             .values()
             .flat_map(|models| models.values())
@@ -11225,27 +11223,36 @@ mod tests {
             out
         }
 
-        // Conv A: DB has gen_metadata row AND transcript exists -> DB wins cleanly.
+        // Conv A: DB has gen_metadata rows AND a transcript -> the DB wins.
         let db_a = root.join("conversations/conv-a.db");
         std::fs::create_dir_all(db_a.parent().unwrap()).unwrap();
         {
-            let mut usage = Vec::new();
-            usage.extend(enc_varint(2, 100));
-            usage.extend(enc_varint(9, 20));
-            usage.extend(enc_varint(10, 20));
-            usage.extend(enc_len(11, b"resp-a"));
-            let mut chat_model = Vec::new();
-            chat_model.extend(enc_len(4, &usage));
-            chat_model.extend(enc_len(19, b"gemini-4-neon"));
-            let outer = enc_len(1, &chat_model);
             let conn = rusqlite::Connection::open(&db_a).unwrap();
             conn.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, size integer);")
                 .unwrap();
-            conn.execute(
-                "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
-                rusqlite::params![outer],
-            )
-            .unwrap();
+            for (idx, (time, input)) in
+                [("2026-12-05T06:00:00Z", 100), ("2026-12-07T06:00:00Z", 50)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let ts = chrono::DateTime::parse_from_rfc3339(time)
+                    .unwrap()
+                    .timestamp() as u64;
+                let gen9 = enc_len(4, &enc_varint(1, ts));
+                let mut usage = enc_varint(1, 1132); // v1 wrongly adds the model enum to input.
+                usage.extend(enc_varint(2, input));
+                usage.extend(enc_varint(9, 20));
+                usage.extend(enc_varint(10, 20));
+                usage.extend(enc_len(11, format!("resp-a-{idx}").as_bytes()));
+                let mut chat_model = enc_len(4, &usage);
+                chat_model.extend(enc_len(9, &gen9));
+                chat_model.extend(enc_len(19, b"gemini-4-neon"));
+                conn.execute(
+                    "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, 0)",
+                    rusqlite::params![idx, enc_len(1, &chat_model)],
+                )
+                .unwrap();
+            }
         }
         let tr_a = root.join("brain/conv-a/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(tr_a.parent().unwrap()).unwrap();
@@ -11266,7 +11273,7 @@ mod tests {
         std::fs::create_dir_all(tr_b.parent().unwrap()).unwrap();
         std::fs::write(
             &tr_b,
-            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T06:00:00Z","model":"gemini-4-neon","input_tokens":200,"cache_read_tokens":20,"output_tokens":30}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T06:00:00Z","model":"gemini-4-neon","input_tokens":200,"cache_read_tokens":20,"cache_write_tokens":10,"output_tokens":30}"#,
         )
         .unwrap();
 
@@ -11275,7 +11282,7 @@ mod tests {
         std::fs::create_dir_all(tr_c.parent().unwrap()).unwrap();
         std::fs::write(
             &tr_c,
-            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T07:00:00Z","model":"gemini-3.5-flash-lite","input_tokens":300,"cache_read_tokens":0,"output_tokens":40}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-08T07:00:00Z","model":"gemini-3.5-flash-lite","input_tokens":300,"cache_read_tokens":0,"output_tokens":40}"#,
         )
         .unwrap();
 
@@ -11302,16 +11309,16 @@ mod tests {
 
         let machine_labeler = machine_label::MachineLabeler::default();
         let direct = parse_antigravity_family_messages(&scan_result, None, &machine_labeler);
-        assert_eq!(direct.len(), 4);
+        assert_eq!(direct.len(), 5);
         let direct_inputs: i64 = direct.iter().map(|m| m.tokens.input).sum();
-        assert_eq!(direct_inputs, 100 + 200 + 300 + 400);
+        assert_eq!(direct_inputs, 100 + 50 + 200 + 300 + 400);
 
         let flush_context = FlushContext {
             pricing: None,
             include_all: true,
             requested: HashSet::new(),
             include_synthetic: true,
-            timezone: Some(crate::bucket_tz::BucketTimezone::Local),
+            timezone: Some(crate::bucket_tz::BucketTimezone::Pinned(chrono_tz::UTC)),
             local_machine_label: None,
         };
         let mut source_reads = BTreeMap::new();
@@ -11322,12 +11329,22 @@ mod tests {
             &flush_context,
             &mut source_reads,
         );
-        assert_eq!(recount_msgs.len(), 4);
+        assert_eq!(recount_msgs.len(), 5);
         assert_eq!(
             recount_msgs.iter().map(|m| m.tokens.input).sum::<i64>(),
-            100 + 200 + 300 + 400
+            100 + 50 + 200 + 300 + 400
         );
-        assert!(!proofs.contains_key("antigravity-cli"));
+        let proof = &proofs["antigravity-cli"];
+        assert_eq!(
+            proof.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["2026-12-05"]
+        );
+        let old_db_row = &proof["2026-12-05"].values().next().unwrap();
+        assert_eq!(old_db_row.previous.tokens.input, 1232);
+        assert_eq!(old_db_row.corrected.tokens.input, 100);
+        assert!(recount_msgs
+            .iter()
+            .any(|msg| msg.session_id == "conv-b" && msg.tokens.cache_write == 10));
         assert_eq!(source_reads["antigravity-cli"].discovered, 4);
         assert_eq!(source_reads["antigravity-cli"].unreadable, 0);
 
@@ -11359,7 +11376,7 @@ mod tests {
             &flush_context,
             &mut reads_with_missing,
         );
-        assert_eq!(partial.len(), 5);
+        assert_eq!(partial.len(), 6);
         assert!(partial
             .iter()
             .any(|m| m.session_id == "conv-partial" && m.tokens.input == 50));
