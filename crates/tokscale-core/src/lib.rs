@@ -8308,6 +8308,9 @@ fn merge_claude_cross_file_duplicate(
         *existing = candidate;
     } else {
         sessions::claudecode::merge_message_completeness(existing, &candidate);
+        if !*existing_is_retained && !candidate_is_retained {
+            sessions::claudecode::merge_live_client_attribution(existing, &candidate.client);
+        }
     }
     if !existing.has_authoritative_cost() {
         if *billing_conflicted {
@@ -16992,6 +16995,98 @@ mod tests {
                 before_output
             );
         }
+    }
+
+    #[test]
+    fn test_fidaryn_duplicate_order_preserves_local_attribution_and_public_totals() {
+        let tool = r#"{"type":"tool_result","timestamp":"2026-11-01T10:00:00Z","model":"claude-sonnet-4-5","tool_result":{"tool_use_id":"toolu_stream","tool_output":{"input_tokens":8}}}"#;
+        let assistant = r#"{"type":"assistant","timestamp":"2026-11-01T10:00:01Z","requestId":"req_stream","message":{"id":"msg_stream","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}"#;
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "claude-sonnet-4-5".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(0.000_003),
+                    output_cost_per_token: Some(0.000_015),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let zone =
+            crate::BucketTimezone::from_scanner_settings(&scanner::ScannerSettings::default());
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("session.jsonl");
+        for (plain, tokens, message_count) in [(tool, 8, 0), (assistant, 150, 1)] {
+            let tagged = format!(r#"{{"entrypoint":"fidaryn-code",{}"#, &plain[1..]);
+            let mut public_rows = Vec::new();
+            for (first, second) in [(plain, tagged.as_str()), (&tagged, plain)] {
+                std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
+                let messages =
+                    sessions::claudecode::parse_claude_file_with_home(&path, Some(dir.path()));
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].client, "fidaryn-code");
+                assert_eq!(messages[0].tokens.total(), tokens);
+                let graph = build_graph_from_messages(
+                    messages,
+                    Some(&pricing),
+                    GraphPricingRequirement::Submission,
+                    std::time::Instant::now(),
+                    &zone,
+                )
+                .unwrap();
+                let rows = &graph.contributions[0].clients;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].client, "claude");
+                assert_eq!(rows[0].tokens.total(), tokens);
+                assert_eq!(rows[0].messages, message_count);
+                public_rows.push(rows[0].clone());
+            }
+            assert_eq!(public_rows[0], public_rows[1]);
+        }
+    }
+
+    #[test]
+    fn test_fidaryn_cross_file_duplicates_keep_live_host_evidence_only() {
+        let mut plain = UnifiedMessage::new(
+            "claude",
+            "claude-sonnet-4-5",
+            "anthropic",
+            "session",
+            1_782_259_200_000,
+            TokenBreakdown {
+                input: 100,
+                output: 50,
+                ..Default::default()
+            },
+            0.0,
+        );
+        plain.dedup_key = Some("msg_stream:req_stream".to_string());
+        let mut tagged = plain.clone();
+        tagged.client = "fidaryn-code".into();
+        let mut mirror = plain.clone();
+        mirror.client = "cc-mirror/example".into();
+        let merge = |existing: &UnifiedMessage,
+                     existing_retained,
+                     incoming: &UnifiedMessage,
+                     incoming_retained| {
+            let mut row = existing.clone();
+            let mut existing_retained = existing_retained;
+            merge_claude_cross_file_duplicate(
+                &mut row,
+                &mut existing_retained,
+                &mut false,
+                incoming.clone(),
+                incoming_retained,
+                None,
+            );
+            assert_eq!(row.tokens.total(), 150);
+            row.client
+        };
+        assert_eq!(merge(&plain, false, &tagged, false), "fidaryn-code");
+        assert_eq!(merge(&tagged, false, &plain, false), "fidaryn-code");
+        assert_eq!(merge(&plain, false, &tagged, true), "claude");
+        assert_eq!(merge(&tagged, true, &plain, false), "claude");
+        assert_eq!(merge(&mirror, false, &tagged, false), "cc-mirror/example");
     }
 
     #[test]

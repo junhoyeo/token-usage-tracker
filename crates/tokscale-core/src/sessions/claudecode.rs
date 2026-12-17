@@ -73,6 +73,14 @@ fn client_for_entrypoint<'a>(client_id: &'a str, entrypoint: Option<&str>) -> &'
     }
 }
 
+/// Preserve explicit Agent SDK host evidence over an ordinary Claude label.
+/// Only compare observations of the same request from live transcripts.
+pub(crate) fn merge_live_client_attribution(existing: &mut UnifiedMessage, incoming: &str) {
+    if existing.client == "claude" && incoming == FIDARYN_CODE_CLIENT_ID {
+        existing.client = FIDARYN_CODE_CLIENT_ID.into();
+    }
+}
+
 /// Meta sidecar written next to nested-layout sidechain transcripts.
 /// e.g. `agent-abc123.meta.json` alongside `agent-abc123.jsonl`
 #[derive(Debug, Deserialize)]
@@ -1198,6 +1206,7 @@ fn parse_claude_lines(
                         split_reporting_dedup_keys.insert(hash.clone());
                     }
                     let existing = &mut messages[existing_idx];
+                    merge_live_client_attribution(existing, client_id);
                     let same_model = message.model.as_deref().is_none_or(|raw| {
                         raw == existing
                             .pricing_model_id
@@ -1414,7 +1423,7 @@ fn parse_claude_lines(
         provider_confidences.push(provider_confidence);
     }
 
-    reconcile_advisor_billing(&mut messages);
+    reconcile_advisor_metadata(&mut messages, true);
     for message in messages.iter_mut().skip(fresh_from) {
         if message.claude_entry_uuid == crate::sessions::ClaudeEntryUuid::Unknown {
             message.claude_entry_uuid = crate::sessions::ClaudeEntryUuid::Absent;
@@ -1484,6 +1493,13 @@ fn parse_claude_lines(
 /// checkpoint resumes, and cross-file deduplication. Return changed rows so a
 /// caller holding estimated costs can reprice them against the final channel.
 pub(crate) fn reconcile_advisor_billing(messages: &mut [UnifiedMessage]) -> Vec<usize> {
+    reconcile_advisor_metadata(messages, false)
+}
+
+fn reconcile_advisor_metadata(
+    messages: &mut [UnifiedMessage],
+    live_transcript: bool,
+) -> Vec<usize> {
     let parents = claude_dedup_index(messages);
     let mut changed = Vec::new();
     for index in 0..messages.len() {
@@ -1498,6 +1514,10 @@ pub(crate) fn reconcile_advisor_billing(messages: &mut [UnifiedMessage]) -> Vec<
         if let Some(parent_index) =
             parent_index.filter(|&parent_index| messages[parent_index].message_count > 0)
         {
+            if live_transcript && messages[parent_index].client == FIDARYN_CODE_CLIENT_ID {
+                // A later duplicate can reveal the host without repeating its advisor usage.
+                merge_live_client_attribution(&mut messages[index], FIDARYN_CODE_CLIENT_ID);
+            }
             if messages[index].billing_identity != messages[parent_index].billing_identity {
                 messages[index].billing_identity = messages[parent_index].billing_identity.clone();
                 changed.push(index);
@@ -1816,6 +1836,7 @@ fn merge_claude_tool_result_duplicate(
     incoming: &UnifiedMessage,
     billing_conflicted: &mut bool,
 ) {
+    merge_live_client_attribution(existing, &incoming.client);
     existing.tokens.input = existing.tokens.input.max(incoming.tokens.input.max(0));
     if incoming.timestamp >= existing.timestamp {
         existing.set_timestamp(incoming.timestamp);
@@ -2972,6 +2993,25 @@ mod tests {
         let clients: Vec<_> = messages.iter().map(|m| m.client.as_str()).collect();
         assert_eq!(clients, ["fidaryn-code", "claude", "claude"]);
         assert_eq!(messages[0].tokens.input, 100);
+    }
+
+    #[test]
+    fn test_fidaryn_duplicate_updates_an_advisor_omitted_by_the_tagged_copy() {
+        let plain = r#"{"type":"assistant","timestamp":"2026-11-01T10:00:00Z","requestId":"req_a","message":{"id":"msg_a","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50,"iterations":[{"type":"advisor_message","model":"claude-fable-5-1","input_tokens":20,"output_tokens":10}]}}}"#;
+        let tagged = r#"{"type":"assistant","entrypoint":"fidaryn-code","timestamp":"2026-11-01T10:00:00Z","requestId":"req_a","message":{"id":"msg_a","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}"#;
+        for content in [
+            format!("{plain}\n{tagged}\n"),
+            format!("{tagged}\n{plain}\n"),
+        ] {
+            let (_dir, path) = create_project_file(&content, "proj", "s1.jsonl");
+            let messages = parse_claude_file(&path);
+            assert_eq!(messages.len(), 2);
+            assert!(messages.iter().all(|row| row.client == "fidaryn-code"));
+            assert_eq!(
+                messages.iter().map(|row| row.tokens.total()).sum::<i64>(),
+                180
+            );
+        }
     }
 
     #[test]
