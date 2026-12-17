@@ -401,15 +401,7 @@ pub fn run(
         app.set_background_loading(true);
 
         let tx = bg_tx.clone();
-        // Project the filter set into the (clients, include_synthetic)
-        // pair the loader still consumes. Keeping the projection here
-        // (instead of inside DataLoader) avoids touching tokscale-core's
-        // public API in this PR.
-        let bg_clients: Vec<ClientId> = enabled_clients
-            .iter()
-            .filter_map(|f| f.to_client_id())
-            .collect();
-        let bg_include_synthetic = enabled_clients.contains(&ClientFilter::Synthetic);
+        let bg_sources = ClientFilter::source_ids(&enabled_clients);
         let bg_since = since.clone();
         let bg_until = until.clone();
         let bg_year = year.clone();
@@ -424,7 +416,7 @@ pub fn run(
             move || {
                 let loader =
                     background_data_loader(bg_since, bg_until, bg_year, bg_minutely_enabled);
-                loader.load_deferred(&bg_clients, &bg_group_by, bg_include_synthetic)
+                loader.load_deferred(bg_sources, &bg_group_by)
             },
             move |data| {
                 save_cached_data(data, &bg_enabled_clients, &cache_group_by, &bg_report_scope);
@@ -528,13 +520,11 @@ fn run_loop_with_background(
             app.set_background_loading(true);
 
             let tx = bg_tx.clone();
-            // Boundary projection: see [`run`] above for the shape rationale.
-            let clients = app.scan_clients();
-            let include_synthetic = app.include_synthetic();
             let since = app.data_loader.since.clone();
             let until = app.data_loader.until.clone();
             let year = app.data_loader.year.clone();
             let enabled_clients = app.enabled_clients.borrow().clone();
+            let sources = ClientFilter::source_ids(&enabled_clients);
             let group_by = app.group_by.borrow().clone();
             let report_scope = background_cache_scope(&since, &until, &year);
             let minutely_enabled = app.settings.minutely_tab_enabled;
@@ -546,7 +536,7 @@ fn run_loop_with_background(
                 move || {
                     let loader = background_data_loader(since, until, year, minutely_enabled)
                         .with_worktree_rollup(worktree_rollup);
-                    loader.load_deferred(&clients, &group_by, include_synthetic)
+                    loader.load_deferred(sources, &group_by)
                 },
                 move |data| {
                     // Rolled-up rows are a different aggregation of the same

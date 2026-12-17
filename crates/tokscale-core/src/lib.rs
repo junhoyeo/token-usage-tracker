@@ -7258,13 +7258,9 @@ enum GraphPricingRequirement {
     /// Lenient pricing, source messages only: no local recovery overlay.
     ///
     /// Priced exactly like [`GraphPricingRequirement::Lenient`] — it shares
-    /// that arm everywhere pricing is decided. The single difference is that it
-    /// does not take the recovery-overlay path in
-    /// [`generate_graph_with_loaded_pricing`], so the graph contains only the
-    /// source messages on disk. Callers that compare a local scan against what
-    /// `tokscale submit` would send need this: the overlay is local-only and is
-    /// never submitted, so counting it as "already reported" drops usage that
-    /// nothing ever uploads.
+    /// that arm everywhere pricing is decided. It excludes the local recovery
+    /// overlay and uses the submission client identities. Import overlap checks
+    /// need to match what `tokscale submit` can actually upload.
     LenientSourceOnly,
     Submission,
 }
@@ -7561,9 +7557,17 @@ impl MessageSink for GraphSink<'_> {
 
     fn accept_with_estimate_source(
         &mut self,
-        message: UnifiedMessage,
+        mut message: UnifiedMessage,
         source: Option<EstimateSource>,
     ) {
+        // The receiver reconciles usage by client. A new FIDARYN bucket would
+        // add to the Claude usage that already includes these same requests.
+        // Use the same identity in source-only graphs for import overlap.
+        if !matches!(self.requirement, GraphPricingRequirement::Lenient)
+            && message.client == sessions::claudecode::FIDARYN_CODE_CLIENT_ID
+        {
+            message.client = "claude".into();
+        }
         // Synthetic can admit rows by gateway model prefix even when their
         // source wasn't selected. Org-wide cloud usage still needs explicit
         // client selection for submission.
@@ -7885,6 +7889,19 @@ pub async fn generate_submission_graph_v2(
     generate_submission_graph_v2_with_factory_session(options, full_history_clients, None).await
 }
 
+/// FIDARYN Code is a local filter. Its usage shares the existing Claude
+/// submission identity, so sending only that subset would not cover Claude.
+#[doc(hidden)]
+pub fn validate_submission_client_filters(clients: &[String]) -> Result<(), String> {
+    if clients
+        .iter()
+        .any(|client| client == sessions::claudecode::FIDARYN_CODE_CLIENT_ID)
+    {
+        return Err("--client fidaryn-code is for local reports. Submit with --client claude to include FIDARYN Code usage.".to_string());
+    }
+    Ok(())
+}
+
 /// Build the public graph with a Droid user/org identity verified for this
 /// invocation. The caller must resolve the identity from the current Droid
 /// session, not from a usage cache or its sidecar. `None` excludes only the
@@ -7894,6 +7911,9 @@ pub async fn generate_submission_graph_v2_with_factory_session(
     full_history_clients: &BTreeSet<String>,
     verified_factory_session: Option<&str>,
 ) -> Result<GraphResultV2, String> {
+    if let Some(clients) = &options.clients {
+        validate_submission_client_filters(clients)?;
+    }
     let pricing = pricing::PricingService::get_or_init().await?;
     generate_graph_with_loaded_pricing(
         options,
@@ -16772,6 +16792,114 @@ mod tests {
         scan();
         std::fs::write(project.join("invalid.jsonl.zst"), b"not a zstd frame").unwrap();
         scan();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_fidaryn_code_rebuilds_warm_claude_cache_without_losing_retained_turns() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+        let project = client_scan_root(home, ClientId::Claude).join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("session.jsonl");
+        let old = r#"{"type":"assistant","timestamp":"2026-11-01T10:00:00Z","requestId":"req_old","message":{"id":"msg_old","model":"claude-sonnet-4-5","usage":{"input_tokens":20,"output_tokens":10}}}"#;
+        let live = r#"{"type":"assistant","entrypoint":"fidaryn-code","timestamp":"2026-11-01T11:00:00Z","requestId":"req_live","message":{"id":"msg_live","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}"#;
+        std::fs::write(&path, format!("{old}\n{live}\n")).unwrap();
+        let scan = |client: &str| {
+            parse_all_messages_with_pricing_with_env_strategy(
+                home.to_str().unwrap(),
+                &[client.to_string()],
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            )
+        };
+        assert_eq!(scan("claude").len(), 2);
+        std::fs::write(&path, format!("{live}\n")).unwrap();
+        assert_eq!(scan("claude").len(), 2);
+
+        // Restore the pre-attribution cache shape: the bytes are unchanged
+        // since the prior scan and its live turn was stamped as plain Claude.
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Claude);
+        let mut cache = message_cache::SourceMessageCache::load();
+        let path = path.canonicalize().unwrap();
+        let mut previous = cache.get(identity, &path).unwrap();
+        assert_eq!(
+            previous.retained_message_keys(),
+            HashSet::from(["msg_old:req_old".to_string()]),
+        );
+        previous
+            .fingerprint
+            .related_files
+            .retain(|related| related.suffix != "tokscale-parser:claude-entrypoint");
+        for message in &mut previous.messages {
+            message.client = "claude".into();
+        }
+        cache.insert(previous.with_claude_checkpoint(None));
+        cache.save_if_dirty();
+
+        for _ in 0..2 {
+            let only_fidaryn = scan("fidaryn-code");
+            assert_eq!(only_fidaryn.len(), 1);
+            assert_eq!(only_fidaryn[0].client, "fidaryn-code");
+            assert_eq!(only_fidaryn[0].tokens.total(), 150);
+            let all_claude = scan("claude");
+            let mut rows: Vec<_> = all_claude
+                .iter()
+                .map(|row| (row.client.as_str(), row.tokens.total()))
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, [("claude", 30), ("fidaryn-code", 150)]);
+        }
+
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "claude-sonnet-4-5".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(0.000_003),
+                    output_cost_per_token: Some(0.000_015),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let graph = |requirement| {
+            rt.block_on(generate_graph_with_loaded_pricing(
+                ReportOptions {
+                    home_dir: Some(home.to_str().unwrap().to_string()),
+                    clients: Some(vec!["claude".to_string()]),
+                    ..Default::default()
+                },
+                Some(&pricing),
+                requirement,
+                None,
+                FactorySubscriptionScope::Verified(None),
+            ))
+            .unwrap()
+        };
+        // Local and public graphs see the same requests. The submission
+        // identity is the same one the previous version used for both turns.
+        assert_eq!(
+            graph(GraphPricingRequirement::Lenient).contributions[0]
+                .clients
+                .len(),
+            2
+        );
+        for requirement in [
+            GraphPricingRequirement::Submission,
+            GraphPricingRequirement::LenientSourceOnly,
+        ] {
+            let public_graph = graph(requirement);
+            assert_eq!(public_graph.contributions.len(), 1);
+            let rows = &public_graph.contributions[0].clients;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].client, "claude");
+            assert_eq!(rows[0].tokens.total(), 180);
+            assert_eq!(rows[0].messages, 2);
+        }
     }
 
     /// Claude Code rewrites a session transcript in place on resume/compact:

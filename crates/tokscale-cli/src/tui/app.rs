@@ -7,7 +7,6 @@ use anyhow::Result;
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use tokscale_core::ClientId;
 
 use crate::commands::usage::{UsageAccount, UsageFetchReport, UsageOutput};
 use crate::ClientFilter;
@@ -367,9 +366,6 @@ pub struct App {
     /// Set of clients currently selected in the source picker. The
     /// `Synthetic` variant is part of the same set so dialog code can
     /// uniformly toggle/inspect every option without a separate boolean.
-    /// Code that talks to `tokscale_core` (which still expects a
-    /// `Vec<ClientId>` plus a `bool include_synthetic`) projects this set
-    /// at the boundary via `App::scan_clients` and `App::include_synthetic`.
     pub enabled_clients: Rc<RefCell<HashSet<ClientFilter>>>,
     pub group_by: Rc<RefCell<tokscale_core::GroupBy>>,
     /// Whether workspace rows fold git worktrees into their parent repo. Toggled
@@ -2376,33 +2372,6 @@ impl App {
             self.settings.tui_language,
         );
         self.dialog_stack.show(Box::new(dialog));
-    }
-
-    /// Project the unified `HashSet<ClientFilter>` into the
-    /// `Vec<ClientId>` shape that `tokscale_core` scanners still consume.
-    /// `ClientFilter::Synthetic` does not have a `ClientId` and is
-    /// excluded from this projection — use [`Self::include_synthetic`]
-    /// for that signal.
-    pub fn scan_clients(&self) -> Vec<ClientId> {
-        let mut out: Vec<ClientId> = self
-            .enabled_clients
-            .borrow()
-            .iter()
-            .filter_map(|f| f.to_client_id())
-            .collect();
-        // Stable order for downstream cache key + log output. Sort by the
-        // declaration index in ClientId::ALL so the projection mirrors
-        // the canonical ordering used elsewhere.
-        out.sort_by_key(|c| *c as usize);
-        out
-    }
-
-    /// Whether the user has Synthetic enabled. Boundary helper for code
-    /// paths that still take a separate `bool include_synthetic` argument.
-    pub fn include_synthetic(&self) -> bool {
-        self.enabled_clients
-            .borrow()
-            .contains(&ClientFilter::Synthetic)
     }
 
     fn open_group_by_picker(&mut self) {

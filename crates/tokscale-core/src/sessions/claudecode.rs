@@ -1886,7 +1886,14 @@ pub(crate) fn dedup_key_is_globally_stable(key: &str) -> bool {
 /// key is deliberately scoped to the session. See `dedup_key_is_globally_stable`
 /// for what that costs.
 fn tool_result_dedup_key(client_id: &str, session_id: &str, usage_key: &str) -> String {
-    format!("{client_id}{PATH_SCOPED_KEY_MARKER}{session_id}:{usage_key}")
+    // A host label is not a separate transcript namespace. The same tool
+    // result can be written twice, with entrypoint present on only one copy.
+    let source = if client_id == FIDARYN_CODE_CLIENT_ID {
+        "claude"
+    } else {
+        client_id
+    };
+    format!("{source}{PATH_SCOPED_KEY_MARKER}{session_id}:{usage_key}")
 }
 
 struct ClaudeToolResultContext<'a> {

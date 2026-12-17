@@ -196,7 +196,8 @@ impl DialogContent for ClientPickerDialog {
             } else {
                 "[ ]"
             };
-            let key_hint = format!("[{}]", hotkey(source));
+            let key_hint =
+                hotkey(source).map_or_else(|| "   ".to_string(), |key| format!("[{key}]"));
             let name = display_name(source);
 
             let usable = list_area.width.saturating_sub(4) as usize;
@@ -291,20 +292,21 @@ impl DialogContent for ClientPickerDialog {
 }
 
 /// Display name for a `ClientFilter` row in the picker. Delegates to the
-/// existing `client_ui` registry for `ClientId`-backed variants and adds
-/// the meta-client label for `Synthetic`.
+/// existing `client_ui` registry for `ClientId`-backed variants.
 fn display_name(client: ClientFilter) -> &'static str {
-    match client.to_client_id() {
-        Some(id) => client_ui::display_name(id),
-        None => "Synthetic",
+    match (client, client.to_client_id()) {
+        (ClientFilter::FidarynCode, _) => "FIDARYN Code",
+        (ClientFilter::NineRouter, _) => "9Router",
+        (_, Some(id)) => client_ui::display_name(id),
+        (_, None) => "Synthetic",
     }
 }
 
-/// Hotkey for a `ClientFilter` row. Mirrors `display_name`'s split.
-fn hotkey(client: ClientFilter) -> char {
-    match client.to_client_id() {
-        Some(id) => client_ui::hotkey(id),
-        None => SYNTHETIC_HOTKEY,
+fn hotkey(client: ClientFilter) -> Option<char> {
+    match (client, client.to_client_id()) {
+        (ClientFilter::FidarynCode | ClientFilter::NineRouter, _) => None,
+        (_, Some(id)) => Some(client_ui::hotkey(id)),
+        (_, None) => Some(SYNTHETIC_HOTKEY),
     }
 }
 
@@ -312,6 +314,27 @@ fn hotkey(client: ClientFilter) -> char {
 mod tests {
     use super::*;
     use crate::tui::i18n::TuiLanguage;
+
+    #[test]
+    fn fidaryn_picker_toggles_the_alias_not_claude() {
+        let enabled = Rc::new(RefCell::new(HashSet::from([ClientFilter::Claude])));
+        let mut picker = ClientPickerDialog::new(
+            Rc::clone(&enabled),
+            Rc::new(RefCell::new(false)),
+            TuiLanguage::En,
+        );
+
+        picker.handle_key(KeyCode::Char('/'));
+        for c in "fidaryn".chars() {
+            picker.handle_key(KeyCode::Char(c));
+        }
+        assert_eq!(picker.filtered_indices.len(), 1);
+        picker.handle_key(KeyCode::Enter);
+        assert_eq!(
+            *enabled.borrow(),
+            HashSet::from([ClientFilter::Claude, ClientFilter::FidarynCode]),
+        );
+    }
 
     #[test]
     fn slash_focuses_search_and_escape_restores_the_original_hotkeys() {

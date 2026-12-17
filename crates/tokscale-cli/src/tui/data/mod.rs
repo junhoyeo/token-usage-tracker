@@ -741,8 +741,7 @@ impl DataLoader {
         self.load_for_sources(sources, group_by, None)
     }
 
-    /// Keep filter IDs verbatim: `9router` shares a parser with `gjc` but
-    /// intentionally matches a narrower set of messages.
+    /// Keep alias filters verbatim rather than widening to their scan roots.
     pub(crate) fn load_for_sources(
         &self,
         sources: Vec<String>,
@@ -792,22 +791,13 @@ impl DataLoader {
     /// same background loader thread after publishing the aggregate data.
     pub fn load_deferred(
         &self,
-        enabled_clients: &[ClientId],
+        sources: Vec<String>,
         group_by: &GroupBy,
-        include_synthetic: bool,
     ) -> Result<(UsageData, PendingSourceCacheSave)> {
         let home = crate::paths::home_dir()
             .ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?
             .to_string_lossy()
             .to_string();
-
-        let mut sources: Vec<String> = enabled_clients
-            .iter()
-            .map(|client| client.as_str().to_string())
-            .collect();
-        if include_synthetic {
-            sources.push("synthetic".to_string());
-        }
 
         let opts = LocalParseOptions {
             home_dir: Some(home),

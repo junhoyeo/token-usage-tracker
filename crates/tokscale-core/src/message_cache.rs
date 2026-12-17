@@ -394,30 +394,15 @@ impl SourceFingerprint {
         Self::from_path_with_related(path, related_paths)
     }
 
-    /// Fingerprint for a Claude Code JSONL file that may have a sibling `.meta.json`
-    /// sidecar. When the sidecar appears or changes (e.g. after a Claude Code upgrade),
-    /// the fingerprint changes and the cache invalidates.
     #[cfg(test)]
     pub(crate) fn from_claude_code_path_with_home(
         path: &Path,
         home_dir: Option<&Path>,
     ) -> Option<Self> {
-        let mut related = Vec::new();
-
-        if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
-            let meta_filename = format!("{}.meta.json", stem);
-            related.push((".meta.json".to_string(), path.with_file_name(meta_filename)));
+        match Self::check_claude_code_path_with_home_samples_only(path, None, home_dir)? {
+            FingerprintStatus::Changed(fingerprint) => Some(fingerprint),
+            FingerprintStatus::Unchanged => unreachable!("no prior fingerprint"),
         }
-
-        if let Some(variant_path) = crate::cc_mirror::variant_file_for_session_path(path, home_dir)
-        {
-            related.push(("cc-mirror/variant.json".to_string(), variant_path));
-        }
-        related.extend(claude_parent_paths_for_fingerprint(
-            crate::sessions::claudecode::parent_session_paths_for_cache(path),
-        ));
-
-        Self::from_path_with_related(path, related)
     }
 
     /// Fingerprint for a Grok source and every file or directory read by its
@@ -835,20 +820,6 @@ impl SourceFingerprint {
         cached: Option<&Self>,
         home_dir: Option<&Path>,
     ) -> Option<FingerprintStatus> {
-        Self::check_claude_code_path_with_home_mode(
-            path,
-            cached,
-            home_dir,
-            ContentHashMode::SamplesOnly,
-        )
-    }
-
-    fn check_claude_code_path_with_home_mode(
-        path: &Path,
-        cached: Option<&Self>,
-        home_dir: Option<&Path>,
-        mode: ContentHashMode,
-    ) -> Option<FingerprintStatus> {
         let mut related = Vec::new();
 
         if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
@@ -873,7 +844,33 @@ impl SourceFingerprint {
             });
         related.extend(parent_paths);
 
-        Self::check_path_with_related_mode_and_primary(path, related, cached, mode, primary_matches)
+        // Reparse the live rows once for entrypoint attribution. A virtual
+        // fingerprint input leaves the shard and its retained history readable
+        // by older binaries, unlike changing the retention marker or namespace.
+        let entrypoint_parser = RelatedFileFingerprint {
+            suffix: CLAUDE_ENTRYPOINT_FINGERPRINT_SUFFIX.to_string(),
+            path: CachedPath::from_path(path),
+            exists: false,
+            size: 0,
+            modified_ns: 0,
+            sample_hashes: Vec::new(),
+            content_hash: [0; 32],
+        };
+        if let Some(cached) = cached {
+            if primary_matches == Some(true)
+                && related_fingerprint_metadata_matches_with_virtual(
+                    &related,
+                    Some(&entrypoint_parser),
+                    cached,
+                ) == Some(true)
+            {
+                return Some(FingerprintStatus::Unchanged);
+            }
+        }
+        let mut fingerprint =
+            Self::from_path_with_related_mode(path, related, ContentHashMode::SamplesOnly)?;
+        fingerprint.related_files.push(entrypoint_parser);
+        Some(FingerprintStatus::Changed(fingerprint))
     }
 
     pub(crate) fn check_grok_path_samples_only(
@@ -1135,6 +1132,7 @@ impl SourceFingerprint {
     }
 }
 
+const CLAUDE_ENTRYPOINT_FINGERPRINT_SUFFIX: &str = "tokscale-parser:claude-entrypoint";
 const CODEX_ARCHIVE_LIMIT_FINGERPRINT_SUFFIX: &str = "tokscale-config:codex-max-decoded-bytes";
 const DEVIN_CLI_METAS_FINGERPRINT_SUFFIX: &str = "devin-cli-metas";
 
@@ -2009,6 +2007,11 @@ fn parser_generation_for_versions(
     // version: doing so would discard compacted history. Derived totals must
     // still refresh when those live transcripts are reparsed.
     for byte in claude_retained_generation.to_le_bytes() {
+        acc ^= u64::from(byte);
+        acc = acc.wrapping_mul(FNV_PRIME);
+    }
+    // Claude's entrypoint attribution also changes the derived client groups.
+    for byte in CLAUDE_ENTRYPOINT_FINGERPRINT_SUFFIX.bytes() {
         acc ^= u64::from(byte);
         acc = acc.wrapping_mul(FNV_PRIME);
     }

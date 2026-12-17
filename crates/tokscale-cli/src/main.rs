@@ -1681,6 +1681,15 @@ impl ClientFilter {
             .find(|f| f.as_filter_str() == s)
     }
 
+    /// Keep alias filters distinct from their broader scan roots.
+    fn source_ids(filters: &std::collections::HashSet<Self>) -> Vec<String> {
+        Self::value_variants()
+            .iter()
+            .filter(|filter| filters.contains(filter))
+            .map(|filter| filter.as_filter_str().to_string())
+            .collect()
+    }
+
     /// The "no filter" default set: every real client, with `Synthetic`
     /// **excluded**. Matches the pre-refactor behavior where a missing
     /// filter scanned every `ClientId` but did NOT post-process synthetic
@@ -7843,6 +7852,9 @@ fn run_submit_command(
         mode,
         debug,
     } = options;
+    if let Some(clients) = &clients {
+        tokscale_core::validate_submission_client_filters(clients).map_err(anyhow::Error::msg)?;
+    }
     let auth_token = match auth::resolve_api_token() {
         Some(token) => token,
         None => {
@@ -8544,13 +8556,7 @@ fn write_light_cache(
     }
 
     let enabled_set = resolve_light_cache_filter_set(clients);
-    // Keep filter IDs verbatim: alias filters such as `9router` and
-    // `fidaryn-code` share a scan root with a broader client, and loading
-    // that root's ClientId would cache the broader client's messages.
-    let sources: Vec<String> = enabled_set
-        .iter()
-        .map(|filter| filter.as_filter_str().to_string())
-        .collect();
+    let sources = ClientFilter::source_ids(&enabled_set);
 
     // Cache writes are best-effort: the report has already been flushed
     // to stdout by the time we reach here, so a scan failure from the
@@ -8560,14 +8566,13 @@ fn write_light_cache(
     let loader = DataLoader::with_filters(None, since.clone(), until.clone(), year.clone());
     let report_scope = CacheReportScope::new(since.clone(), until.clone(), year.clone());
     let cache_group_by = light_cache_group_by(group_by);
-    if let Ok(data) = loader.load_for_sources(sources, &cache_group_by) {
+    if let Ok(data) = loader.load_for_sources(sources, &cache_group_by, None) {
         save_cached_data(&data, &enabled_set, &cache_group_by, &report_scope);
     }
 }
 
 fn run_warm_tui_cache() -> Result<()> {
     use crate::tui::{save_cached_data, CacheReportScope, DataLoader, TUI_DEFAULT_GROUP_BY};
-    use tokscale_core::ClientId;
 
     // Warm the cache using the same default filter set the TUI uses on
     // a no-flag launch. Going through `resolve_default_tui_filter_set()`
@@ -8585,13 +8590,9 @@ fn run_warm_tui_cache() -> Result<()> {
     // was written under a key the TUI never queried. Every submit
     // silently invalidated the next TUI launch.
     let enabled_set = resolve_default_tui_filter_set();
-    let scan_clients: Vec<ClientId> = enabled_set
-        .iter()
-        .filter_map(|f| f.to_client_id())
-        .collect();
-    let include_synthetic = enabled_set.contains(&ClientFilter::Synthetic);
+    let sources = ClientFilter::source_ids(&enabled_set);
     let loader = DataLoader::with_filters(None, None, None, None);
-    if let Ok(data) = loader.load(&scan_clients, &TUI_DEFAULT_GROUP_BY, include_synthetic) {
+    if let Ok(data) = loader.load_for_sources(sources, &TUI_DEFAULT_GROUP_BY, None) {
         save_cached_data(
             &data,
             &enabled_set,
@@ -9708,6 +9709,24 @@ mod tests {
             Some(ClientId::Gjc),
             "--client gjc should map to ClientId::Gjc"
         );
+    }
+
+    #[test]
+    fn fidaryn_submit_filter_is_rejected_before_authentication() {
+        let err = run_submit_command(
+            Some(vec!["fidaryn-code".to_string()]),
+            None,
+            None,
+            None,
+            None,
+            SubmitRunOptions {
+                dry_run: true,
+                mode: SubmitMode::Interactive,
+                debug: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Submit with --client claude"));
     }
 
     #[test]
@@ -12777,7 +12796,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn light_cache_writer_round_trips_through_the_tui_key() {
+    fn fidaryn_light_and_warm_cache_writers_preserve_the_local_filter() {
         struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for EnvRestore {
             fn drop(&mut self) {
@@ -12816,7 +12835,29 @@ mod tests {
             unsafe { std::env::set_var(key, value) };
         }
 
-        let clients = Some(vec!["claude".to_string(), "codex".to_string()]);
+        let project = home.path().join(".claude/projects/test");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("conversation.jsonl"),
+            concat!(
+                r#"{"type":"assistant","entrypoint":"fidaryn-code","timestamp":"2026-11-01T10:00:00Z","requestId":"req_fidaryn","message":{"id":"msg_fidaryn","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+                "\n",
+                r#"{"type":"assistant","entrypoint":"cli","timestamp":"2026-11-01T10:01:00Z","requestId":"req_claude","message":{"id":"msg_claude","model":"claude-sonnet-4-5","usage":{"input_tokens":20,"output_tokens":10}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let clients = Some(vec!["fidaryn-code".to_string()]);
+        let enabled = resolve_light_cache_filter_set(&clients);
+        let sources = ClientFilter::source_ids(&enabled);
+        assert_eq!(sources, ["fidaryn-code"]);
+        let (data, pending_save) = tui::DataLoader::new(None)
+            .load_deferred(sources, &tui::TUI_DEFAULT_GROUP_BY)
+            .unwrap();
+        pending_save.persist();
+        assert_eq!(data.total_tokens, 150);
+        assert_eq!(data.models[0].client, "fidaryn-code");
+
         write_light_cache(
             &None,
             &clients,
@@ -12826,21 +12867,35 @@ mod tests {
             &tokscale_core::GroupBy::default(),
         );
 
-        let enabled = resolve_light_cache_filter_set(&clients);
-        let result = tui::load_cache(
-            &enabled,
-            &tui::TUI_DEFAULT_GROUP_BY,
-            &tui::CacheReportScope::default(),
-        );
-        assert!(matches!(result, tui::CacheResult::Fresh(_)));
-        assert!(matches!(
-            tui::load_cache(
+        let assert_fidaryn_cache = || {
+            let result = tui::load_cache(
                 &enabled,
-                &tokscale_core::GroupBy::default(),
+                &tui::TUI_DEFAULT_GROUP_BY,
                 &tui::CacheReportScope::default(),
-            ),
-            tui::CacheResult::Miss
-        ));
+            );
+            let tui::CacheResult::Fresh(data) = result else {
+                panic!("FIDARYN Code must have a fresh cache under its own TUI key");
+            };
+            assert_eq!(data.total_tokens, 150);
+            assert_eq!(data.models[0].client, "fidaryn-code");
+            assert!(matches!(
+                tui::load_cache(
+                    &enabled,
+                    &tokscale_core::GroupBy::default(),
+                    &tui::CacheReportScope::default(),
+                ),
+                tui::CacheResult::Miss
+            ));
+        };
+        assert_fidaryn_cache();
+
+        std::fs::write(
+            config.path().join("settings.json"),
+            r#"{"defaultClients":["fidaryn-code"]}"#,
+        )
+        .unwrap();
+        run_warm_tui_cache().unwrap();
+        assert_fidaryn_cache();
     }
 
     #[test]

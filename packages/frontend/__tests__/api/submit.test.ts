@@ -1568,6 +1568,20 @@ describe('POST /api/submit - Client-Level Merge', () => {
       },
     });
 
+    it('keeps the prior Claude credit when the same FIDARYN Code usage is resubmitted as Claude', () => {
+      const modelId = 'claude-sonnet-4-5';
+      const existing = { claude: breakdown(150, 1, modelId) };
+      const incoming = { claude: breakdown(150, 1, modelId) };
+      const { merged } = mergeClientBreakdownsWithRegressionGuard(
+        existing,
+        incoming,
+        new Set(['claude'])
+      );
+
+      expect(Object.keys(merged)).toEqual(['claude']);
+      expect(recalculateDayTotals(merged).tokens).toBe(150);
+    });
+
     it('preserves lower same-client resubmits when coverage also drops', () => {
       const existing = { codex: breakdown(5_000, 30) };
       const incoming = { codex: breakdown(3_600, 20) };
