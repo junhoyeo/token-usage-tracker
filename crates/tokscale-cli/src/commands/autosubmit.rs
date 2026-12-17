@@ -213,6 +213,8 @@ where
     U: FnMut(SchedulerKind, &Path, &AutosubmitSettings) -> Result<()>,
 {
     let interval_minutes = parse_interval_minutes(&args.interval)?;
+    let clients = clients_for_settings(args.clients);
+    tokscale_core::validate_submission_client_filters(&clients).map_err(anyhow::Error::msg)?;
     let scheduler = args.scheduler.unwrap_or_else(default_scheduler_kind);
     let previous_settings = crate::tui::settings::Settings::load();
     let previous_scheduler = previous_settings
@@ -224,7 +226,7 @@ where
     let next_autosubmit = AutosubmitSettings {
         enabled: true,
         interval_minutes,
-        clients: clients_for_settings(args.clients),
+        clients,
         since: args.date.since,
         until: args.date.until,
         year: args.date.year,
@@ -2566,6 +2568,29 @@ done
             date: DateRangeFlags::default(),
             scheduler: Some(scheduler),
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fidaryn_filter_is_rejected_before_autosubmit_writes_settings_or_installs() {
+        use crate::ClientFilter;
+
+        let temp = TempDir::new().unwrap();
+        let _config = EnvVarGuard::set("TOKSCALE_CONFIG_DIR", temp.path());
+        let _scheduler = EnvVarGuard::set(SKIP_SCHEDULER_ENV, "0");
+        let mut args = enable_args(SchedulerKind::Cron);
+        args.clients.clients = vec![ClientFilter::Claude, ClientFilter::FidarynCode];
+
+        let err = enable_with_scheduler_operations(
+            args,
+            |_, _, _| panic!("invalid scope must not install a scheduler"),
+            |_, _, _| panic!("invalid scope must not uninstall a scheduler"),
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("--client fidaryn-code is for local reports"));
+        assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
     }
 
     #[test]
