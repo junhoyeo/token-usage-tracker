@@ -30,7 +30,8 @@ def model_id(value):
     ):
         return model
     name = model.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
-    if name in ("", ".", ".."):
+    path_like = has_drive or "/" in model or "\\" in model
+    if name in ("", ".", "..") or (path_like and len(name) < 2):
         raise ValueError("missing model name")
     return name
 
@@ -91,7 +92,7 @@ def main():
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             skipped += 1
             continue
-        if args.model and response["model"].strip() != args.model:
+        if args.model is not None and response["model"].strip() != args.model:
             continue
         previous = records.setdefault(row["id"], row)
         if previous != row:

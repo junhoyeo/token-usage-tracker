@@ -9,6 +9,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - 'examples/vllm-usage-receipts.py'
+      - 'examples/test_vllm_usage_receipts.py'
       - '.github/workflows/test_coverage.yml'
   pull_request:
     branches: [main]
@@ -25,6 +27,19 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  vllm-receipt-converter:
+    name: vLLM receipt converter
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Test usage-only receipt export
+        run: python -B -m unittest discover -s examples -p 'test_vllm_usage_receipts.py'
+
   tui-startup-macos:
     name: TUI startup (macOS)
     runs-on: macos-latest

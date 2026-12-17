@@ -41,6 +41,8 @@ class VllmUsageReceiptsTest(unittest.TestCase):
             ("./private/ExampleModel", "ExampleModel"),
             ("private/models/ExampleModel", "ExampleModel"),
             ("Org/ExampleModel", "Org/ExampleModel"),
+            ("Org/x", "Org/x"),
+            ("x", "x"),
         ):
             with self.subTest(raw=raw):
                 row = receipt(self.response(model=raw))
@@ -48,18 +50,35 @@ class VllmUsageReceiptsTest(unittest.TestCase):
                 self.assertNotIn("choices", row)
 
     def test_rejects_paths_without_a_model_name(self):
-        for raw in ("/", "C:\\", "/models/..", "/models/ /", " "):
+        for raw in ("/", "C:\\", "/models/..", "/models/ /", "/models/x", " "):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 receipt(self.response(model=raw))
 
-    def test_preserves_read_and_write_tokens(self):
+    def test_preserves_cache_and_reasoning_tokens(self):
         for reads in (30, None):
             with self.subTest(reads=reads):
-                details = receipt(self.response(reads=reads))["usage"]["prompt_tokens_details"]
+                usage = receipt(self.response(reads=reads))["usage"]
                 expected = {"created_cache_tokens": 45}
                 if reads is not None:
                     expected["cached_tokens"] = 30
-                self.assertEqual(details, expected)
+                self.assertEqual(usage["prompt_tokens_details"], expected)
+                self.assertEqual(usage["completion_tokens_details"], {"reasoning_tokens": 5})
+
+    def test_empty_model_filter_does_not_export_any_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "request.response.json").write_text(
+                json.dumps(self.response()), encoding="utf-8"
+            )
+            with (
+                patch("sys.argv", [str(SCRIPT), directory, "--model", ""]),
+                redirect_stdout(io.StringIO()) as stdout,
+                redirect_stderr(io.StringIO()) as stderr,
+                self.assertRaises(SystemExit) as error,
+            ):
+                runpy.run_path(str(SCRIPT), run_name="__main__")
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("no valid matching receipts", stderr.getvalue())
 
     def test_rejects_invalid_cache_splits(self):
         for reads, writes in ((30, 71), (0, -1), (1, 2**63 - 1), (101, 0)):
