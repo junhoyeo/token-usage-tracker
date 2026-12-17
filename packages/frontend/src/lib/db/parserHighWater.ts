@@ -694,7 +694,8 @@ export function partitionRecountProof(
 function copilotRecountMatchesDay(
   proofDay: Record<string, RecountProofEntry>,
   submitted: ClientBreakdownData | undefined,
-  previousDays: ReadonlyArray<ClientBreakdownData | undefined>
+  previousDays: ReadonlyArray<ClientBreakdownData | undefined>,
+  durableDay: ClientBreakdownData | undefined
 ): boolean {
   if (!submitted || submitted.provenance?.costIsComplete === false) return false;
   const entries = Object.entries(proofDay);
@@ -713,7 +714,10 @@ function copilotRecountMatchesDay(
       ownValue(submittedModels, modelId)?.cost !== quantizeCost(corrected.cost)
     ) return false;
   }
-  return removesOverlap && previousDays.every((day) => {
+  if (!removesOverlap || !durableDay || !applyCopilotOutputRecountToCell(durableDay, proofDay).changed) {
+    return false;
+  }
+  return [...previousDays, durableDay].every((day) => {
     if (!day || day.provenance?.costIsComplete === false) return false;
     const models = modelsForHighWater(day);
     return Object.keys(models).length === entries.length &&
@@ -745,6 +749,51 @@ export interface RecountCorrection {
   costDeferred: boolean;
   /** Models whose counts the proof corrected, now in this generation's units. */
   recounted: string[];
+}
+
+/** Write the already-validated Copilot output delta without rebuilding the
+ * durable cell. The original JSONB stores raw prices, while the parser ledger
+ * rounds by model. Rebuilding the former from the latter can change both a
+ * model's price and the day's rounded total during a token-only correction.
+ */
+export function applyCopilotOutputRecountToCell(
+  stored: ClientBreakdownData,
+  proofDay: Record<string, RecountProofEntry>
+): RecountCorrection {
+  const unchanged = {
+    cell: stored,
+    removed: { tokens: 0, cost: 0, messages: 0 },
+    changed: false,
+    costProven: false,
+    costDeferred: false,
+    recounted: [],
+  };
+  const models = createSafeRecord<ModelBreakdownData>();
+  const storedModels = Object.entries(stored.models ?? {});
+  if (storedModels.length !== Object.keys(proofDay).length) return unchanged;
+  let removed = 0;
+  const recounted: string[] = [];
+  for (const [modelId, model] of storedModels) {
+    const entry = ownValue(proofDay, modelId);
+    if (!entry || !modelCountsEqual(model, entry.previous)) return unchanged;
+    const overlap = model.output - entry.corrected.tokens.output;
+    if (overlap < 0 || overlap > model.tokens) return unchanged;
+    if (overlap > 0) recounted.push(modelId);
+    removed += overlap;
+    models[modelId] = {
+      ...model,
+      output: model.output - overlap,
+      tokens: model.tokens - overlap,
+    };
+  }
+  if (removed <= 0 || removed > stored.output || removed > stored.tokens) return unchanged;
+  return {
+    ...unchanged,
+    cell: { ...stored, models, output: stored.output - removed, tokens: stored.tokens - removed },
+    removed: { tokens: removed, cost: 0, messages: 0 },
+    changed: true,
+    recounted,
+  };
 }
 
 /** What `applyRecountProofToCell` needs to know about the submit. */
@@ -1709,8 +1758,8 @@ export function planParserHighWaterSubmission(args: {
         [
           ownValue(copilotRecountState.days, date),
           ownValue(copilotRecountState.observedDays ?? {}, date),
-          ownValue(args.existingLegacyDays, date),
-        ]
+        ],
+        ownValue(args.existingLegacyDays, date)
       );
       if (!matches) recount.rejected.push(date);
       return matches;

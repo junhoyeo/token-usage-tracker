@@ -11338,16 +11338,15 @@ mod tests {
         let tr_partial = root.join("brain/conv-partial/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(tr_partial.parent().unwrap()).unwrap();
         let mut file = std::fs::File::create(&tr_partial).unwrap();
-        write!(
+        writeln!(
             file,
-            "{{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":900,\"content\":\"{}\"}}\n",
+            "{{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":900,\"content\":\"{}\"}}",
             "x".repeat(16 * 1024 * 1024),
         )
         .unwrap();
         writeln!(
             file,
-            "{}",
-            r#"{"type":"PLANNER_RESPONSE","model":"gemini-3.5-flash-lite","input_tokens":50}"#,
+            r#"{{"type":"PLANNER_RESPONSE","model":"gemini-3.5-flash-lite","input_tokens":50}}"#,
         )
         .unwrap();
         drop(file);

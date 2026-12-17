@@ -45,6 +45,7 @@ import {
 } from "@/lib/db/dailyBreakdownReported";
 import {
   addClientBreakdownIncrement,
+  applyCopilotOutputRecountToCell,
   applyRecountProofToCell,
   foldParserClientSnapshot,
   planParserHighWaterSubmission,
@@ -1260,21 +1261,15 @@ export async function POST(request: Request) {
               foldParserClientSnapshot([incomingDay], client),
               incomingDay.date
             );
-            const { cell, removed, changed, costProven, costDeferred } = applyRecountProofToCell(
-              stored,
-              proofDay,
-              submitted,
-              {
-                transition: plan.recountTransition === true,
-                residueModels: ownValue(
-                  plan.residueDays ?? {},
-                  incomingDay.date
-                ),
-                costIsComplete: incomingCostIsComplete,
-                storedCostIsFloor: stored.provenance?.costIsComplete === false,
-                costUnsafeModels: new Set(plan.recountCostUnsafeModels ?? []),
-              }
-            );
+            const { cell, removed, changed, costProven, costDeferred } = client === "copilot"
+              ? applyCopilotOutputRecountToCell(stored, proofDay)
+              : applyRecountProofToCell(stored, proofDay, submitted, {
+                  transition: plan.recountTransition === true,
+                  residueModels: ownValue(plan.residueDays ?? {}, incomingDay.date),
+                  costIsComplete: incomingCostIsComplete,
+                  storedCostIsFloor: stored.provenance?.costIsComplete === false,
+                  costUnsafeModels: new Set(plan.recountCostUnsafeModels ?? []),
+                });
             if (incomingCostIsComplete && costProven) provenCostClients.add(client);
             if (costDeferred) deferredCostClients.add(client);
             if (!changed) continue;

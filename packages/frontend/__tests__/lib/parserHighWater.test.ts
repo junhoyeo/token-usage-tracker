@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { foldIncomingClientContributions } from "@/app/api/submit/route";
 import {
   addClientBreakdownIncrement,
+  applyCopilotOutputRecountToCell,
   applyRecountProofToCell,
   foldParserClientSnapshot,
   planParserHighWaterSubmission,
@@ -153,7 +155,7 @@ describe("Copilot inclusive-output parser transition", () => {
     expect(plan.nextState?.aggregate).toMatchObject({ tokens: 52_647, output: 349, reasoning: 453, messages: 2 });
     expect(plan.nextState?.version).toBe(3);
     // The route applies the same operation to today's durable client cell.
-    const written = applyRecountProofToCell(oldDays[date], proof[date], newDays[date], AT_TRANSITION);
+    const written = applyCopilotOutputRecountToCell(oldDays[date], proof[date]);
     expect(written.removed).toEqual({ tokens: 453, cost: 0, messages: 0 });
     expect(written.cell.models[modelId].cost).toBe(oldDays[date].models[modelId].cost);
     expect(recalculateDayTotals({ copilot: written.cell }).tokens).toBe(52_647);
@@ -170,6 +172,42 @@ describe("Copilot inclusive-output parser transition", () => {
     });
     expect(grown.increments[date]).toMatchObject({ tokens: 100, messages: 1, cost: 0.01 });
     expect(grown.nextState?.aggregate.tokens).toBe(52_747);
+  });
+
+  it("preserves the raw model prices, client price, and rounded day cost from a v2 insert", () => {
+    const otherModel = "second-model";
+    const extraTokens = { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+    const secondCost = 0.00006;
+    const second = bucketContribution(date, extraTokens, secondCost, 1, otherModel);
+    const old = bucketContribution(date, previous, cost, 2, modelId);
+    const durable = JSON.parse(JSON.stringify(foldIncomingClientContributions([
+      ...old.clients,
+      ...second.clients,
+    ]))).copilot as ClientBreakdownData;
+    const durableCost = recalculateDayTotals({ copilot: durable }).cost.toFixed(4);
+    expect(durableCost).toBe("0.0029");
+    const observed = snapshot(old, second);
+    expect(observed[date].cost.toFixed(4)).toBe("0.0030");
+    const incoming = snapshot(bucketContribution(date, corrected, cost, 2, modelId), second);
+    const priceUnchanged = { tokens: extraTokens, messages: 1, cost: secondCost };
+    const multiModelProof = {
+      [date]: { ...proof[date], [otherModel]: { previous: priceUnchanged, corrected: priceUnchanged } },
+    };
+    const plan = upgrade({
+      existingLegacyDays: { [date]: durable },
+      state: baseline({}, observed).nextState,
+      incomingDays: incoming,
+      recountProof: multiModelProof,
+    });
+    expect(plan.recountDays).toEqual([date]);
+    expect(plan.increments[date]).toBeUndefined();
+    const { cell, removed } = applyCopilotOutputRecountToCell(durable, multiModelProof[date]);
+    expect(removed).toEqual({ tokens: 453, cost: 0, messages: 0 });
+    expect(cell.cost).toBe(durable.cost);
+    expect(cell.models[modelId].cost).toBe(cost);
+    expect(cell.models[otherModel]).toEqual(durable.models[otherModel]);
+    expect(cell.tokens).toBe(plan.nextState?.days[date].tokens);
+    expect(recalculateDayTotals({ copilot: cell }).cost.toFixed(4)).toBe(durableCost);
   });
 
   it("does not spend the transition on an empty or partial v3 scan", () => {
