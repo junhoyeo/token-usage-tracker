@@ -1982,6 +1982,7 @@ pub fn parser_generation() -> u64 {
     parser_generation_for_versions(
         ClientId::ALL.iter().copied().map(parser_version),
         CLAUDE_RETAINED_PARSE_GENERATION,
+        CLAUDE_ENTRYPOINT_FINGERPRINT_SUFFIX,
         Some(CacheIdentity::zed_observed().parser_version),
     )
 }
@@ -1991,6 +1992,7 @@ pub fn parser_generation() -> u64 {
 fn parser_generation_for_versions(
     versions: impl IntoIterator<Item = u32>,
     claude_retained_generation: u32,
+    claude_entrypoint_suffix: &str,
     zed_observed_generation: Option<u32>,
 ) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2011,7 +2013,7 @@ fn parser_generation_for_versions(
         acc = acc.wrapping_mul(FNV_PRIME);
     }
     // Claude's entrypoint attribution also changes the derived client groups.
-    for byte in CLAUDE_ENTRYPOINT_FINGERPRINT_SUFFIX.bytes() {
+    for byte in claude_entrypoint_suffix.bytes() {
         acc ^= u64::from(byte);
         acc = acc.wrapping_mul(FNV_PRIME);
     }
@@ -13587,7 +13589,9 @@ mod tests {
             5,  // Proma
             2,  // Bb
         ];
-        let generation = parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4, None);
+        // This historical roster predates both the Claude entrypoint and Zed suffixes.
+        let generation =
+            parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4, "", None);
         assert_ne!(generation, PRE_FOLD_GENERATION);
         assert_eq!(
             generation, POST_FOLD_GENERATION,
@@ -13641,6 +13645,7 @@ mod tests {
                     }
                 }),
                 CLAUDE_RETAINED_PARSE_GENERATION,
+                CLAUDE_ENTRYPOINT_FINGERPRINT_SUFFIX,
                 Some(CacheIdentity::zed_observed().parser_version),
             );
             assert_ne!(

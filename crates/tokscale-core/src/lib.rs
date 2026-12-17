@@ -16827,7 +16827,6 @@ mod tests {
         // since the prior scan and its live turn was stamped as plain Claude.
         let identity = message_cache::CacheIdentity::for_client(ClientId::Claude);
         let mut cache = message_cache::SourceMessageCache::load();
-        let path = path.canonicalize().unwrap();
         let mut previous = cache.get(identity, &path).unwrap();
         assert_eq!(
             previous.retained_message_keys(),
