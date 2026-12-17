@@ -158,7 +158,7 @@ fn transcript_non_neg_i64(value: Option<&Value>) -> i64 {
 /// `gen_metadata`, so excluding them keeps the fallback 1:1 with database
 /// generation rows). Fallback rows carry no workspace attribution because
 /// `transcript.jsonl` lacks `trajectory_metadata_blob`. Returns
-/// `(messages, read_ok)`.
+/// `(messages, read_ok)`; a skipped or unreadable record makes coverage incomplete.
 pub fn parse_antigravity_transcript_file(
     path: &Path,
     client: &'static str,
@@ -192,11 +192,14 @@ fn parse_antigravity_transcript_reader<R: BufRead>(
     let mut last_known_model: Option<String> = None;
     let mut line = String::with_capacity(4096);
     let mut line_idx: usize = 0;
+    let mut read_ok = true;
 
     loop {
         match read_bounded_jsonl_line(&mut reader, &mut line, max_record_bytes) {
             Ok(BoundedJsonlRead::Eof) => break,
             Ok(BoundedJsonlRead::Oversized(_)) => {
+                // Without parsing the whole record, we cannot rule out usage.
+                read_ok = false;
                 line_idx += 1;
                 continue;
             }
@@ -214,6 +217,7 @@ fn parse_antigravity_transcript_reader<R: BufRead>(
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            read_ok = false;
             continue;
         };
         if obj.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
@@ -299,7 +303,7 @@ fn parse_antigravity_transcript_reader<R: BufRead>(
         ));
     }
 
-    (messages, true)
+    (messages, read_ok)
 }
 
 fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
@@ -3478,7 +3482,6 @@ mod tests {
             "\n",
             r#"{"step_index":1,"type":"CHECKPOINT","status":"DONE","created_at":"2026-12-07T04:00:01Z","input_tokens":500,"output_tokens":50}"#,
             "\n",
-            "{not valid json}\n",
             r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T04:01:00Z","model":"gemini-4-neon","input_tokens":1000,"cache_read_tokens":200,"output_tokens":300,"thinking_output_tokens":120}"#,
             "\n",
             r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T04:01:00Z","model":"gemini-4-neon","input_tokens":1000,"cache_read_tokens":200,"output_tokens":300,"thinking_output_tokens":120}"#,
@@ -3518,10 +3521,10 @@ mod tests {
     }
 
     #[test]
-    fn transcript_jsonl_skips_oversized_records_and_continues() {
+    fn transcript_jsonl_marks_oversized_records_incomplete_and_continues() {
         let padding = "x".repeat(400);
         let oversized = format!(
-            r#"{{"step_index":1,"type":"USER_INPUT","content":"{padding}","input_tokens":999}}"#
+            r#"{{"step_index":1,"type":"PLANNER_RESPONSE","content":"{padding}","input_tokens":999}}"#
         );
         let valid = r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-07T04:01:00Z","model":"gemini-4-neon","input_tokens":120,"output_tokens":30}"#;
         let payload = format!("{oversized}\n{valid}\n");
@@ -3533,10 +3536,28 @@ mod tests {
             "antigravity-cli",
             256,
         );
-        assert!(ok);
+        assert!(!ok);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].tokens.input, 120);
         assert_eq!(messages[0].tokens.output, 30);
+    }
+
+    #[test]
+    fn malformed_transcript_record_does_not_hide_later_usage_or_establish_coverage() {
+        let payload = concat!(
+            "{\"type\":\"PLANNER_RESPONSE\",\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon","input_tokens":120}"#,
+        );
+        let (messages, ok) = parse_antigravity_transcript_reader(
+            std::io::Cursor::new(payload.as_bytes()),
+            "conv-malformed",
+            1_700_000_000_000,
+            "antigravity-cli",
+            256,
+        );
+        assert!(!ok);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 120);
     }
 
     #[test]

@@ -11258,16 +11258,39 @@ mod tests {
         // Missing transcript propagates unreadable count into source_reads.
         let tr_missing = root.join("brain/conv-missing/.system_generated/logs/transcript.jsonl");
         scan_result.antigravity_cli_transcripts.push(tr_missing);
+        use std::io::Write as _;
+        let tr_partial = root.join("brain/conv-partial/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_partial.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&tr_partial).unwrap();
+        write!(
+            file,
+            "{{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":900,\"content\":\"{}\"}}\n",
+            "x".repeat(16 * 1024 * 1024),
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-3.5-flash-lite","input_tokens":50}"#,
+        )
+        .unwrap();
+        drop(file);
+        scan_result.antigravity_cli_transcripts.push(tr_partial);
         let mut reads_with_missing = BTreeMap::new();
-        let _ = parse_antigravity_family_messages_with_recount_proofs(
+        let (partial, proofs) = parse_antigravity_family_messages_with_recount_proofs(
             &scan_result,
             None,
             &machine_labeler,
             &flush_context,
             &mut reads_with_missing,
         );
-        assert_eq!(reads_with_missing["antigravity-cli"].discovered, 5);
-        assert_eq!(reads_with_missing["antigravity-cli"].unreadable, 1);
+        assert_eq!(partial.len(), 5);
+        assert!(partial
+            .iter()
+            .any(|m| m.session_id == "conv-partial" && m.tokens.input == 50));
+        assert!(!proofs.contains_key("antigravity-cli"));
+        assert_eq!(reads_with_missing["antigravity-cli"].discovered, 6);
+        assert_eq!(reads_with_missing["antigravity-cli"].unreadable, 2);
     }
 
     #[test]
