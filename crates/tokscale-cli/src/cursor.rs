@@ -302,7 +302,9 @@ pub struct AccountInfo {
 
 #[derive(Debug, Serialize)]
 pub struct SyncCursorResult {
+    /// At least one account cache was written, even if the sync was incomplete.
     pub synced: bool,
+    /// Ledger rows in the caches written during this run, not newly fetched rows.
     pub rows: usize,
     pub error: Option<String>,
 }
@@ -373,18 +375,14 @@ fn build_cursor_json_headers(session_token: &str) -> reqwest::header::HeaderMap 
     headers
 }
 
-/// Count events in an aggregated usage-events JSON document. Invalid JSON or a
-/// missing `usageEventsDisplay` array counts as zero.
+/// Count ledger rows; distinguish a valid empty ledger from an invalid response.
+fn cursor_json_event_count(json_text: &str) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    Some(value.get("usageEventsDisplay")?.as_array()?.len())
+}
+
 fn count_cursor_json_events(json_text: &str) -> usize {
-    serde_json::from_str::<serde_json::Value>(json_text)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("usageEventsDisplay")
-                .and_then(|events| events.as_array())
-                .map(|events| events.len())
-        })
-        .unwrap_or(0)
+    cursor_json_event_count(json_text).unwrap_or(0)
 }
 
 /// Events already stored in an aggregated usage-events cache. Invalid JSON or a
@@ -2359,10 +2357,19 @@ async fn fetch_cursor_usage_events_json_merging(
 /// unchanged, and a malformed one still degrades the way it always did rather
 /// than turning into a new error.
 async fn read_cursor_body_with_cap(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_body_bytes: usize,
     label: &str,
 ) -> Result<String> {
+    let body = read_cursor_response_bytes_with_cap(response, max_body_bytes, label).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn read_cursor_response_bytes_with_cap(
+    mut response: reqwest::Response,
+    max_body_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
     if let Some(advertised) = response.content_length() {
         if advertised > max_body_bytes as u64 {
             anyhow::bail!(
@@ -2386,7 +2393,7 @@ async fn read_cursor_body_with_cap(
         body.extend_from_slice(&chunk);
     }
 
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(body)
 }
 
 /// One account's usage download. `existing_cache` is the aggregated JSON already
@@ -2527,11 +2534,17 @@ where
                 let event_count = count_cursor_json_events(&json_text);
                 let legacy_csv = file_path.with_extension("csv");
 
-                // A zero-event result is suspicious once cached history exists:
-                // overwriting `usage.json` with nothing and archiving the legacy
-                // CSV would strip real usage from reports. Keep both caches intact
-                // and record it so the next sync can recover instead.
-                if event_count == 0 && (file_path.exists() || legacy_csv.exists()) {
+                // Never replace cached usage with an empty result. An already
+                // empty JSON ledger can still receive Billing V2 checkpoints.
+                if event_count == 0
+                    && (legacy_csv.exists()
+                        || (file_path.exists()
+                            && !(billing::should_sync(None, Some(&json_text))
+                                && cursor_json_event_count(&json_text) == Some(0)
+                                && fs::read_to_string(&file_path).is_ok_and(|previous| {
+                                    cursor_json_event_count(&previous) == Some(0)
+                                }))))
+                {
                     errors.push(format!(
                         "{}: sync returned zero events; keeping existing cache",
                         account_id
@@ -2572,12 +2585,11 @@ where
         return SyncCursorResult {
             synced: false,
             rows: 0,
-            error: Some(
-                errors
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "Cursor sync failed".to_string()),
-            ),
+            error: Some(if errors.is_empty() {
+                "Cursor sync failed".to_owned()
+            } else {
+                errors.join("; ")
+            }),
         };
     }
 
@@ -3151,12 +3163,12 @@ pub fn run_cursor_sync(
 
     println!("\n  {}\n", "Cursor IDE - Sync".cyan());
     if result.synced {
-        println!(
-            "{}",
-            format!("  Synced {} Cursor usage event(s).", result.rows).green()
-        );
+        let cached = format!("{} usage event(s) in updated Cursor caches.", result.rows);
         if let Some(error) = result.error {
-            println!("{}", format!("  Warning: {}", error).yellow());
+            println!("{}", format!("  Cursor sync incomplete. {cached}").yellow());
+            println!("{}", format!("  Warning: {error}").yellow());
+        } else {
+            println!("{}", format!("  {cached}").green());
         }
     } else if let Some(error) = result.error {
         println!("{}", format!("  Sync failed: {}", error).red());
