@@ -760,13 +760,25 @@ fn billing_windows(
         }
     }
 
-    // Read a bounded correction overlap in the same request that advances the
-    // checked frontier. An old (or absent) reportable row is not a watermark.
+    let correction = DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS);
+    let newest = newest_billing_event(cached, end);
+    let mut deferred_correction = None;
     let mut start = match covered {
         Some((from, to)) if from < end => {
-            (to.min(end) - DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS)).max(from)
+            // Coverage controls forward progress; the newest row can lag far behind.
+            let frontier = (to.min(end) - correction).max(from);
+            match newest {
+                Some(event) if event < frontier => {
+                    // Include the event even when the provider uses an exclusive end.
+                    deferred_correction =
+                        Some((event - correction, event + DateDuration::milliseconds(1)));
+                    frontier
+                }
+                Some(event) => frontier.min(event - correction),
+                None => frontier,
+            }
         }
-        _ => window_start(cached, end),
+        _ => newest.map_or(end - WINDOW, |event| event - correction),
     };
     let mut windows = older;
     while start < end {
@@ -774,6 +786,8 @@ fn billing_windows(
         windows.push((start, stop));
         start = stop;
     }
+    // A disjoint correction read must not consume the forward walk's budget first.
+    windows.extend(deferred_correction);
     if covered.is_none() {
         // The first walk must seed a contiguous range from oldest to newest.
         coalesce_windows(windows)
@@ -835,15 +849,14 @@ fn coalesce_windows(
     out
 }
 
-fn window_start(cached: &[Value], end: DateTime<Utc>) -> DateTime<Utc> {
+fn newest_billing_event(cached: &[Value], end: DateTime<Utc>) -> Option<DateTime<Utc>> {
     cached
         .iter()
         .filter(|row| is_billing_event(row))
         .filter_map(event_timestamp)
         .filter(|ms| *ms > 0 && *ms < end.timestamp_millis())
         .max()
-        .and_then(|ms| DateTime::from_timestamp_millis(ms - CURSOR_USAGE_CORRECTION_WINDOW_MS))
-        .unwrap_or(end - WINDOW)
+        .and_then(DateTime::from_timestamp_millis)
 }
 
 fn collect_event(
@@ -3141,15 +3154,87 @@ mod tests {
     }
 
     #[test]
+    fn correction_around_a_stale_latest_event_runs_after_forward_progress() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let seam = DateTime::from_timestamp_millis(AT).unwrap();
+        let end = seam + DateDuration::minutes(5);
+        let old = seam - DateDuration::hours(2);
+        let correction = DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS);
+        let since = seam - WINDOW;
+        let history = HistoryCoverage {
+            checked_from_ms: Some(since.timestamp_millis()),
+            checked_to_ms: Some(seam.timestamp_millis()),
+        };
+        let cached = [legacy_row(
+            "billing-v2:old",
+            old.timestamp_millis(),
+            "auto",
+            1,
+        )];
+        for billing_since in [None, Some(since)] {
+            let (_url, requests, _guard) = serve_billing_pages(vec![
+                (
+                    200,
+                    billing_page(
+                        vec![event(
+                            "fresh",
+                            "session",
+                            (end - DateDuration::minutes(1)).timestamp_millis(),
+                            1,
+                        )],
+                        false,
+                        None,
+                    ),
+                ),
+                (
+                    200,
+                    billing_page(
+                        vec![event("old", "session", old.timestamp_millis(), 5)],
+                        false,
+                        None,
+                    ),
+                ),
+            ]);
+            let fetched = runtime
+                .block_on(fetch_billing(
+                    "user_test::token",
+                    &cached,
+                    None,
+                    end,
+                    billing_since,
+                    &history,
+                    Duration::from_secs(1),
+                ))?
+                .expect("completed walk");
+            assert!(fetched.walk_error.is_none());
+            assert_eq!(
+                fetched.completed_windows,
+                vec![
+                    (
+                        (seam - correction).timestamp_millis(),
+                        end.timestamp_millis()
+                    ),
+                    (
+                        (old - correction).timestamp_millis(),
+                        old.timestamp_millis() + 1
+                    ),
+                ]
+            );
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert!(fetched.events.events.contains_key("fresh"));
+            assert_eq!(fetched.events.events["old"]["tokenUsage"]["inputTokens"], 5);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sparse_ordinary_sync_advances_from_each_completed_window() -> Result<()> {
         let runtime = tokio::runtime::Runtime::new()?;
         let seam = DateTime::from_timestamp_millis(AT).unwrap();
         let end = seam + DateDuration::days(12);
         let correction = DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS);
-        let old_row = json!({
-            "usageEventId": "billing-v2:old",
-            "timestamp": (seam - DateDuration::days(6)).timestamp_millis().to_string(),
-        });
+        let old_time = seam - DateDuration::days(6);
+        let old_row = legacy_row("billing-v2:old", old_time.timestamp_millis(), "auto", 1);
         for cached in [vec![], vec![old_row]] {
             let mut history = HistoryCoverage {
                 checked_from_ms: Some((seam - WINDOW).timestamp_millis()),
@@ -3201,8 +3286,19 @@ mod tests {
                 (next + DateDuration::days(1)).timestamp_millis(),
                 1,
             );
-            let (_url, requests, _retry_guard) =
-                serve_billing_pages(vec![(200, billing_page(vec![fresh], false, None))]);
+            let mut pages = vec![(200, billing_page(vec![fresh], false, None))];
+            let mut expected = vec![(
+                (next - correction).timestamp_millis(),
+                end.timestamp_millis(),
+            )];
+            if !cached.is_empty() {
+                pages.push((200, billing_page(vec![], false, None)));
+                expected.push((
+                    (old_time - correction).timestamp_millis(),
+                    old_time.timestamp_millis() + 1,
+                ));
+            }
+            let (_url, requests, _retry_guard) = serve_billing_pages(pages);
             let second = runtime
                 .block_on(fetch_billing(
                     "user_test::token",
@@ -3215,15 +3311,9 @@ mod tests {
                 ))?
                 .expect("completed walk");
             assert!(second.walk_error.is_none());
-            assert_eq!(
-                second.completed_windows,
-                vec![(
-                    (next - correction).timestamp_millis(),
-                    end.timestamp_millis()
-                )]
-            );
+            assert_eq!(second.completed_windows, expected);
             assert!(second.events.events.contains_key("fresh"));
-            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(requests.lock().unwrap().len(), expected.len());
         }
         Ok(())
     }
@@ -4420,6 +4510,7 @@ mod tests {
         let (_url, requests, _retry_guard) = serve_billing_pages(vec![
             (200, billing_page(vec![], false, None)),
             (200, billing_page(vec![], false, None)),
+            (200, billing_page(vec![], false, None)),
         ]);
         let completed = runtime
             .block_on(fetch_billing(
@@ -4437,9 +4528,13 @@ mod tests {
         let stop = resume_start + WINDOW.num_milliseconds();
         assert_eq!(
             completed.completed_windows,
-            vec![(resume_start, stop), (stop, end.timestamp_millis())]
+            vec![
+                (resume_start, stop),
+                (stop, end.timestamp_millis()),
+                (older_at - CURSOR_USAGE_CORRECTION_WINDOW_MS, older_at + 1),
+            ]
         );
-        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 3);
         Ok(())
     }
 }
