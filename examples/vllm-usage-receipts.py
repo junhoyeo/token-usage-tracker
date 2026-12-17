@@ -43,7 +43,8 @@ def usage_details(usage, field, keys, limit):
     counts = {key: counter(details[key]) for key in keys if details.get(key) is not None}
     if sum(counts.values()) > limit:
         raise ValueError("invalid usage detail")
-    return counts
+    # Like the Rust parser, treat omitted, null, and zero counts as equivalent.
+    return {key: count for key, count in counts.items() if count != 0}
 
 
 def receipt(response):

@@ -64,21 +64,52 @@ class VllmUsageReceiptsTest(unittest.TestCase):
                 self.assertEqual(usage["prompt_tokens_details"], expected)
                 self.assertEqual(usage["completion_tokens_details"], {"reasoning_tokens": 5})
 
-    def test_empty_model_filter_does_not_export_any_receipts(self):
+    def convert(self, responses, *args):
         with tempfile.TemporaryDirectory() as directory:
-            (Path(directory) / "request.response.json").write_text(
-                json.dumps(self.response()), encoding="utf-8"
-            )
+            for index, response in enumerate(responses):
+                (Path(directory) / f"{index}.response.json").write_text(
+                    json.dumps(response), encoding="utf-8"
+                )
             with (
-                patch("sys.argv", [str(SCRIPT), directory, "--model", ""]),
+                patch("sys.argv", [str(SCRIPT), directory, *args]),
                 redirect_stdout(io.StringIO()) as stdout,
                 redirect_stderr(io.StringIO()) as stderr,
-                self.assertRaises(SystemExit) as error,
             ):
-                runpy.run_path(str(SCRIPT), run_name="__main__")
-            self.assertEqual(error.exception.code, 2)
-            self.assertEqual(stdout.getvalue(), "")
-            self.assertIn("no valid matching receipts", stderr.getvalue())
+                try:
+                    runpy.run_path(str(SCRIPT), run_name="__main__")
+                except SystemExit as error:
+                    return error.code, stdout.getvalue(), stderr.getvalue()
+            return 0, stdout.getvalue(), stderr.getvalue()
+
+    def test_empty_model_filter_does_not_export_any_receipts(self):
+        code, output, stderr = self.convert([self.response()], "--model", "")
+        self.assertEqual(code, 2)
+        self.assertEqual(output, "")
+        self.assertIn("no valid matching receipts", stderr)
+
+    def test_duplicate_receipts_treat_missing_null_and_zero_counts_as_equal(self):
+        omitted = self.response(model="/models/local-model")
+        del omitted["usage"]["prompt_tokens_details"]
+        del omitted["usage"]["completion_tokens_details"]
+        zero = self.response(reads=0, writes=0)
+        zero["usage"]["completion_tokens_details"]["reasoning_tokens"] = 0
+        null = self.response(reads=None, writes=None)
+        null["usage"]["completion_tokens_details"]["reasoning_tokens"] = None
+        for copies in ((omitted, zero, null), (zero, null, omitted)):
+            code, output, stderr = self.convert(copies)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(len(output.splitlines()), 1)
+            self.assertEqual(json.loads(output), receipt(omitted))
+
+    def test_conflicting_receipts_fail_without_exporting_other_records(self):
+        original = self.response(reads=0)
+        conflict = self.response(reads=1)
+        unrelated = self.response()
+        unrelated["id"] = "chatcmpl-other"
+        code, output, stderr = self.convert([unrelated, original, conflict])
+        self.assertEqual(code, 2)
+        self.assertEqual(output, "")
+        self.assertIn("conflicting receipts for the same response ID", stderr)
 
     def test_rejects_invalid_cache_splits(self):
         for reads, writes in ((30, 71), (0, -1), (1, 2**63 - 1), (101, 0)):
