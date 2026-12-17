@@ -5702,7 +5702,9 @@ struct TsTimeMetrics {
 }
 
 const SUBMISSION_PARSER_VERSION: u32 = 1;
-const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
+// v3 removes proved reasoning/output overlap from native Copilot CLI records.
+// The receiver applies a matching recount only when switching a v2 device.
+const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 3;
 // Amp v2 moves existing exported messages from synthesized creation-time dates
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
@@ -11906,6 +11908,67 @@ mod tests {
         withhold_coverage_for_clients(&mut intact, &std::collections::BTreeSet::new());
         assert!(intact.full_history);
         assert_eq!(intact.full_history_clients.len(), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_submission_recounts_only_a_complete_native_snapshot() {
+        let home = tempfile::TempDir::new().unwrap();
+        let path = home
+            .path()
+            .join(".copilot/session-state/copilot-synthetic/events.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fixture =
+            include_str!("../../tokscale-core/tests/fixtures/copilot-native-inclusive.jsonl");
+        std::fs::write(&path, fixture).unwrap();
+        let clients = vec!["copilot".to_string()];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let scan = || {
+            let graph = rt
+                .block_on(tokscale_core::generate_source_graph_report_v2(
+                    tokscale_core::ReportOptions {
+                        home_dir: Some(home.path().to_string_lossy().into_owned()),
+                        use_env_roots: false,
+                        clients: Some(clients.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            let mut scope = submit_scan_scope(Some(&clients), true, true).unwrap();
+            withhold_coverage_for_clients(
+                &mut scope,
+                &incompletely_read_clients(&graph.source_reads),
+            );
+            serde_json::to_value(to_ts_token_contribution_data(&graph, None, Some(scope))).unwrap()
+        };
+        let payload = scan();
+        let scope = &payload["scanScope"];
+        assert_eq!(scope["parserVersions"]["copilot"], 3);
+        assert_eq!(scope["fullHistoryClients"], serde_json::json!(["copilot"]));
+        let day = payload["contributions"][0]["date"].as_str().unwrap();
+        let proof = &scope["recountProofs"]["copilot"][day]["gpt-6-luna"];
+        let contribution = &payload["contributions"][0]["clients"][0];
+        assert_eq!(proof["previous"]["tokens"]["output"], 802);
+        assert_eq!(proof["corrected"]["tokens"]["output"], 349);
+        assert_eq!(proof["corrected"]["tokens"], contribution["tokens"]);
+        assert_eq!(proof["corrected"]["tokens"]["reasoning"], 453);
+        assert_eq!(proof["previous"]["cost"], proof["corrected"]["cost"]);
+        assert!((contribution["cost"].as_f64().unwrap() - 0.002_863_95).abs() < 1e-12);
+        assert_eq!(payload["contributions"][0]["totals"]["tokens"], 52_647);
+
+        std::fs::write(
+            &path,
+            format!("{fixture}{{\"type\":\"session.usage_record\",\n"),
+        )
+        .unwrap();
+        let partial = scan();
+        assert_eq!(partial["contributions"][0]["totals"]["tokens"], 52_647);
+        assert_eq!(partial["scanScope"]["fullHistory"], false);
+        assert_eq!(
+            partial["scanScope"]["fullHistoryClients"],
+            serde_json::json!([])
+        );
+        assert!(partial["scanScope"].get("recountProofs").is_none());
     }
 
     /// A readable SQLite COUNT is not proof that every Devin row decoded.

@@ -964,6 +964,51 @@ impl RecountProofEntry {
     }
 }
 
+#[derive(Default)]
+struct CopilotRecountBuilder {
+    proof: RecountProofBuilder,
+    changed_days: BTreeSet<String>,
+    // Shutdown deltas have no provider USD charge in this parser. Do not use
+    // them to lower credited history when the estimate could depend on the
+    // very token bucket being corrected.
+    days_without_reported_charge: BTreeSet<String>,
+}
+
+impl CopilotRecountBuilder {
+    fn record(
+        &mut self,
+        message: &UnifiedMessage,
+        duplicated_output: i64,
+        context: &FlushContext<'_>,
+    ) {
+        let Some((date, model)) = flushed_message_identity(message, context) else {
+            return;
+        };
+        let entry = self.proof.cell(&date, &model);
+        entry.corrected.add(message);
+        entry.previous.add(message);
+        entry.previous.tokens.output = entry
+            .previous
+            .tokens
+            .output
+            .saturating_add(duplicated_output);
+        if message.cost_source != CostSource::ProviderReported {
+            self.days_without_reported_charge.insert(date.clone());
+        }
+        if duplicated_output > 0 {
+            self.changed_days.insert(date);
+        }
+    }
+
+    fn finish(self) -> ClientRecountProof {
+        let mut proof = self.proof.finish();
+        proof.retain(|date, _| {
+            self.changed_days.contains(date) && !self.days_without_reported_charge.contains(date)
+        });
+        proof
+    }
+}
+
 /// Token-bearing usage submitted at zero cost because it cannot be priced
 /// authoritatively. The containing day is marked cost-incomplete so the server
 /// treats that amount as a floor rather than lowering a previously stored cost.
@@ -4169,35 +4214,53 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }),
         );
     }
+    let mut copilot_source_reads = SourceReadSummary::default();
+    // The native parsers below report partial reads. Other Copilot lanes do
+    // not yet do so; a mixed scan can submit growth but cannot prove a recount.
+    let mut copilot_proof = (scan_result.get(ClientId::Copilot).is_empty()
+        && scan_result.copilot_desktop_db.is_none()
+        && scan_result.copilot_vscode_sessions.is_empty())
+    .then(CopilotRecountBuilder::default);
     let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
     for file_path in &scan_result.copilot_session_state_files {
-        let mut state_msgs =
-            sessions::copilot_session_state::parse_copilot_session_state_file(file_path);
-        machine_labeler.label_messages(file_path, &mut state_msgs);
-        all_messages.extend(
-            state_msgs
-                .into_iter()
-                .filter(|message| {
-                    !copilot_otel_sessions.contains(&message.session_id)
-                        && !copilot_desktop_sessions.contains(&message.session_id)
-                })
-                .map(|mut message| {
-                    copilot_cli_turn_timestamps
-                        .entry(message.session_id.clone())
-                        .or_default()
-                        .push(message.timestamp);
-                    apply_pricing_if_available(&mut message, pricing);
-                    message
-                }),
-        );
+        let (state_rows, read_ok) =
+            sessions::copilot_session_state::parse_copilot_session_state_with_coverage(file_path);
+        copilot_source_reads.discovered += 1;
+        copilot_source_reads.unreadable += usize::from(!read_ok);
+        for sessions::copilot_session_state::CopilotUsage {
+            mut message,
+            duplicated_output,
+        } in state_rows
+        {
+            if copilot_otel_sessions.contains(&message.session_id)
+                || copilot_desktop_sessions.contains(&message.session_id)
+            {
+                continue;
+            }
+            copilot_cli_turn_timestamps
+                .entry(message.session_id.clone())
+                .or_default()
+                .push(message.timestamp);
+            machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
+            apply_pricing_if_available(&mut message, pricing);
+            if let Some(proof) = &mut copilot_proof {
+                proof.record(&message, duplicated_output, &flush_context);
+            }
+            all_messages.push(message);
+        }
     }
     let copilot_cli_turn_index =
         sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
     if let Some(db_path) = &scan_result.copilot_session_store_db {
-        let mut session_store_msgs =
-            sessions::copilot_session_store::parse_copilot_session_store_db(db_path);
-        machine_labeler.label_messages(db_path, &mut session_store_msgs);
-        for mut message in session_store_msgs {
+        let (store_rows, read_ok) =
+            sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
+        copilot_source_reads.discovered += 1;
+        copilot_source_reads.unreadable += usize::from(!read_ok);
+        for sessions::copilot_session_state::CopilotUsage {
+            mut message,
+            duplicated_output,
+        } in store_rows
+        {
             if copilot_otel_sessions.contains(&message.session_id)
                 || copilot_desktop_sessions.contains(&message.session_id)
             {
@@ -4206,8 +4269,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
             if copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp) {
                 continue;
             }
+            machine_labeler.label_messages(db_path, std::slice::from_mut(&mut message));
             apply_pricing_if_available(&mut message, pricing);
+            if let Some(proof) = &mut copilot_proof {
+                proof.record(&message, duplicated_output, &flush_context);
+            }
             all_messages.push(message);
+        }
+    }
+    if copilot_source_reads.discovered > 0 {
+        source_reads.insert(ClientId::Copilot.as_str().to_string(), copilot_source_reads);
+    }
+    if let Some(proof) = copilot_proof.filter(|_| copilot_source_reads.complete()) {
+        let proof = proof.finish();
+        if !proof.is_empty() {
+            recount_proofs.insert(ClientId::Copilot.as_str().to_string(), proof);
         }
     }
     {
@@ -12494,8 +12570,8 @@ mod tests {
         let sess_a_dir = copilot_dir.join("session-state/sess-a");
         std::fs::create_dir_all(&sess_a_dir).unwrap();
         let sess_a_content = r#"{"type":"session.start","data":{"sessionId":"sess-a","context":{"cwd":"/repo-a"}},"id":"start-a","timestamp":"2026-11-01T10:00:00.000Z"}
-{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":1000,"outputTokens":100,"cacheReadTokens":500,"cacheWriteTokens":200,"reasoningTokens":50,"cost":1.0,"copilotUsage":{"totalNanoAiu":50000000000}}},"id":"ev-a1","timestamp":"2026-11-01T10:01:00.000Z"}
-{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":500,"outputTokens":50,"cacheReadTokens":200,"cacheWriteTokens":0,"reasoningTokens":10,"cost":1.0,"copilotUsage":{"totalNanoAiu":10000000000}}},"id":"ev-a2","timestamp":"2026-11-01T10:02:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":1000,"outputTokens":100,"cacheReadTokens":500,"cacheWriteTokens":200,"reasoningTokens":50,"cost":1.0,"copilotUsage":{"totalNanoAiu":50000000000,"tokenDetails":[{"tokenType":"output","tokenCount":100}]}}},"id":"ev-a1","timestamp":"2026-11-01T10:01:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":500,"outputTokens":50,"cacheReadTokens":200,"cacheWriteTokens":0,"reasoningTokens":10,"cost":1.0,"copilotUsage":{"totalNanoAiu":10000000000,"tokenDetails":[{"tokenType":"output","tokenCount":50}]}}},"id":"ev-a2","timestamp":"2026-11-01T10:02:00.000Z"}
 {"type":"session.usage_checkpoint","data":{"accountingSnapshot":{"tokenDetails":{"input":{"tokenCount":9999}}}},"id":"chk-1","timestamp":"2026-11-01T10:02:30.000Z"}
 {"type":"session.shutdown","data":{"modelMetrics":{"gpt-6.1-sol":{"usage":{"inputTokens":1000,"outputTokens":100,"cacheReadTokens":500,"cacheWriteTokens":200,"reasoningTokens":50}}}},"id":"shut-1","timestamp":"2026-11-01T10:03:00.000Z"}
 {"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":

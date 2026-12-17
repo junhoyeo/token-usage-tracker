@@ -6,14 +6,14 @@
 //! `session.shutdown` deltas serve as a fallback.
 
 use super::copilot_desktop::{collect_shutdown_usage, shutdown_deltas, ShutdownUsage};
-use super::utils::{lossy_lines, parse_timestamp_str};
+use super::utils::parse_timestamp_str;
 use super::{normalize_workspace_key, workspace_label_from_key, SharedStr, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 const NANO_AIU_PER_USD: f64 = 1e11;
@@ -49,18 +49,40 @@ impl SessionStateTurnIndex {
 }
 
 pub fn parse_copilot_session_state_file(path: &Path) -> Vec<UnifiedMessage> {
-    let mut messages = Vec::new();
-    parse_copilot_session_state_file_into(path, &mut |_, msg| messages.push(msg));
-    messages
+    parse_copilot_session_state_with_coverage(path)
+        .0
+        .into_iter()
+        .map(|usage| usage.message)
+        .collect()
 }
 
-pub(crate) fn parse_copilot_session_state_file_into(
-    path: &Path,
-    sink: &mut dyn FnMut(&Path, UnifiedMessage),
-) {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return,
+/// A native CLI row, with the exact amount the former parser counted twice.
+pub(crate) struct CopilotUsage {
+    pub(crate) message: UnifiedMessage,
+    pub(crate) duplicated_output: i64,
+}
+
+impl CopilotUsage {
+    pub(super) fn new(mut message: UnifiedMessage, inclusive: bool) -> Self {
+        let reasoning = message.tokens.reasoning;
+        // A malformed backwards delta or legacy exclusive output does not
+        // prove that any of the source's reasoning was duplicated.
+        let duplicated_output = if inclusive && reasoning <= message.tokens.output {
+            reasoning
+        } else {
+            0
+        };
+        message.tokens.output -= duplicated_output;
+        Self {
+            message,
+            duplicated_output,
+        }
+    }
+}
+
+pub(crate) fn parse_copilot_session_state_with_coverage(path: &Path) -> (Vec<CopilotUsage>, bool) {
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), false);
     };
 
     let fallback_timestamp = super::utils::file_modified_timestamp_ms(path);
@@ -71,19 +93,31 @@ pub(crate) fn parse_copilot_session_state_file_into(
     let mut cwd = sidecar_cwd;
     let mut current_model: Option<String> = None;
     let mut first_event_type: Option<String> = None;
-    let mut usage_records: Vec<UnifiedMessage> = Vec::new();
+    let mut usage_records = Vec::new();
     let mut shutdowns: Vec<ShutdownUsage> = Vec::new();
     let mut first_usage_timestamp: Option<i64> = None;
 
+    let mut read_ok = true;
     let reader = BufReader::new(file);
-    for (line_idx, line) in lossy_lines(reader).enumerate() {
-        let trimmed = line.trim();
+    for (line_idx, line) in reader.lines().enumerate() {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                read_ok = false;
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    continue;
+                }
+                break;
+            }
+        };
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
 
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-            // Tolerate truncated or partially written lines in active files.
+            // Preserve readable usage but do not authorize a historical recount.
+            read_ok = false;
             continue;
         };
 
@@ -134,7 +168,7 @@ pub(crate) fn parse_copilot_session_state_file_into(
                     fallback_timestamp,
                     line_idx,
                 ) {
-                    let ts = msg.timestamp;
+                    let ts = msg.message.timestamp;
                     first_usage_timestamp =
                         Some(first_usage_timestamp.map_or(ts, |existing| existing.min(ts)));
                     usage_records.push(msg);
@@ -150,6 +184,7 @@ pub(crate) fn parse_copilot_session_state_file_into(
     let workspace_key = cwd.as_deref().and_then(normalize_workspace_key);
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
 
+    let mut messages = Vec::new();
     if !usage_records.is_empty() {
         // If there were shutdowns timestamped strictly before the first usage_record,
         // differencing them accounts for any prefix history recorded before per-request
@@ -170,17 +205,19 @@ pub(crate) fn parse_copilot_session_state_file_into(
                         delta,
                     );
                     if let Some(msg) = msg {
-                        sink(path, msg);
+                        messages.push(msg);
                     }
                 }
             }
         }
 
-        for mut msg in usage_records {
-            if msg.workspace_key.is_none() && workspace_key.is_some() {
-                msg.set_workspace(workspace_key.as_deref(), workspace_label.as_deref());
+        for mut usage in usage_records {
+            if usage.message.workspace_key.is_none() && workspace_key.is_some() {
+                usage
+                    .message
+                    .set_workspace(workspace_key.as_deref(), workspace_label.as_deref());
             }
-            sink(path, msg);
+            messages.push(usage);
         }
     } else if !shutdowns.is_empty() {
         // No per-request records found: fall back to shutdown snapshots so older CLI
@@ -195,10 +232,11 @@ pub(crate) fn parse_copilot_session_state_file_into(
                 delta,
             );
             if let Some(msg) = msg {
-                sink(path, msg);
+                messages.push(msg);
             }
         }
     }
+    (messages, read_ok)
 }
 
 fn parse_usage_record(
@@ -208,7 +246,7 @@ fn parse_usage_record(
     cwd: Option<&str>,
     fallback_timestamp: i64,
     line_idx: usize,
-) -> Option<UnifiedMessage> {
+) -> Option<CopilotUsage> {
     let usage = event
         .get("data")
         .and_then(|d| d.get("usage"))
@@ -248,17 +286,16 @@ fn parse_usage_record(
 
     let cache_read = cache_read_tokens.max(0);
     let cache_write = cache_write_tokens.max(0);
-    let (output, reasoning) = split_inclusive_reasoning(output_tokens, reasoning_tokens);
     let tokens = TokenBreakdown {
         input: input_tokens
             .saturating_sub(cache_read)
             .saturating_sub(cache_write)
             .max(0),
-        output,
+        output: output_tokens.max(0),
         cache_read,
         cache_write,
         cache_write_1h: 0,
-        reasoning,
+        reasoning: reasoning_tokens.max(0),
     };
 
     let total_nano_aiu = usage
@@ -317,13 +354,34 @@ fn parse_usage_record(
         message.set_workspace(Some(workspace_key), workspace_label);
     }
 
-    Some(message)
+    let inclusive = usage
+        .pointer("/copilotUsage/tokenDetails")
+        .is_some_and(|details| inclusive_output_details(details, output_tokens));
+    Some(CopilotUsage::new(message, inclusive))
 }
 
-pub(super) fn split_inclusive_reasoning(raw_output: i64, raw_reasoning: i64) -> (i64, i64) {
-    let raw_output = raw_output.max(0);
-    let reasoning = raw_reasoning.max(0).min(raw_output);
-    (raw_output - reasoning, reasoning)
+/// Both native per-request sources record a list of charged token categories.
+/// An exact output count with no separate reasoning category is the producer
+/// evidence for removing reasoning from that output bucket. Unknown shapes
+/// and categories retain the earlier accounting.
+pub(super) fn inclusive_output_details(details: &Value, raw_output: i64) -> bool {
+    let Some(details) = details.as_array() else {
+        return false;
+    };
+    let mut output_seen = false;
+    for detail in details {
+        match detail.get("tokenType").and_then(Value::as_str) {
+            Some("input" | "cache_read" | "cache_write") => {}
+            Some("output")
+                if !output_seen
+                    && detail.get("tokenCount").and_then(Value::as_i64) == Some(raw_output) =>
+            {
+                output_seen = true;
+            }
+            _ => return false,
+        }
+    }
+    output_seen
 }
 
 fn shutdown_to_message(
@@ -331,7 +389,7 @@ fn shutdown_to_message(
     workspace_key: Option<&str>,
     workspace_label: Option<&str>,
     delta: ShutdownUsage,
-) -> Option<UnifiedMessage> {
+) -> Option<CopilotUsage> {
     let model_id = delta
         .attributed_model
         .as_deref()
@@ -341,18 +399,17 @@ fn shutdown_to_message(
 
     let cache_read = delta.cache_read.max(0);
     let cache_write = delta.cache_write.max(0);
-    let (output, reasoning) = split_inclusive_reasoning(delta.output, delta.reasoning);
     let tokens = TokenBreakdown {
         input: delta
             .input
             .saturating_sub(cache_read)
             .saturating_sub(cache_write)
             .max(0),
-        output,
+        output: delta.output.max(0),
         cache_read,
         cache_write,
         cache_write_1h: 0,
-        reasoning,
+        reasoning: delta.reasoning.max(0),
     };
 
     if tokens.total() == 0 {
@@ -383,7 +440,7 @@ fn shutdown_to_message(
         message.set_workspace(workspace_key, workspace_label);
     }
 
-    Some(message)
+    Some(CopilotUsage::new(message, delta.output_includes_reasoning))
 }
 
 fn extract_fallback_session_id(path: &Path) -> String {
@@ -472,7 +529,7 @@ mod tests {
 
         let content = r#"{"type":"session.start","data":{"sessionId":"c79fb3cc-c0ef-4d0c-b212-07c79099fe36","context":{"cwd":"/Users/dev/myrepo"}},"id":"start-1","timestamp":"2026-11-02T10:00:00.000Z"}
 {"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":32832,"outputTokens":32,"cacheReadTokens":0,"cacheWriteTokens":32829,"reasoningTokens":0,"cost":1.0,"duration":1500,"copilotUsage":{"totalNanoAiu":181977250}}},"id":"ev-1","timestamp":"2026-11-02T10:01:00.000Z"}
-{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":21363,"outputTokens":179,"cacheReadTokens":20623,"cacheWriteTokens":737,"reasoningTokens":119,"cost":1.0,"duration":2799,"copilotUsage":{"totalNanoAiu":27170850}}},"id":"ev-2","timestamp":"2026-11-02T10:02:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":21363,"outputTokens":179,"cacheReadTokens":20623,"cacheWriteTokens":737,"reasoningTokens":119,"cost":1.0,"duration":2799,"copilotUsage":{"totalNanoAiu":27170850,"tokenDetails":[{"tokenType":"output","tokenCount":179}]}}},"id":"ev-2","timestamp":"2026-11-02T10:02:00.000Z"}
 "#;
         std::fs::write(&events_path, content).unwrap();
 
@@ -522,10 +579,10 @@ mod tests {
         assert_eq!(msgs[0].session_id, "sess-legacy");
         assert_eq!(msgs[0].model_id, "gpt-6.1-sol");
         assert_eq!(msgs[0].tokens.input, 500); // 1000 - 500
-        assert_eq!(msgs[0].tokens.output, 90); // 100 - 10
+        assert_eq!(msgs[0].tokens.output, 100); // A legacy shutdown has no inclusion evidence.
         assert_eq!(msgs[0].tokens.cache_read, 500);
         assert_eq!(msgs[0].tokens.reasoning, 10);
-        assert_eq!(msgs[0].tokens.total(), 1_100);
+        assert_eq!(msgs[0].tokens.total(), 1_110);
     }
 
     /// A shutdown under an `auto` tracker key that also names the concrete
@@ -548,9 +605,11 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
+                output_includes_reasoning: false,
             },
         )
-        .expect("the shutdown carries usage");
+        .expect("the shutdown carries usage")
+        .message;
 
         assert_eq!(message.model_id, "gpt-5.2");
         assert_eq!(
@@ -572,9 +631,75 @@ mod tests {
 "#;
         std::fs::write(&events_path, content).unwrap();
 
-        let msgs = parse_copilot_session_state_file(&events_path);
+        let (msgs, complete) = parse_copilot_session_state_with_coverage(&events_path);
+        assert!(!complete);
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].tokens.input, 100);
+        assert_eq!(msgs[0].message.tokens.input, 100);
+    }
+
+    #[test]
+    fn producer_fixture_agrees_with_shutdown_and_preserves_request_charge() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let fixture = include_str!("../../tests/fixtures/copilot-native-inclusive.jsonl");
+        let lines: Vec<_> = fixture.lines().collect();
+        std::fs::write(&path, fixture).unwrap();
+        let (requests, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(complete);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|row| row.duplicated_output)
+                .sum::<i64>(),
+            453
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|row| row.message.tokens.total())
+                .sum::<i64>(),
+            52_647
+        );
+        assert!(
+            (requests.iter().map(|row| row.message.cost).sum::<f64>() - 0.002_863_95).abs() < 1e-12
+        );
+
+        // Construct the first cumulative endpoint from the corresponding
+        // producer request. The second shutdown is the fixture's paired sum.
+        let first: Value = serde_json::from_str(lines[1]).unwrap();
+        let mut shutdown: Value = serde_json::from_str(lines[3]).unwrap();
+        let mut prefix = shutdown.clone();
+        prefix["id"] = Value::from("earlier-shutdown");
+        prefix["timestamp"] = first["timestamp"].clone();
+        let metrics = &mut prefix["data"]["modelMetrics"]["gpt-6-luna"];
+        metrics["usage"] = first["data"]["usage"].clone();
+        for key in ["input", "cache_read", "cache_write", "output"] {
+            let details = first["data"]["usage"]["copilotUsage"]["tokenDetails"]
+                .as_array()
+                .unwrap();
+            let count = &details
+                .iter()
+                .find(|detail| detail["tokenType"] == key)
+                .unwrap()["tokenCount"];
+            metrics["tokenDetails"][key]["tokenCount"] = count.clone();
+        }
+        std::fs::write(&path, format!("{}\n{prefix}\n{shutdown}\n", lines[0])).unwrap();
+        let (deltas, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(complete);
+        assert_eq!(deltas.len(), 2);
+        for (request, delta) in requests.iter().zip(&deltas) {
+            assert_eq!(request.message.tokens, delta.message.tokens);
+            assert_eq!(request.duplicated_output, delta.duplicated_output);
+        }
+
+        // A later endpoint alone cannot prove a delta against a legacy one.
+        prefix["data"]["modelMetrics"]["gpt-6-luna"]["tokenDetails"] = Value::Null;
+        shutdown["id"] = Value::from("final-shutdown");
+        std::fs::write(&path, format!("{}\n{prefix}\n{shutdown}\n", lines[0])).unwrap();
+        let (deltas, _) = parse_copilot_session_state_with_coverage(&path);
+        assert_eq!(deltas.len(), 2);
+        assert!(deltas.iter().all(|delta| delta.duplicated_output == 0));
     }
 
     #[test]
@@ -596,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn clamps_output_and_reasoning_when_reasoning_exceeds_output_in_state_events() {
+    fn keeps_unproven_reasoning_in_state_events() {
         let dir = tempdir().unwrap();
         let session_dir = dir.path().join("sess-clamp");
         std::fs::create_dir_all(&session_dir).unwrap();
@@ -608,9 +733,9 @@ mod tests {
 
         let msgs = parse_copilot_session_state_file(&events_path);
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].tokens.output, 0);
-        assert_eq!(msgs[0].tokens.reasoning, 5);
-        assert_eq!(msgs[0].tokens.total(), 105);
+        assert_eq!(msgs[0].tokens.output, 5);
+        assert_eq!(msgs[0].tokens.reasoning, 10);
+        assert_eq!(msgs[0].tokens.total(), 115);
 
         let shutdown_msg = shutdown_to_message(
             "sess-clamp",
@@ -626,11 +751,12 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 10,
+                output_includes_reasoning: true,
             },
         )
         .unwrap();
-        assert_eq!(shutdown_msg.tokens.output, 0);
-        assert_eq!(shutdown_msg.tokens.reasoning, 5);
-        assert_eq!(shutdown_msg.tokens.total(), 105);
+        assert_eq!(shutdown_msg.duplicated_output, 0);
+        assert_eq!(shutdown_msg.message.tokens.output, 5);
+        assert_eq!(shutdown_msg.message.tokens.reasoning, 10);
     }
 }
