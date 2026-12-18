@@ -46,7 +46,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     header::render(frame, app, chunks[0]);
 
-    if app.data.loading && !app.background_loading {
+    if (app.data.loading && !app.background_loading)
+        || (app.waiting_for_first_report()
+            && app.current_tab != Tab::Usage
+            && app.data.error.is_none())
+    {
         render_loading(frame, app, chunks[1]);
     } else if let Some(ref error) = app.data.error {
         render_error(frame, app, chunks[1], error);

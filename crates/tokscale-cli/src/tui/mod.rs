@@ -491,6 +491,15 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
     tokscale_core::tui_signal::set_tui_active(false);
 }
 
+/// Make every drawable cell differ from the previous frame. Only the new
+/// frame reaches the backend, so a lost screen recovers without a blank flash.
+fn invalidate_frame<B: Backend>(terminal: &mut Terminal<B>) {
+    for cell in &mut terminal.current_buffer_mut().content {
+        cell.set_skip(true);
+    }
+    terminal.swap_buffers();
+}
+
 fn run_loop_with_background(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -510,13 +519,12 @@ fn run_loop_with_background(
                 EnableMouseCapture,
                 EnableFocusChange
             );
-            app.needs_redraw = false;
-            let _ = terminal.clear();
+            app.needs_redraw = true;
         }
 
         if app.needs_redraw {
             app.needs_redraw = false;
-            let _ = terminal.clear();
+            invalidate_frame(terminal);
         }
 
         terminal.draw(|f| ui::render(f, app))?;
@@ -642,6 +650,29 @@ pub fn test_data_loading() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repaint_restores_lost_cells_and_overwrites_stray_text() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(12, 2)).unwrap();
+        let render = |frame: &mut Frame| {
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new("统计").bg(Color::White),
+                frame.area(),
+            );
+        };
+        terminal.draw(render).unwrap();
+        let expected = terminal.backend().buffer().clone();
+        terminal.backend_mut().clear().unwrap();
+        terminal
+            .backend_mut()
+            .draw(std::iter::once((10, 1, &ratatui::buffer::Cell::new("!"))))
+            .unwrap();
+        terminal.draw(render).unwrap();
+        assert_ne!(terminal.backend().buffer(), &expected);
+        invalidate_frame(&mut terminal);
+        terminal.draw(render).unwrap();
+        assert_eq!(terminal.backend().buffer(), &expected);
+    }
 
     #[test]
     fn panic_hook_restores_terminal_except_for_owned_loader_thread() {
