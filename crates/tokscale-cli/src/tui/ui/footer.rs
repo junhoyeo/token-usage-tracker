@@ -228,11 +228,6 @@ fn current_count_label(app: &App) -> String {
             format_count(lang, app.data.models.len(), MessageKey::CountModels)
         }
         Tab::Agents => format_count(lang, app.data.agents.len(), MessageKey::CountAgents),
-        Tab::Daily if app.is_daily_detail_active() => format_count(
-            lang,
-            app.get_sorted_daily_detail_rows().len(),
-            MessageKey::CountModels,
-        ),
         Tab::Daily => format_count(lang, app.data.daily.len(), MessageKey::CountDays),
         Tab::Hourly => format_count(lang, app.data.hourly.len(), MessageKey::CountHours),
         Tab::Minutely => format_count(lang, app.data.minutely.len(), MessageKey::CountMinutes),
@@ -320,16 +315,12 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 app.glyphs.compact_separator,
                 Style::default().fg(app.theme.muted),
             ));
-            if app.is_daily_detail_active() {
-                spans.push(Span::styled("esc", hint_style));
-            } else {
-                spans.push(Span::styled("↵", hint_style));
-                spans.push(Span::styled(
-                    app.glyphs.compact_separator,
-                    Style::default().fg(app.theme.muted),
-                ));
-                spans.push(Span::styled("j", hint_style));
-            }
+            spans.push(Span::styled("↵", hint_style));
+            spans.push(Span::styled(
+                app.glyphs.compact_separator,
+                Style::default().fg(app.theme.muted),
+            ));
+            spans.push(Span::styled("j", hint_style));
         }
         if app.current_tab == Tab::Monthly {
             spans.push(Span::styled(
@@ -446,13 +437,9 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
             ]
         };
         if app.current_tab == Tab::Daily {
-            if app.is_daily_detail_active() {
-                spans.push(Span::styled(tr(lang, MessageKey::HelpBack), hint_style));
-            } else {
-                spans.push(Span::styled(tr(lang, MessageKey::HelpDetails), hint_style));
-                spans.push(Span::styled(inline_gap, Style::default()));
-                spans.push(Span::styled(tr(lang, MessageKey::HelpToday), hint_style));
-            }
+            spans.push(Span::styled(tr(lang, MessageKey::HelpDetails), hint_style));
+            spans.push(Span::styled(inline_gap, Style::default()));
+            spans.push(Span::styled(tr(lang, MessageKey::HelpToday), hint_style));
             spans.push(Span::styled(
                 separator,
                 Style::default().fg(app.theme.muted),
@@ -866,7 +853,7 @@ mod tests {
 
         for &tab in Tab::all() {
             let active_states: &[bool] =
-                if matches!(tab, Tab::Models | Tab::Daily | Tab::Monthly | Tab::Sessions) {
+                if matches!(tab, Tab::Models | Tab::Monthly | Tab::Sessions) {
                     &[false, true]
                 } else {
                     &[false]
@@ -881,8 +868,6 @@ mod tests {
                     app.auto_refresh_interval = Duration::from_secs(30);
                     *app.group_by.borrow_mut() = GroupBy::ClientProviderModel;
                     app.selected_model_trend = active.then(|| "model".to_string());
-                    app.selected_daily_detail_date =
-                        active.then(|| chrono::NaiveDate::from_ymd_opt(2026, 10, 15).unwrap());
                     app.selected_monthly_detail_month = active.then(|| "2026-10".to_string());
                     app.roll_up_subagents = active;
 

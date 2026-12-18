@@ -311,9 +311,9 @@ The interactive TUI mode provides:
 - **Keyboard Navigation**:
   - `←/→/Tab/BackTab`: Switch views
   - `↑/↓` or `Home/End`: Navigate lists
-  - `Enter`: Open daily detail (Daily tab) / per-day trend with ms/1K and Cost/1M (Models tab) / select graph cell (Stats tab)
+  - `Enter`: Expand or collapse a day or hour (Daily and Hourly tabs) / per-day trend with ms/1K and Cost/1M (Models tab) / select graph cell (Stats tab)
   - `Esc` or `Backspace`: Close dialog or exit detail view
-  - `c/d/t`: Sort by cost/date/tokens
+  - `c/d/t`: Sort by cost/date/tokens, with the field and direction saved per tab
   - `j`: Jump to today
   - `s`: Open source picker dialog
   - `g`: Open group-by picker dialog (model, client+model, client+provider+model, workspace+model, session+model, client+session+model)

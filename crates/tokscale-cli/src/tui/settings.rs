@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokscale_core::scanner::ScannerSettings;
 
+use super::app::{SortDirection, SortField, Tab};
 use super::i18n::TuiLanguage;
 use super::themes::ThemeName;
 
@@ -398,6 +399,12 @@ pub struct Settings {
     /// Display the cache reuse multiplier or the share of input tokens read from cache.
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub cache_metric: CacheMetric,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_or_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) tui_sort: BTreeMap<Tab, (SortField, SortDirection)>,
     /// Preferred UI language for the TUI interface.
     #[serde(default, deserialize_with = "deserialize_tui_language_lossy")]
     pub tui_language: TuiLanguage,
@@ -517,6 +524,7 @@ impl Default for Settings {
             model_aliases: tokscale_core::ModelAliasMap::default(),
             tui_light_mode: None,
             cache_metric: CacheMetric::default(),
+            tui_sort: BTreeMap::new(),
             tui_language: TuiLanguage::En,
             cursor: CursorSettings::default(),
         }
@@ -809,6 +817,17 @@ impl Settings {
         let (_, origin) = Self::load_with_origin();
         let mut settings = origin.settings_json()?;
         settings.insert(field.to_string(), serde_json::value::to_raw_value(&value)?);
+        Self::save_json_with_origin(&settings, origin)
+    }
+
+    pub(crate) fn save_tab_sort(tab: Tab, sort: (SortField, SortDirection)) -> Result<()> {
+        let (mut current, origin) = Self::load_with_origin();
+        let mut settings = origin.settings_json()?;
+        current.tui_sort.insert(tab, sort);
+        settings.insert(
+            "tuiSort".into(),
+            serde_json::value::to_raw_value(&current.tui_sort)?,
+        );
         Self::save_json_with_origin(&settings, origin)
     }
 
