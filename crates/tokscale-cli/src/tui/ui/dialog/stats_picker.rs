@@ -27,7 +27,6 @@ pub(crate) struct StatsPickerDialog {
     choices: Vec<(String, Choice)>,
     query: String,
     selected: usize,
-    scroll_offset: usize,
     visible_rows: Cell<usize>,
 }
 
@@ -65,7 +64,6 @@ impl StatsPickerDialog {
             choices,
             query: String::new(),
             selected,
-            scroll_offset: 0,
             visible_rows,
         }
     }
@@ -85,32 +83,18 @@ impl StatsPickerDialog {
     }
 
     fn scroll_start(&self) -> usize {
-        let rows = self.visible_rows.get().max(1);
-        let last_start = self.filtered_choices().count().saturating_sub(rows);
-        self.scroll_offset
-            .clamp(self.selected.saturating_sub(rows - 1), self.selected)
-            .min(last_start)
+        super::centered_scroll_start(
+            self.selected,
+            self.filtered_choices().count(),
+            self.visible_rows.get(),
+        )
     }
 
     fn move_selection(&mut self, steps: isize) {
-        self.scroll_offset = self.scroll_start();
         self.selected = self
             .selected
             .saturating_add_signed(steps)
             .min(self.filtered_choices().count().saturating_sub(1));
-    }
-
-    fn scroll(&mut self, steps: isize) {
-        let rows = self.visible_rows.get().max(1);
-        if !self.is_filter() {
-            self.move_selection(steps);
-            return;
-        }
-        let last = self.filtered_choices().count().saturating_sub(rows);
-        self.scroll_offset = self.scroll_start().saturating_add_signed(steps).min(last);
-        self.selected = self
-            .selected
-            .clamp(self.scroll_offset, self.scroll_offset + rows - 1);
     }
 
     fn choose(&self, index: usize) -> DialogResult {
@@ -229,12 +213,10 @@ impl DialogContent for StatsPickerDialog {
             KeyCode::Char(c) if self.is_filter() => {
                 self.query.push(c);
                 self.selected = 0;
-                self.scroll_offset = 0;
             }
             KeyCode::Backspace if self.is_filter() => {
                 self.query.pop();
                 self.selected = 0;
-                self.scroll_offset = 0;
             }
             _ => {}
         }
@@ -243,8 +225,8 @@ impl DialogContent for StatsPickerDialog {
 
     fn handle_mouse(&mut self, event: MouseEvent, area: Rect) -> DialogResult {
         match event.kind {
-            MouseEventKind::ScrollUp => self.scroll(-1),
-            MouseEventKind::ScrollDown => self.scroll(1),
+            MouseEventKind::ScrollUp => self.move_selection(-1),
+            MouseEventKind::ScrollDown => self.move_selection(1),
             MouseEventKind::Down(MouseButton::Left) => {
                 let start_y = area.y.saturating_add(1 + u16::from(self.is_filter()));
                 let inner_x = area.x.saturating_add(1);
@@ -300,6 +282,45 @@ mod tests {
                 DialogResult::Close
             ));
             assert_eq!(selection.borrow().metric, metric);
+        }
+    }
+
+    #[test]
+    fn keyboard_and_wheel_center_filtered_choices_and_clicks_use_the_visible_rows() {
+        for kind in [StatsPicker::Model, StatsPicker::Harness] {
+            let selection = Rc::new(RefCell::new(StatsSelection::default()));
+            let mut picker = StatsPickerDialog::new(
+                kind,
+                Rc::clone(&selection),
+                None,
+                TuiLanguage::En,
+                (0..20)
+                    .map(|i| (i.to_string(), format!("Item {i}")))
+                    .collect(),
+            );
+            let area = Rect::new(3, 4, 24, 8);
+            picker.visible_rows.set(5);
+            picker.handle_key(KeyCode::Char('i'));
+            let mouse = |kind| MouseEvent {
+                kind,
+                column: 5,
+                row: 8,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            };
+            picker.handle_key(KeyCode::PageDown);
+            assert_eq!((picker.selected, picker.scroll_start()), (5, 3));
+            picker.handle_mouse(mouse(MouseEventKind::ScrollDown), area);
+            assert_eq!((picker.selected, picker.scroll_start()), (6, 4));
+            picker.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left)), area);
+            assert!(selected_values(&mut selection.borrow_mut(), kind).contains("6"));
+            picker.handle_mouse(mouse(MouseEventKind::ScrollUp), area);
+            assert_eq!((picker.selected, picker.scroll_start()), (5, 3));
+            picker.handle_key(KeyCode::PageUp);
+            assert_eq!((picker.selected, picker.scroll_start()), (0, 0));
+            for _ in 0..21 {
+                picker.handle_key(KeyCode::Down);
+            }
+            assert_eq!((picker.selected, picker.scroll_start()), (19, 15));
         }
     }
 

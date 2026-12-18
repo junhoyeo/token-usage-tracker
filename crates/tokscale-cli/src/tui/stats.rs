@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(day.tokens.cache_hit_rate(), Some(0.0));
     }
     #[test]
-    fn compact_stats_keeps_filtered_hit_rate_and_footer_total_visible() {
+    fn compact_stats_separates_metric_choice_from_filtered_totals() {
         use crate::tui::{
             app::{App, Tab, TuiConfig},
             i18n::TuiLanguage,
@@ -730,9 +730,12 @@ mod tests {
             .chunks(80)
             .map(|row| row.iter().map(|c| c.symbol()).collect())
             .collect();
-        assert!(lines
+        let controls = lines
             .iter()
-            .any(|row| row.contains("Cache hit rate 95.00%") && row.contains("Harness: Pi")));
+            .find(|row| row.contains("Harness: Pi"))
+            .unwrap();
+        assert!(controls.contains("Cache hit rate"));
+        assert!(!controls.contains('%'));
         assert!(lines
             .iter()
             .any(|row| row.contains("100 tokens") && row.contains("$100.00")));

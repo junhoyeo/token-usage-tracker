@@ -74,10 +74,7 @@ impl ClientPickerDialog {
     }
 
     fn scroll_start(&self, visible_height: usize) -> usize {
-        let center_row = visible_height.saturating_sub(1) / 2;
-        self.selected
-            .saturating_sub(center_row)
-            .min(self.filtered_indices.len().saturating_sub(visible_height))
+        super::centered_scroll_start(self.selected, self.filtered_indices.len(), visible_height)
     }
 
     /// Toggle the currently highlighted source. Refuses to disable the
