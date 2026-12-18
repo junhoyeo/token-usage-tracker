@@ -14344,6 +14344,76 @@ mod tests {
     }
 
     #[test]
+    fn test_hermes_graph_preserves_sqlite_cost_provenance() {
+        use crate::CostProvenanceKind;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let model = "claude-sonnet-4-5";
+        for (session, actual) in [
+            ("modern-actual", 1.25),
+            ("modern-estimate", 0.0),
+            ("modern-mixed", 1.25),
+            ("legacy-actual", 1.25),
+            ("legacy-estimate", 0.0),
+            ("legacy-zero", 0.0),
+        ] {
+            insert_hermes_session(&conn, session, model, 2, 100, 25, actual);
+        }
+        conn.execute_batch(
+            "UPDATE session_model_usage SET estimated_cost_usd = 0.75;
+             INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task,
+                 input_tokens, output_tokens, estimated_cost_usd
+             ) VALUES ('modern-mixed', 'claude-sonnet-4-5', 'anthropic', 'aux', 100, 25, 0.75);
+             DELETE FROM session_model_usage WHERE session_id LIKE 'legacy-%';
+             UPDATE sessions SET estimated_cost_usd = 0.75 WHERE id LIKE 'legacy-%';
+             UPDATE sessions SET actual_cost_usd = NULL WHERE id = 'legacy-estimate';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let messages = super::parse_hermes_sqlite_with_pricing(
+            &db_path,
+            None,
+            &crate::bucket_tz::BucketTimezone::from_scanner_settings(&Default::default()),
+        );
+        let sessions = crate::aggregator::aggregate_by_session_v2(messages);
+        for (id, kind, cost, tokens) in [
+            (
+                "modern-actual",
+                CostProvenanceKind::ProviderReported,
+                1.25,
+                125,
+            ),
+            ("modern-estimate", CostProvenanceKind::Estimated, 0.75, 125),
+            ("modern-mixed", CostProvenanceKind::Mixed, 2.0, 250),
+            (
+                "legacy-actual",
+                CostProvenanceKind::ProviderReported,
+                1.25,
+                125,
+            ),
+            ("legacy-estimate", CostProvenanceKind::Estimated, 0.75, 125),
+            ("legacy-zero", CostProvenanceKind::Unknown, 0.0, 125),
+        ] {
+            let session = sessions
+                .iter()
+                .find(|session| session.session_id == id)
+                .unwrap();
+            assert_eq!(session.totals.tokens, tokens, "{id}");
+            assert_eq!(session.totals.messages, 2, "{id}");
+            assert_eq!(session.totals.cost, cost, "{id}");
+            assert_eq!(
+                session.totals.cost_provenance.as_ref().unwrap().kind,
+                kind,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn test_normalize_model_for_grouping() {
         assert_eq!(
             normalize_model_for_grouping("claude-opus-4-5-20251101"),

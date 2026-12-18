@@ -90,7 +90,9 @@ fn per_model_query(with_title: bool) -> String {
             SUM(smu.cache_write_tokens)  AS cache_write_tokens,
             SUM(smu.reasoning_tokens)    AS reasoning_tokens,
             SUM(COALESCE(NULLIF(smu.actual_cost_usd, 0), smu.estimated_cost_usd, 0)) AS cost_usd,
-            {title_expr} AS session_title
+            {title_expr} AS session_title,
+            MAX(COALESCE(smu.actual_cost_usd > 0, 0)) AS has_actual_cost,
+            MAX(COALESCE(COALESCE(smu.actual_cost_usd, 0) = 0 AND smu.estimated_cost_usd > 0, 0)) AS has_estimated_cost
         FROM session_model_usage smu
         JOIN sessions s ON s.id = smu.session_id
         WHERE smu.model IS NOT NULL
@@ -129,7 +131,9 @@ fn session_totals_query(with_title: bool) -> String {
             cache_write_tokens,
             reasoning_tokens,
             COALESCE(actual_cost_usd, estimated_cost_usd, 0) AS cost_usd,
-            {title_expr} AS session_title
+            {title_expr} AS session_title,
+            COALESCE(actual_cost_usd > 0, 0) AS has_actual_cost,
+            COALESCE(actual_cost_usd IS NULL AND estimated_cost_usd > 0, 0) AS has_estimated_cost
         FROM sessions
         WHERE model IS NOT NULL
           AND TRIM(model) != ''
@@ -169,6 +173,7 @@ struct HermesUsageRow {
     reasoning: i64,
     cost: f64,
     title: Option<String>,
+    cost_source: super::CostSource,
 }
 
 impl HermesUsageRow {
@@ -193,6 +198,12 @@ fn decode_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HermesUsageRow>
         reasoning: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
         cost: row.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
         title: row.get(11)?,
+        cost_source: match (row.get::<_, bool>(12)?, row.get::<_, bool>(13)?) {
+            (true, true) => super::CostSource::Mixed,
+            (true, false) => super::CostSource::ProviderReported,
+            (false, true) => super::CostSource::Estimated,
+            (false, false) => super::CostSource::Unknown,
+        },
     })
 }
 
@@ -656,6 +667,13 @@ fn message_from_parts(
         row.billing_provider.as_deref(),
         super::BillingIdentityOrigin::ExplicitRecord,
     );
+    if cost > 0.0 {
+        if row.cost_source == super::CostSource::ProviderReported {
+            msg.mark_provider_reported_cost();
+        } else {
+            msg.cost_source = row.cost_source;
+        }
+    }
     msg.message_count = row.message_count.max(0);
     msg.dedup_key = Some(dedup_key);
     if let Some(title) = row

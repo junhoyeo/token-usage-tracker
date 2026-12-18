@@ -93,6 +93,8 @@ pub enum CostSource {
     Unknown,
     ProviderReported,
     Estimated,
+    /// The message combines a recorded estimate and a provider-reported charge.
+    Mixed,
 }
 
 /// Log-declared billing channel. Never infer it from a model or attribution alias.

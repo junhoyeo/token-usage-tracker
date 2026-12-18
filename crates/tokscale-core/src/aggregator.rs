@@ -400,6 +400,11 @@ impl CostProvenanceAccumulator {
             crate::CostSource::Estimated => {
                 CostProvenance::estimated(estimate_source.unwrap_or(EstimateSource::Unknown))
             }
+            crate::CostSource::Mixed => {
+                self.add_provenance(&CostProvenance::provider_reported());
+                self.add_provenance(&CostProvenance::estimated(EstimateSource::Unknown));
+                return;
+            }
         };
         let sanitized_tokens = msg.tokens.clamped_non_negative();
         self.add_usage(sanitized_tokens.total(), msg.cost, &provenance);
