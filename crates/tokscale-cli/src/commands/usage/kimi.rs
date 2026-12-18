@@ -89,14 +89,35 @@ fn credentials_paths() -> Vec<std::path::PathBuf> {
     paths
 }
 
+fn non_empty(token: &Option<String>) -> bool {
+    token.as_deref().is_some_and(|t| !t.trim().is_empty())
+}
+
+impl Credentials {
+    /// `kimi logout` (and API-key-only setups) leave the file in place with
+    /// blank tokens. Those cannot authenticate or refresh, so treat them as
+    /// absent instead of sending an empty refresh token (HTTP 400).
+    fn is_usable(&self) -> bool {
+        non_empty(&self.access_token) || non_empty(&self.refresh_token)
+    }
+}
+
+fn load_credentials(path: &std::path::Path) -> Result<Option<Credentials>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(path)?;
+    let creds: Credentials = serde_json::from_str(&content)?;
+    Ok(creds.is_usable().then_some(creds))
+}
+
 fn read_credentials() -> Result<(Credentials, std::path::PathBuf)> {
     for path in credentials_paths() {
-        if path.exists() {
-            let content = std::fs::read_to_string(&path)?;
-            return Ok((serde_json::from_str(&content)?, path));
+        if let Some(creds) = load_credentials(&path)? {
+            return Ok((creds, path));
         }
     }
-    anyhow::bail!("No Kimi credentials found. Run 'kimi' to log in.")
+    anyhow::bail!("No Kimi credentials found. Run 'kimi login' to log in.")
 }
 
 fn save_credentials(
@@ -190,15 +211,17 @@ fn parse_quota_detail(label: &str, detail: &QuotaDetail) -> Option<UsageMetric> 
 }
 
 pub fn has_credentials() -> bool {
-    credentials_paths().iter().any(|p| p.exists())
+    // A malformed file still counts so its parse error surfaces in the UI.
+    credentials_paths()
+        .iter()
+        .any(|p| matches!(load_credentials(p), Ok(Some(_)) | Err(_)))
 }
 
 pub fn fetch() -> Result<UsageOutput> {
     let (creds, creds_path) = read_credentials()?;
-    let mut access_token = creds
-        .access_token
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("No Kimi access token."))?;
+    // A blank access token with a live refresh token still recovers through
+    // the NEEDS_AUTH refresh path below.
+    let mut access_token = creds.access_token.clone().unwrap_or_default();
     let mut stored_refresh_token = creds.refresh_token.clone();
     let expires_at = creds.expires_at;
 
@@ -403,6 +426,28 @@ mod tests {
     /// Only blank values are reinterpreted: a non-blank override is used
     /// verbatim, surrounding whitespace included, because a directory may
     /// legitimately carry it.
+    #[test]
+    fn blank_tokens_are_treated_as_logged_out() {
+        let dir = std::env::temp_dir().join(format!("tokscale-kimi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kimi-code.json");
+
+        std::fs::write(
+            &path,
+            r#"{"access_token":"","refresh_token":"","expires_at":0,"scope":"kimi-code","token_type":"","expires_in":0}"#,
+        )
+        .unwrap();
+        assert!(load_credentials(&path).unwrap().is_none());
+
+        std::fs::write(&path, r#"{"access_token":"","refresh_token":"rt"}"#).unwrap();
+        assert!(load_credentials(&path).unwrap().is_some());
+
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_credentials(&path).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     #[serial]
     fn credentials_path_honors_kimi_code_home_verbatim() {

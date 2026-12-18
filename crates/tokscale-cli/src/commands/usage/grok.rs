@@ -168,6 +168,11 @@ async fn fetch_billing_grpc(client: &reqwest::Client, token: &str) -> Result<Vec
     Ok(resp.bytes().await?.to_vec())
 }
 
+/// ACP methods that return plan usage, newest first. Unified Grok Build
+/// (2.x, Cursor-backed) exposes `_x.ai/account/usage`; older agents answered
+/// `x.ai/billing`, which unified builds reject as an unknown extension method.
+const AGENT_USAGE_METHODS: &[&str] = &["_x.ai/account/usage", "x.ai/billing"];
+
 fn fetch_agent_billing(timeout: Duration) -> Option<Value> {
     let mut child = Command::new("grok")
         .args(["agent", "--no-leader", "stdio"])
@@ -200,21 +205,32 @@ fn fetch_agent_billing(timeout: Duration) -> Option<Value> {
                 }
             }
         });
-        let billing = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "x.ai/billing",
-            "params": {}
-        });
         writeln!(stdin, "{}", serde_json::to_string(&initialize).ok()?).ok()?;
-        writeln!(stdin, "{}", serde_json::to_string(&billing).ok()?).ok()?;
+        for (offset, method) in AGENT_USAGE_METHODS.iter().enumerate() {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2 + offset as i64,
+                "method": method,
+                "params": {}
+            });
+            writeln!(stdin, "{}", serde_json::to_string(&request).ok()?).ok()?;
+        }
         stdin.flush().ok()?;
 
-        let response = wait_for_rpc_response(&rx, 2, timeout)?;
-        if response.get("error").is_some() {
-            return None;
-        }
-        response.get("result").cloned()
+        let expected: Vec<i64> = (0..AGENT_USAGE_METHODS.len())
+            .map(|offset| 2 + offset as i64)
+            .collect();
+        let responses = collect_rpc_responses(&rx, &expected, timeout);
+        expected.iter().find_map(|id| {
+            let response = responses.get(id)?;
+            if response.get("error").is_some() {
+                return None;
+            }
+            response
+                .get("result")
+                .filter(|result| !result.is_null())
+                .cloned()
+        })
     })();
 
     let _ = child.kill();
@@ -223,22 +239,32 @@ fn fetch_agent_billing(timeout: Duration) -> Option<Value> {
     result
 }
 
-fn wait_for_rpc_response(
+/// Reads JSON-RPC responses until every `expected` id has answered or the
+/// timeout lapses. Responses may arrive out of order, so none are discarded.
+fn collect_rpc_responses(
     rx: &mpsc::Receiver<String>,
-    expected_id: i64,
+    expected: &[i64],
     timeout: Duration,
-) -> Option<Value> {
+) -> std::collections::HashMap<i64, Value> {
     let deadline = Instant::now() + timeout;
-    loop {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let line = rx.recv_timeout(remaining).ok()?;
+    let mut responses = std::collections::HashMap::new();
+    while responses.len() < expected.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Ok(line) = rx.recv_timeout(remaining) else {
+            break;
+        };
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if value.get("id").and_then(Value::as_i64) == Some(expected_id) {
-            return Some(value);
+        if let Some(id) = value.get("id").and_then(Value::as_i64) {
+            if expected.contains(&id) {
+                responses.insert(id, value);
+            }
         }
     }
+    responses
 }
 
 fn title_words(raw: &str) -> String {
@@ -334,6 +360,39 @@ fn cycle_label(start: Option<&str>, end: Option<&str>) -> String {
     } else {
         "Credits".into()
     }
+}
+
+/// Parses the unified agent's `_x.ai/account/usage` result:
+/// `{"kind":"planUsage","plan":"Premium","period":"weekly","usedPercent":12.1,"resetsAtMs":...}`.
+/// The plan describes the active account, not a stored credential, so it is
+/// safe to report even when several credentials exist.
+fn parse_agent_plan_usage(value: &Value) -> Option<(Option<String>, UsageMetric)> {
+    if value.get("kind").and_then(Value::as_str) != Some("planUsage") {
+        return None;
+    }
+    let percent = number_at(value, &["usedPercent"])?;
+    let percent = percent.is_finite().then(|| percent.clamp(0.0, 100.0))?;
+    let label = value
+        .get("period")
+        .and_then(Value::as_str)
+        .filter(|period| !period.is_empty())
+        .map(title_words)
+        .unwrap_or_else(|| "Credits".into());
+    let resets_at =
+        number_at(value, &["resetsAtMs"]).and_then(|ms| epoch_to_rfc3339((ms / 1000.0) as i64));
+    let plan = string_at(value, &["plan"])
+        .filter(|plan| !plan.is_empty())
+        .map(|plan| normalize_subscription_tier(&plan));
+    Some((
+        plan,
+        UsageMetric {
+            label,
+            used_percent: percent,
+            remaining_percent: 100.0 - percent,
+            remaining_label: None,
+            resets_at,
+        },
+    ))
 }
 
 fn parse_billing_json_metric(value: &Value) -> Option<UsageMetric> {
@@ -918,18 +977,26 @@ pub fn fetch() -> Result<UsageOutput> {
     // GROK_CLI_CHAT_PROXY_BASE_URL. Its response is safe to use for every
     // credential set. With multiple stored accounts, omit identity metadata
     // rather than attributing the active agent response to a guessed account.
-    if let Some(billing) = fetch_agent_billing(Duration::from_secs(4)) {
+    // Unified agents spawn a daemon and query the account server; ~4s is
+    // typical, so leave headroom rather than racing the first response.
+    if let Some(billing) = fetch_agent_billing(Duration::from_secs(10)) {
         let mut metrics = Vec::new();
-        if let Some(metric) = parse_billing_json_metric(&billing) {
+        let mut agent_plan = None;
+        if let Some((plan, metric)) = parse_agent_plan_usage(&billing) {
+            agent_plan = plan;
+            metrics.push(metric);
+        } else if let Some(metric) = parse_billing_json_metric(&billing) {
             metrics.push(metric);
         }
         collect_task_usage_metrics(&billing, &mut metrics);
         if !metrics.is_empty() {
             let single_credential = credentials.len() == 1;
             return Ok(usage_output(
-                single_credential
-                    .then(|| plan_only.as_ref().and_then(|output| output.plan.clone()))
-                    .flatten(),
+                agent_plan.or_else(|| {
+                    single_credential
+                        .then(|| plan_only.as_ref().and_then(|output| output.plan.clone()))
+                        .flatten()
+                }),
                 single_credential
                     .then(|| {
                         plan_only
@@ -1126,6 +1193,48 @@ mod tests {
         push_varint(1 << 3, &mut out);
         push_varint(seconds, &mut out);
         out
+    }
+
+    #[test]
+    fn parses_unified_agent_plan_usage() {
+        let value = serde_json::json!({
+            "kind": "planUsage",
+            "plan": "Premium",
+            "period": "weekly",
+            "usedPercent": 12.5,
+            "resetsAtMs": 1_798_028_043_209_i64,
+            "onDemand": { "mode": "unlimited", "usedCents": 0 },
+            "partialFailure": null
+        });
+        let (plan, metric) = parse_agent_plan_usage(&value).expect("plan usage");
+        assert_eq!(plan.as_deref(), Some("Premium"));
+        assert_eq!(metric.label, "Weekly");
+        assert_eq!(metric.used_percent, 12.5);
+        assert_eq!(metric.remaining_percent, 87.5);
+        assert_eq!(
+            metric.resets_at.as_deref(),
+            Some("2026-12-23T12:14:03+00:00")
+        );
+
+        let other = serde_json::json!({ "kind": "other", "usedPercent": 5.0 });
+        assert!(parse_agent_plan_usage(&other).is_none());
+    }
+
+    #[test]
+    fn collects_out_of_order_rpc_responses() {
+        let (tx, rx) = mpsc::channel();
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"_x.ai/settings/update","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"ok":true}}"#,
+            "not json",
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601}}"#,
+        ] {
+            tx.send(line.to_string()).unwrap();
+        }
+        let responses = collect_rpc_responses(&rx, &[2, 3], Duration::from_secs(1));
+        assert_eq!(responses.len(), 2);
+        assert!(responses[&2].get("error").is_some());
+        assert_eq!(responses[&3]["result"]["ok"], true);
     }
 
     #[test]
