@@ -749,6 +749,38 @@ mod tests {
     }
 
     #[test]
+    fn short_stats_panels_keep_the_percent_sign_at_narrow_widths() {
+        use crate::tui::{
+            app::{App, Tab, TuiConfig},
+            i18n::TuiLanguage,
+            ui,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+        let data = UsageData {
+            daily: vec![sample_day(1, &[("pi", "gpt", 0, 100, false)])],
+            stats_window: test_window(),
+            ..Default::default()
+        };
+        let mut app = App::new_with_cached_data(TuiConfig::default(), Some(data)).unwrap();
+        app.current_tab = Tab::Stats;
+        app.settings.tui_language = TuiLanguage::En;
+        app.stats.selection.borrow_mut().metric = GraphMetric::CacheHitRate;
+        for (width, expected) in [(22, "Cache% 100.00%"), (9, "100.00%"), (6, "100%")] {
+            app.handle_resize(width, 24);
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(rendered.contains(expected), "{width}: {rendered}");
+        }
+    }
+
+    #[test]
     fn mouse_pickers_filter_the_rendered_day_detail() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         use ratatui::{backend::TestBackend, layout::Rect, Terminal};

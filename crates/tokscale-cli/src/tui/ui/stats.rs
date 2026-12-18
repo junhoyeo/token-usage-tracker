@@ -511,29 +511,31 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
         |hour| format!("{hour:02}:00"),
     );
 
-    let col1_width = if is_narrow { 36u16 } else { 60u16 };
+    let col1_width = inner.width.min(if is_narrow { 36 } else { 60 });
     let col2_x = inner.x + col1_width;
     let y_max = inner.y + inner.height;
 
     let mut y = inner.y;
 
-    let cache_rate = || {
-        Line::from(vec![
-            Span::styled(
-                tr(lang, MessageKey::StatsCacheHitRate),
-                Style::default().fg(app.theme.muted),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                CacheMetric::HitRate.format(&scope.tokens, app.glyphs),
-                app.theme.count_style(),
-            ),
-        ])
+    let cache_rate = |width: u16| {
+        let width = usize::from(width);
+        let metric = CacheMetric::HitRate;
+        let value = metric.format_for_width(&scope.tokens, app.glyphs, width);
+        let label = [tr(lang, MessageKey::StatsCacheHitRate), metric.label(lang)]
+            .into_iter()
+            .find(|label| display_width(label) + 1 + display_width(&value) <= width);
+        let mut spans = Vec::new();
+        if let Some(label) = label {
+            spans.push(Span::styled(label, Style::default().fg(app.theme.muted)));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(value, app.theme.count_style()));
+        Line::from(spans)
     };
     // The normal cache row is fifth. Keep the selected metric visible in short panels.
     let row1 =
         if inner.height < 5 && app.stats.selection.borrow().metric == GraphMetric::CacheHitRate {
-            cache_rate()
+            cache_rate(col1_width)
         } else {
             let row1_label = if is_narrow {
                 tr(lang, MessageKey::StatsFavoriteModelShort)
@@ -691,7 +693,7 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
         return;
     }
     frame.render_widget(
-        Paragraph::new(cache_rate()),
+        Paragraph::new(cache_rate(inner.width)),
         Rect::new(inner.x, y, inner.width, 1),
     );
 
