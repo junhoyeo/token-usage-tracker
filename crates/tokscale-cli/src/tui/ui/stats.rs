@@ -517,23 +517,42 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
 
     let mut y = inner.y;
 
-    let row1_label = if is_narrow {
-        tr(lang, MessageKey::StatsFavoriteModelShort)
-    } else {
-        tr(lang, MessageKey::StatsFavoriteModel)
-    };
-    let row1 = Line::from(vec![
-        Span::styled(row1_label, Style::default().fg(app.theme.muted)),
-        Span::raw(" "),
-        Span::styled(
-            truncate_model_name(
-                favorite_model_name,
-                if is_narrow { 15 } else { 30 },
-                app.glyphs.ellipsis,
+    let cache_rate = || {
+        Line::from(vec![
+            Span::styled(
+                tr(lang, MessageKey::StatsCacheHitRate),
+                Style::default().fg(app.theme.muted),
             ),
-            Style::default().fg(model_color),
-        ),
-    ]);
+            Span::raw(" "),
+            Span::styled(
+                CacheMetric::HitRate.format(&scope.tokens, app.glyphs),
+                app.theme.count_style(),
+            ),
+        ])
+    };
+    // The normal cache row is fifth. Keep the selected metric visible in short panels.
+    let row1 =
+        if inner.height < 5 && app.stats.selection.borrow().metric == GraphMetric::CacheHitRate {
+            cache_rate()
+        } else {
+            let row1_label = if is_narrow {
+                tr(lang, MessageKey::StatsFavoriteModelShort)
+            } else {
+                tr(lang, MessageKey::StatsFavoriteModel)
+            };
+            Line::from(vec![
+                Span::styled(row1_label, Style::default().fg(app.theme.muted)),
+                Span::raw(" "),
+                Span::styled(
+                    truncate_model_name(
+                        favorite_model_name,
+                        if is_narrow { 15 } else { 30 },
+                        app.glyphs.ellipsis,
+                    ),
+                    Style::default().fg(model_color),
+                ),
+            ])
+        };
     frame.render_widget(Paragraph::new(row1), Rect::new(inner.x, y, col1_width, 1));
 
     let tokens_label = if is_narrow {
@@ -671,19 +690,8 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
     if y >= y_max {
         return;
     }
-    let cache_rate = Line::from(vec![
-        Span::styled(
-            tr(lang, MessageKey::StatsCacheHitRate),
-            Style::default().fg(app.theme.muted),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            CacheMetric::HitRate.format(&scope.tokens, app.glyphs),
-            app.theme.count_style(),
-        ),
-    ]);
     frame.render_widget(
-        Paragraph::new(cache_rate),
+        Paragraph::new(cache_rate()),
         Rect::new(inner.x, y, inner.width, 1),
     );
 

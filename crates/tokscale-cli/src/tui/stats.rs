@@ -736,6 +736,12 @@ mod tests {
             .unwrap();
         assert!(controls.contains("Cache hit rate"));
         assert!(!controls.contains('%'));
+        assert!(
+            lines
+                .iter()
+                .any(|row| row.contains("Cache hit rate 95.00%")),
+            "{lines:#?}"
+        );
         assert!(lines
             .iter()
             .any(|row| row.contains("100 tokens") && row.contains("$100.00")));
