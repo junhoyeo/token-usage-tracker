@@ -401,7 +401,7 @@ pub struct Settings {
     pub cache_metric: CacheMetric,
     #[serde(
         default,
-        deserialize_with = "deserialize_or_default",
+        deserialize_with = "deserialize_tui_sort",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub(crate) tui_sort: BTreeMap<Tab, (SortField, SortDirection)>,
@@ -438,6 +438,24 @@ where
     Ok(value
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default())
+}
+
+/// Ignore malformed entries without resetting other tabs on the next save.
+fn deserialize_tui_sort<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<Tab, (SortField, SortDirection)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: BTreeMap<String, serde_json::Value> = deserialize_or_default(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let tab = serde_json::from_value(serde_json::Value::String(name)).ok()?;
+            let sort = serde_json::from_value(value).ok()?;
+            Some((tab, sort))
+        })
+        .collect())
 }
 
 /// Lossy deserializer for `tuiLanguage`: unrecognized language codes, hand-edited
