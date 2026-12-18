@@ -666,6 +666,10 @@ impl App {
 
     pub fn set_background_loading(&mut self, loading: bool) {
         self.background_loading = loading;
+        if self.waiting_for_first_report() {
+            // A new attempt supersedes the previous cold-load error.
+            self.data.error = None;
+        }
         // Don't set data.loading - let cached data remain visible during background refresh
     }
 
