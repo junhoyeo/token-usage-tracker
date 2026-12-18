@@ -10,6 +10,8 @@ use anyhow::Result;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokscale_core::ClientId;
+use unicode_normalization::UnicodeNormalization;
 
 use super::helpers::{capitalize, KeychainLookup};
 use super::{UsageFetchReport, UsageFreshness, UsageMetric, UsageOutput};
@@ -278,8 +280,10 @@ fn clear_cooldown() {
     in_memory_cooldowns().lock().unwrap().clear();
 }
 
-// `~/.claude/.credentials.json` and the macOS Keychain item
-// `Claude Code-credentials` belong to Claude Code. This module is a quota
+// Claude Code's `.credentials.json` (in its config directory: `~/.claude`, or
+// `CLAUDE_CONFIG_DIR` when set) and its macOS Keychain item
+// (`Claude Code-credentials`, suffixed per config directory -- see
+// `keychain_service`) belong to Claude Code. This module is a quota
 // viewer: it reads them and never writes them. Tokscale used to exchange Claude
 // Code's refresh token on 401/403 and write the result back, but the write
 // reconstructed the document from the few fields below, dropping every field
@@ -289,7 +293,7 @@ fn clear_cooldown() {
 // usage instead.
 //
 // On macOS, Claude Code keeps the durable login in Keychain and may leave a
-// stale `~/.claude/.credentials.json` behind. Prefer a usable Keychain login:
+// stale `.credentials.json` behind. Prefer a usable Keychain login:
 // `expiresAt` describes token lifetime, not when the account last logged in.
 
 #[derive(Debug, Clone, Deserialize)]
@@ -401,20 +405,64 @@ struct ScopedLimit {
     metric: UsageMetric,
 }
 
-fn credentials_path() -> std::path::PathBuf {
-    let home = crate::paths::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    home.join(".claude").join(".credentials.json")
+/// The variable Claude Code reads its config directory from. Session discovery
+/// resolves the same variable through `ClientId::Claude`'s path root.
+const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+
+const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+
+/// `CLAUDE_CONFIG_DIR` exactly as set, or `None` when unset. A blank value
+/// counts as unset, as it does for session discovery, so usage and sessions
+/// always resolve the same config directory.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn config_dir_override() -> Option<String> {
+    std::env::var(CONFIG_DIR_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// The Keychain item Claude Code stores its login under for `config_dir`.
+///
+/// Claude Code keys the item by config directory: with `CLAUDE_CONFIG_DIR`
+/// set, the service is `Claude Code-credentials-` followed by the first 8 hex
+/// digits of the SHA-256 of the NFC-normalized value. The value is hashed as
+/// given -- no `~` expansion, no trailing-slash trimming -- so it must not be
+/// resolved first. There is deliberately no fallback to the bare item when a
+/// config dir is set: that item holds the default config dir's account, and
+/// reading it would report another account's quota as this one's.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn keychain_service(config_dir: Option<&str>) -> String {
+    match config_dir {
+        None => KEYCHAIN_SERVICE.to_string(),
+        Some(dir) => {
+            let normalized: String = dir.nfc().collect();
+            let digest = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+            format!("{KEYCHAIN_SERVICE}-{}", &digest[..8])
+        }
+    }
+}
+
+fn credentials_path() -> PathBuf {
+    let home = crate::paths::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    // Resolve the config dir the way session discovery does, so the usage
+    // view reports the account whose sessions are being counted.
+    let config_dir = ClientId::Claude
+        .data()
+        .root
+        .resolve(&home.to_string_lossy());
+    PathBuf::from(config_dir).join(".credentials.json")
 }
 
 fn read_keychain() -> KeychainLookup {
     #[cfg(target_os = "macos")]
     {
-        super::helpers::keychain_lookup("Claude Code-credentials")
+        super::helpers::keychain_lookup(&keychain_service(config_dir_override().as_deref()))
     }
     #[cfg(not(target_os = "macos"))]
     {
         // Claude Code stores OAuth credentials in Keychain on macOS only;
-        // Linux and Windows persist them to `~/.claude/.credentials.json`.
+        // Linux and Windows persist them to `.credentials.json` in the
+        // config directory.
         KeychainLookup::Missing
     }
 }
@@ -485,7 +533,7 @@ fn expiry_ms(creds: &Credentials) -> Option<i64> {
 /// Choose between the on-disk and Keychain copies of Claude Code's login.
 ///
 /// Claude Code's durable store on macOS is Keychain. A leftover
-/// `~/.claude/.credentials.json` must not win just because its token lives
+/// `.credentials.json` must not win just because its token lives
 /// longer, since it may belong to a previous account. Only a known expired
 /// Keychain token allows a usable file credential to take precedence.
 fn select_claude_credentials(
@@ -1710,14 +1758,19 @@ mod tests {
         );
     }
 
+    /// Points `HOME` at a scratch directory and clears `CLAUDE_CONFIG_DIR`,
+    /// so the credential file under test is `<scratch>/.claude/.credentials.json`
+    /// even on a developer machine that exports a Claude config dir.
     struct HomeGuard {
         previous: Option<std::ffi::OsString>,
+        _config_dir: EnvVarGuard,
         dir: std::path::PathBuf,
     }
 
     impl HomeGuard {
         fn new(name: &str) -> Self {
             let previous = std::env::var_os("HOME");
+            let config_dir = EnvVarGuard::remove(CONFIG_DIR_ENV);
             let dir = std::env::temp_dir().join(format!(
                 "tokscale-claude-{name}-{}-{:?}",
                 std::process::id(),
@@ -1728,7 +1781,11 @@ mod tests {
             unsafe {
                 std::env::set_var("HOME", &dir);
             }
-            Self { previous, dir }
+            Self {
+                previous,
+                _config_dir: config_dir,
+                dir,
+            }
         }
 
         fn credentials(&self) -> std::path::PathBuf {
@@ -1750,6 +1807,145 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn config_dir_env_is_the_variable_session_discovery_reads() {
+        match &ClientId::Claude.data().root {
+            tokscale_core::PathRoot::EnvVar { var, .. } => assert_eq!(*var, CONFIG_DIR_ENV),
+            other => panic!("Claude sessions no longer resolve from an env var: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keychain_service_without_config_dir_is_the_bare_item() {
+        assert_eq!(keychain_service(None), "Claude Code-credentials");
+    }
+
+    // The expected digests below were computed outside this module (Python
+    // `hashlib.sha256` over the NFC-normalized value), not by
+    // `keychain_service` itself.
+
+    #[test]
+    fn keychain_service_suffixes_the_config_dir_digest() {
+        assert_eq!(
+            keychain_service(Some("/tmp/claude-config")),
+            "Claude Code-credentials-19aa18c8"
+        );
+    }
+
+    /// Claude Code hashes the value as given: with a trailing slash it is a
+    /// different string, and so a different Keychain item.
+    #[test]
+    fn keychain_service_hashes_the_value_unresolved() {
+        assert_eq!(
+            keychain_service(Some("/tmp/claude-config/")),
+            "Claude Code-credentials-7fda5015"
+        );
+    }
+
+    /// A macOS path can arrive decomposed (NFD). Claude Code normalizes to NFC
+    /// before hashing, so both spellings must name the same item.
+    #[test]
+    fn keychain_service_normalizes_to_nfc() {
+        let composed = keychain_service(Some("/tmp/caf\u{e9}"));
+        let decomposed = keychain_service(Some("/tmp/cafe\u{301}"));
+        assert_eq!(composed, "Claude Code-credentials-0873cca0");
+        assert_eq!(decomposed, composed);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn blank_config_dir_counts_as_unset() {
+        let _config_dir = EnvVarGuard::set(CONFIG_DIR_ENV, "   ");
+        assert_eq!(config_dir_override(), None);
+        assert_eq!(
+            keychain_service(config_dir_override().as_deref()),
+            "Claude Code-credentials"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_dir_override_keeps_the_value_as_set() {
+        let _config_dir = EnvVarGuard::set(CONFIG_DIR_ENV, "/tmp/claude-config/");
+        assert_eq!(
+            config_dir_override().as_deref(),
+            Some("/tmp/claude-config/")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn credentials_file_defaults_to_the_home_claude_dir() {
+        let home = HomeGuard::new("default-dir");
+        assert_eq!(credentials_path(), home.credentials());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn credentials_file_follows_claude_config_dir() {
+        let home = HomeGuard::new("config-dir");
+        let config_dir = home.dir.join("work-profile");
+        std::fs::create_dir_all(&config_dir).expect("create config dir");
+        std::fs::write(config_dir.join(".credentials.json"), FIXTURE)
+            .expect("write config dir credentials");
+        let _config_dir = EnvVarGuard::set(CONFIG_DIR_ENV, &config_dir);
+
+        assert_eq!(credentials_path(), config_dir.join(".credentials.json"));
+        let creds = file_only_credentials().expect("credentials under CLAUDE_CONFIG_DIR");
+        assert_eq!(access_token(&creds), Some("stale-access-token"));
+    }
+
+    /// With a config dir set, `~/.claude` holds a different account's login.
+    /// It must not stand in for the config dir's missing one.
+    #[test]
+    #[serial_test::serial]
+    fn config_dir_without_credentials_does_not_fall_back_to_the_home_claude_dir() {
+        let home = HomeGuard::new("config-dir-empty");
+        home.write_fixture();
+        let config_dir = home.dir.join("work-profile");
+        std::fs::create_dir_all(&config_dir).expect("create config dir");
+        let _config_dir = EnvVarGuard::set(CONFIG_DIR_ENV, &config_dir);
+
+        assert!(
+            file_only_credentials().is_err(),
+            "read the default config dir's login for CLAUDE_CONFIG_DIR"
+        );
     }
 
     /// Stands in for a Keychain-sourced credential: the same document, with
