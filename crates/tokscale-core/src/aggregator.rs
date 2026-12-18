@@ -401,7 +401,7 @@ impl CostProvenanceAccumulator {
                 CostProvenance::estimated(estimate_source.unwrap_or(EstimateSource::Unknown))
             }
         };
-        let sanitized_tokens = msg.tokens.clamped_non_negative();
+        let sanitized_tokens = contribution_tokens(msg);
         self.add_usage(sanitized_tokens.total(), msg.cost, &provenance);
     }
 
@@ -533,13 +533,24 @@ impl Default for DayAccumulator {
     }
 }
 
+fn contribution_tokens(msg: &UnifiedMessage) -> TokenBreakdown {
+    let mut tokens = msg.tokens.clamped_non_negative();
+    if msg.client == "codebuddy" && msg.tokens.input < 0 {
+        // CodeBuddy can subtract more cache hits than it reports as prompt
+        // input. Keep the reported prompt total when making both buckets
+        // nonnegative for the contribution payload.
+        tokens.cache_read = tokens.cache_read.saturating_add(msg.tokens.input).max(0);
+    }
+    tokens
+}
+
 impl DayAccumulator {
     fn add_message_with_estimate_source(
         &mut self,
         msg: &UnifiedMessage,
         estimate_source: Option<EstimateSource>,
     ) {
-        let sanitized_tokens = msg.tokens.clamped_non_negative();
+        let sanitized_tokens = contribution_tokens(msg);
         let total_tokens = sanitized_tokens.total();
 
         self.totals.tokens = self.totals.tokens.saturating_add(total_tokens);
@@ -732,7 +743,7 @@ impl Default for SessionAccumulator {
 
 impl SessionAccumulator {
     fn add_message(&mut self, msg: &UnifiedMessage) {
-        let sanitized_tokens = msg.tokens.clamped_non_negative();
+        let sanitized_tokens = contribution_tokens(msg);
         let total_tokens = sanitized_tokens.total();
 
         self.totals.tokens = self.totals.tokens.saturating_add(total_tokens);
@@ -1088,6 +1099,32 @@ mod tests {
         assert_eq!(result[0].token_breakdown.cache_read, 50);
         assert_eq!(result[0].token_breakdown.cache_write, 40);
         assert_eq!(result[0].token_breakdown.reasoning, 10);
+    }
+
+    #[test]
+    fn test_codebuddy_signed_input_preserves_graph_totals() {
+        let mut signed = mock_unified_message("2026-01-02", 0, 0.0, "glm-4.7", "codebuddy");
+        signed.tokens.input = -1;
+        signed.tokens.cache_read = 4;
+        signed.tokens.output = 2;
+        let mut ordinary = signed.clone();
+        ordinary.tokens.input = 7;
+        ordinary.tokens.cache_read = 3;
+
+        for (messages, total, input, cache_read) in [
+            (vec![signed.clone()], 5, 0, 3),
+            (vec![signed, ordinary], 17, 7, 6),
+        ] {
+            let days = aggregate_by_date_v2(messages.clone());
+            let sessions = aggregate_by_session_v2(messages);
+            assert_eq!(days[0].totals.tokens, total);
+            assert_eq!(sessions[0].totals.tokens, total);
+            assert_eq!(days[0].token_breakdown.input, input);
+            assert_eq!(days[0].token_breakdown.cache_read, cache_read);
+            assert_eq!(days[0].clients[0].tokens, days[0].token_breakdown);
+            assert_eq!(sessions[0].token_breakdown, days[0].token_breakdown);
+            assert_eq!(sessions[0].clients[0].tokens, days[0].token_breakdown);
+        }
     }
 
     #[test]
