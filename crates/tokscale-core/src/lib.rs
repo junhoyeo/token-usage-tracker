@@ -14374,12 +14374,9 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let messages = super::parse_hermes_sqlite_with_pricing(
-            &db_path,
-            None,
-            &crate::bucket_tz::BucketTimezone::from_scanner_settings(&Default::default()),
-        );
-        let sessions = crate::aggregator::aggregate_by_session_v2(messages);
+        let timezone = crate::bucket_tz::BucketTimezone::Local;
+        let messages = super::parse_hermes_sqlite_with_pricing(&db_path, None, &timezone);
+        let sessions = crate::aggregator::aggregate_by_session_v2(messages.clone());
         for (id, kind, cost, tokens) in [
             (
                 "modern-actual",
@@ -14398,6 +14395,27 @@ mod tests {
             ("legacy-estimate", CostProvenanceKind::Estimated, 0.75, 125),
             ("legacy-zero", CostProvenanceKind::Unknown, 0.0, 125),
         ] {
+            let graph = build_graph_from_messages(
+                messages
+                    .iter()
+                    .filter(|message| message.session_id.as_str() == id)
+                    .cloned()
+                    .collect(),
+                None,
+                GraphPricingRequirement::Lenient,
+                std::time::Instant::now(),
+                &timezone,
+            )
+            .unwrap();
+            assert_eq!(graph.summary.total_tokens, tokens, "{id}");
+            assert_eq!(graph.summary.total_cost, cost, "{id}");
+            assert_eq!(graph.summary.cost_provenance().kind, kind, "{id}");
+            assert_eq!(graph.contributions.len(), 1, "{id}");
+            let day = &graph.contributions[0];
+            assert_eq!(day.totals.cost_provenance().kind, kind, "{id}");
+            assert_eq!(day.clients.len(), 1, "{id}");
+            assert_eq!(day.clients[0].cost_provenance().kind, kind, "{id}");
+
             let session = sessions
                 .iter()
                 .find(|session| session.session_id == id)
