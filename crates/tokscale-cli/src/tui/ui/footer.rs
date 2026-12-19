@@ -155,11 +155,21 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Total tokens
     let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
-    let (total_tokens, total_cost) = stats
-        .as_ref()
-        .map_or((app.data.total_tokens, app.data.total_cost), |scope| {
-            (scope.tokens.total(), scope.cost)
+    let project_scope = (app.current_tab == Tab::Projects && app.is_project_search_filtered())
+        .then(|| {
+            app.get_filtered_projects()
+                .into_iter()
+                .fold((0u64, 0.0f64), |(tokens, cost), (_, project)| {
+                    (tokens + project.tokens.total(), cost + project.cost)
+                })
         });
+    let (total_tokens, total_cost) = if let Some(scope) = stats.as_ref() {
+        (scope.tokens.total(), scope.cost)
+    } else if let Some(totals) = project_scope {
+        totals
+    } else {
+        (app.data.total_tokens, app.data.total_cost)
+    };
     right_spans.push(Span::styled(
         format_tokens(total_tokens),
         app.theme.count_style(),
@@ -195,7 +205,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
 
-    if stats.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
+    if stats.is_none() && project_scope.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
         let annotation = Span::styled(
             format!(
                 " ({} {})",
@@ -243,6 +253,12 @@ fn current_count_label(app: &App) -> String {
         ),
         Tab::Monthly => format_count(lang, app.data.monthly.len(), MessageKey::CountMonths),
         Tab::Sessions => format_count(lang, app.active_sessions().len(), MessageKey::CountSessions),
+        Tab::Projects if app.is_project_search_filtered() => format!(
+            " ({}/{} {})",
+            app.get_filtered_projects().len(),
+            app.data.projects.len(),
+            tr(lang, MessageKey::CountProjects)
+        ),
         Tab::Projects => format_count(lang, app.data.projects.len(), MessageKey::CountProjects),
         Tab::Stats | Tab::Usage => String::new(),
     }
@@ -364,6 +380,13 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 "v"
             };
             spans.push(Span::styled(keys, hint_style));
+        }
+        if app.current_tab == Tab::Projects {
+            spans.push(Span::styled(
+                app.glyphs.compact_separator,
+                Style::default().fg(app.theme.muted),
+            ));
+            spans.push(Span::styled("/", hint_style));
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -503,6 +526,13 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(app.theme.muted),
                 ));
             }
+        }
+        if app.current_tab == Tab::Projects {
+            spans.push(Span::styled(tr(lang, MessageKey::HelpSearch), hint_style));
+            spans.push(Span::styled(
+                separator,
+                Style::default().fg(app.theme.muted),
+            ));
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -1211,5 +1241,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn make_project(label: &str, input: u64, cost: f64) -> crate::tui::data::ProjectUsage {
+        crate::tui::data::ProjectUsage {
+            group_key: label.to_string(),
+            workspace_key: Some(label.to_string()),
+            label: label.to_string(),
+            path: None,
+            clients: vec!["opencode".to_string()],
+            models: Vec::new(),
+            tokens: crate::tui::data::TokenBreakdown {
+                input,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                cache_hit_rate_incomplete: false,
+            },
+            cost,
+            message_count: 1,
+            session_count: 1,
+            first_active_ms: 1_000,
+            last_active_ms: 2_000,
+        }
+    }
+
+    fn render_footer_text(app: &mut App, width: u16) -> String {
+        app.terminal_width = width;
+        let backend = ratatui::backend::TestBackend::new(width, 5);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, frame.area()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn footer_projects_filtered_shows_subtotal_and_ratio_count() {
+        let mut app = make_app_on(Tab::Projects);
+        app.data.projects = vec![
+            make_project("alpha-threejs", 100, 1.50),
+            make_project("beta-other", 900, 9.00),
+            make_project("gamma-threejs", 200, 2.50),
+        ];
+        app.data.total_tokens = 1_200;
+        app.data.total_cost = 13.00;
+        app.data.undated_tokens = 50;
+        app.project_search_query = "threejs".to_string();
+
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("300"));
+        assert!(text.contains("$4.00"));
+        assert!(text.contains("(2/3 projects)"));
+        assert!(!text.contains("undated"));
+    }
+
+    #[test]
+    fn footer_projects_zero_matches_shows_zero_subtotal() {
+        let mut app = make_app_on(Tab::Projects);
+        app.data.projects = vec![
+            make_project("alpha", 100, 1.50),
+            make_project("beta", 200, 2.50),
+            make_project("gamma", 300, 3.50),
+        ];
+        app.data.total_tokens = 600;
+        app.data.total_cost = 7.50;
+        app.project_search_query = "zzzz".to_string();
+
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("0 tokens"));
+        assert!(text.contains("$0.00"));
+        assert!(text.contains("(0/3 projects)"));
+    }
+
+    #[test]
+    fn footer_projects_help_row_shows_search_hint() {
+        let mut app = make_app_on(Tab::Projects);
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("[/:search]"));
     }
 }
