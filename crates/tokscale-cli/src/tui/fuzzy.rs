@@ -1,0 +1,59 @@
+/// Returns true if every whitespace-separated token in `query` is a case-insensitive
+/// ordered subsequence of at least one string in `fields`.
+pub(crate) fn fuzzy_match_fields(query: &str, fields: &[&str]) -> bool {
+    let mut tokens = query.split_whitespace().peekable();
+    if tokens.peek().is_none() {
+        return true;
+    }
+
+    let fields_lower: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
+    tokens.all(|token| {
+        let token_lower = token.to_lowercase();
+        fields_lower
+            .iter()
+            .any(|haystack| is_subsequence(&token_lower, haystack))
+    })
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut hay_chars = haystack.chars();
+    for needle_ch in needle.chars() {
+        if !hay_chars.any(|hay_ch| hay_ch == needle_ch) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_whitespace_query_matches_everything() {
+        assert!(fuzzy_match_fields("", &["tokscale"]));
+        assert!(fuzzy_match_fields("   \t ", &["tokscale"]));
+    }
+
+    #[test]
+    fn case_insensitive_ordered_subsequence_matches() {
+        assert!(fuzzy_match_fields("thjs", &["threejs"]));
+        assert!(fuzzy_match_fields("THJS", &["petrol-img2threejs"]));
+        assert!(!fuzzy_match_fields("sjht", &["threejs"]));
+    }
+
+    #[test]
+    fn multi_token_and_is_order_independent_and_spans_fields() {
+        let fields = ["threejs", "/Users/shyin/Desktop/threejs"];
+        assert!(fuzzy_match_fields("threejs desktop", &fields));
+        assert!(fuzzy_match_fields("dsk thjs", &fields));
+        assert!(!fuzzy_match_fields("desktop missing", &fields));
+    }
+
+    #[test]
+    fn unicode_and_cjk_subsequence_matches() {
+        assert!(fuzzy_match_fields("專案測試", &["我的專案-自動化測試"]));
+        assert!(fuzzy_match_fields("прк", &["Проект"]));
+        assert!(!fuzzy_match_fields("測試專案", &["我的專案-自動化測試"]));
+    }
+}

@@ -7,6 +7,7 @@ pub mod config;
 pub mod data;
 mod event;
 mod export;
+pub(crate) mod fuzzy;
 pub(crate) mod glyph_probe;
 pub mod i18n;
 mod keymap;
