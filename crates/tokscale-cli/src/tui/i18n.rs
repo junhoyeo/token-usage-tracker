@@ -546,6 +546,22 @@ pub fn format_count(lang: TuiLanguage, n: usize, key: MessageKey) -> String {
     }
 }
 
+pub fn format_filtered_count(
+    lang: TuiLanguage,
+    filtered: usize,
+    total: usize,
+    key: MessageKey,
+) -> String {
+    match lang {
+        TuiLanguage::Ko | TuiLanguage::Ja | TuiLanguage::ZhCn => {
+            format!(" ({}/{}{})", filtered, total, tr(lang, key))
+        }
+        TuiLanguage::En | TuiLanguage::Fr => {
+            format!(" ({}/{} {})", filtered, total, tr(lang, key))
+        }
+    }
+}
+
 const fn tr_en(key: MessageKey) -> &'static str {
     match key {
         MessageKey::TabOverview => "Overview",

@@ -4,8 +4,8 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use super::widgets::{
     display_width, fit_workspace_label_to_width_with_marker, format_cost, format_tokens,
-    get_compact_client_display_name, prefix_to_width, truncate_text, truncate_to_width,
-    viewport_scrollbar_state,
+    get_compact_client_display_name, prefix_to_width, suffix_to_width, truncate_text,
+    truncate_to_width, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::data::{ProjectUsage, SessionModel};
@@ -576,19 +576,7 @@ fn tail_fit_to_width(text: &str, max_width: usize, ellipsis: &str) -> String {
     }
 
     let budget = max_width - ellipsis_width;
-    let mut kept_rev = Vec::new();
-    let mut used = 0usize;
-    for ch in text.chars().rev() {
-        let mut buf = [0u8; 4];
-        let ch_width = display_width(ch.encode_utf8(&mut buf));
-        if used + ch_width > budget {
-            break;
-        }
-        used += ch_width;
-        kept_rev.push(ch);
-    }
-    let suffix: String = kept_rev.into_iter().rev().collect();
-    format!("{ellipsis}{suffix}")
+    format!("{ellipsis}{}", suffix_to_width(text, budget))
 }
 
 /// Build a table cell for the Models column with each model name colored by the
@@ -1201,10 +1189,18 @@ mod tests {
         assert!(!body.contains("beta"));
 
         let row_lines: Vec<&str> = body.lines().skip(3).collect();
-        let combined_rows = row_lines.join("\n");
-        assert!(combined_rows.contains("1 "));
-        assert!(combined_rows.contains("3 "));
-        assert!(!row_lines.iter().any(|l| l.trim_start().starts_with("│ 2 ")));
+        let ranks: Vec<&str> = row_lines
+            .iter()
+            .filter(|l| l.contains("threejs"))
+            .filter_map(|l| {
+                let trimmed = l.trim_start();
+                trimmed
+                    .strip_prefix('│')
+                    .or_else(|| trimmed.strip_prefix('|'))
+                    .and_then(|rest| rest.split_whitespace().next())
+            })
+            .collect();
+        assert_eq!(ranks, vec!["1", "3"]);
     }
 
     #[test]
@@ -1240,5 +1236,10 @@ mod tests {
         }
         assert!(display_width(&search_line) <= 40);
         assert!(search_line.contains("0/1"));
+    }
+
+    #[test]
+    fn tail_fit_to_width_preserves_grapheme_clusters() {
+        assert_eq!(tail_fit_to_width("ab\u{0301}漢", 3, "⋯"), "⋯漢");
     }
 }

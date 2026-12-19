@@ -253,11 +253,11 @@ fn current_count_label(app: &App) -> String {
         ),
         Tab::Monthly => format_count(lang, app.data.monthly.len(), MessageKey::CountMonths),
         Tab::Sessions => format_count(lang, app.active_sessions().len(), MessageKey::CountSessions),
-        Tab::Projects if app.is_project_search_filtered() => format!(
-            " ({}/{} {})",
+        Tab::Projects if app.is_project_search_filtered() => crate::tui::i18n::format_filtered_count(
+            lang,
             app.get_filtered_projects().len(),
             app.data.projects.len(),
-            tr(lang, MessageKey::CountProjects)
+            MessageKey::CountProjects,
         ),
         Tab::Projects => format_count(lang, app.data.projects.len(), MessageKey::CountProjects),
         Tab::Stats | Tab::Usage => String::new(),
@@ -1327,5 +1327,50 @@ mod tests {
         let mut app = make_app_on(Tab::Projects);
         let text = render_footer_text(&mut app, 140);
         assert!(text.contains("[/:search]"));
+    }
+
+    #[test]
+    fn footer_projects_filtered_cjk_count_omits_space() {
+        for (lang, expected) in [
+            (TuiLanguage::Ko, "(1/2개 프로젝트)"),
+            (TuiLanguage::Ja, "(1/2プロジェクト)"),
+            (TuiLanguage::ZhCn, "(1/2个项目)"),
+        ] {
+            let mut app = make_app_on(Tab::Projects);
+            app.settings.tui_language = lang;
+            app.data.projects = vec![
+                make_project("alpha-threejs", 100, 1.50),
+                make_project("beta-other", 200, 2.50),
+            ];
+            app.project_search_query = "threejs".to_string();
+
+            app.terminal_width = 140;
+            let backend = ratatui::backend::TestBackend::new(140, 5);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render(frame, &mut app, frame.area()))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(140)
+                .map(|row| {
+                    let mut line = String::new();
+                    let mut x = 0usize;
+                    while x < row.len() {
+                        let symbol = row[x].symbol();
+                        line.push_str(symbol);
+                        x += unicode_width::UnicodeWidthStr::width(symbol).max(1);
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains(expected),
+                "expected {expected:?} for {lang:?} in: {text}"
+            );
+        }
     }
 }
