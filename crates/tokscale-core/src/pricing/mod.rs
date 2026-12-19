@@ -2477,10 +2477,75 @@ mod tests {
             service.calculate_cost_detailed_for_multi_call_aggregate(model, provider, &usage);
         assert!((total - 0.2216008).abs() < 1e-10);
         // Do not guess the write multiplier, or apply this provider's policy to other rows.
-        assert!(!data.contains_key("kunavo/gpt-6-2-astra"));
-        assert!(data.contains_key("kunavo/gpt-6-sol"));
-        for key in ["other/gpt-6-2-sol", "kunavo/gpt-unknown"] {
+        assert_eq!(
+            data["kunavo/gpt-6-sol"].input_cost_per_token_above_272k_tokens,
+            Some(1.2e-6)
+        );
+        for key in [
+            "kunavo/gpt-6-2-astra",
+            "other/gpt-6-2-sol",
+            "kunavo/gpt-unknown",
+        ] {
             assert!(data[key].input_cost_per_token_above_272k_tokens.is_none());
+        }
+    }
+
+    #[test]
+    fn models_dev_kunavo_gpt_keeps_base_rates_when_272k_tier_is_unusable() {
+        let valid = serde_json::json!({
+            "tier": {"type": "context", "size": 272000},
+            "input": 1.6, "output": 6, "cache_read": 0.08, "cache_write": 2
+        });
+        let mut bad_write = valid.clone();
+        bad_write["cache_write"] = serde_json::json!(1.5);
+        let mut wrong_threshold = valid.clone();
+        wrong_threshold["tier"]["size"] = serde_json::json!(200000);
+        let mut incomplete = valid.clone();
+        incomplete.as_object_mut().unwrap().remove("cache_read");
+
+        for tiers in [
+            vec![bad_write],
+            vec![valid.clone(), valid],
+            vec![incomplete],
+            vec![wrong_threshold],
+            vec![serde_json::json!({"tier": {"type": "context", "size": 100000}})],
+            vec![],
+        ] {
+            let data = models_dev::parse_dataset(
+                &serde_json::json!({
+                    "kunavo": {"models": {"gpt-6-2-sol": {"cost": {
+                        "input": 0.8, "output": 4, "cache_read": 0.04, "cache_write": 1,
+                        "tiers": tiers
+                    }}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let service = custom_service_with_models_dev(
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                data,
+            );
+            for (input, expected) in [(1_000, 0.00584), (300_000, 0.24504)] {
+                let usage = TokenBreakdown {
+                    input,
+                    output: 1_000,
+                    cache_read: 1_000,
+                    cache_write: 1_000,
+                    ..Default::default()
+                };
+                let (cost, source) = service.calculate_cost_detailed_with_provider(
+                    "gpt-6-2-sol",
+                    Some("kunavo"),
+                    &usage,
+                );
+                assert!(
+                    (cost - expected).abs() < 1e-10,
+                    "{tiers:?}: got {cost}, expected {expected}"
+                );
+                assert_eq!(source, Some(crate::EstimateSource::Catalog));
+            }
         }
     }
 

@@ -165,9 +165,47 @@ pub(super) fn uses_kunavo_272k_card(key: &str) -> bool {
     )
 }
 
+// Validate the optional card as a unit so a malformed tier cannot erase the
+// base quote or leave a partially populated set of long-context rates.
+fn kunavo_272k_rates(tiers: &[serde_json::Value], base: &ModelPricing) -> Option<(f64, f64, f64)> {
+    let [raw] = tiers else { return None };
+    let header: TierHeader = serde_json::from_value(raw.clone()).ok()?;
+    if header.tier.kind != "context" || header.tier.size != 272_000 {
+        return None;
+    }
+    let tier: ModelCostTier = serde_json::from_value(raw.clone()).ok()?;
+    let high_input = per_token(tier.input?)?;
+    // This calculator derives long cache writes from the input ratio.
+    let derived =
+        base.cache_creation_input_token_cost? * (high_input / base.input_cost_per_token?);
+    let listed = per_token(tier.cache_write?)?;
+    if !derived.is_finite() || (derived - listed).abs() > listed * 1e-9 {
+        return None;
+    }
+    Some((
+        high_input,
+        per_token(tier.output?)?,
+        per_token(tier.cache_read?)?,
+    ))
+}
+
 fn cost_to_pricing(key: &str, cost: ModelCost) -> Option<ModelPricing> {
-    let input = per_token(cost.input?)?;
-    let output = per_token(cost.output?)?;
+    let mut pricing = ModelPricing {
+        input_cost_per_token: Some(per_token(cost.input?)?),
+        output_cost_per_token: Some(per_token(cost.output?)?),
+        cache_read_input_token_cost: cost.cache_read.and_then(per_token),
+        cache_creation_input_token_cost: cost.cache_write.and_then(per_token),
+        ..Default::default()
+    };
+    if uses_kunavo_272k_card(key) {
+        if let Some((input, output, read)) = kunavo_272k_rates(&cost.tiers, &pricing) {
+            pricing.input_cost_per_token_above_272k_tokens = Some(input);
+            pricing.output_cost_per_token_above_272k_tokens = Some(output);
+            pricing.cache_read_input_token_cost_above_272k_tokens = Some(read);
+        }
+        return Some(pricing);
+    }
+
     // models.dev currently encodes the same `> 100,000` boundary both as
     // `size: 100000` and `size: 100001`, depending on the provider row. The
     // Anthropic-specific pricing path decides the actual exclusive boundary;
@@ -191,51 +229,25 @@ fn cost_to_pricing(key: &str, cost: ModelCost) -> Option<ModelPricing> {
         return None;
     }
 
-    let mut pricing = ModelPricing {
-        input_cost_per_token: Some(input),
+    Some(ModelPricing {
         input_cost_per_token_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.input)
             .and_then(per_token),
-        output_cost_per_token: Some(output),
         output_cost_per_token_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.output)
             .and_then(per_token),
-        cache_read_input_token_cost: cost.cache_read.and_then(per_token),
         cache_read_input_token_cost_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.cache_read)
             .and_then(per_token),
-        cache_creation_input_token_cost: cost.cache_write.and_then(per_token),
         cache_creation_input_token_cost_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.cache_write)
             .and_then(per_token),
-        ..Default::default()
-    };
-    if uses_kunavo_272k_card(key) && !cost.tiers.is_empty() {
-        // This calculator derives long cache writes from the input ratio.
-        // Drop a row with an unrepresentable card rather than inventing rates.
-        let [raw] = cost.tiers.as_slice() else {
-            return None;
-        };
-        let header: TierHeader = serde_json::from_value(raw.clone()).ok()?;
-        if header.tier.kind != "context" || header.tier.size != 272_000 {
-            return None;
-        }
-        let tier: ModelCostTier = serde_json::from_value(raw.clone()).ok()?;
-        let high_input = per_token(tier.input?)?;
-        let derived = pricing.cache_creation_input_token_cost? * (high_input / input);
-        let listed = per_token(tier.cache_write?)?;
-        if !derived.is_finite() || (derived - listed).abs() > listed * 1e-9 {
-            return None;
-        }
-        pricing.input_cost_per_token_above_272k_tokens = Some(high_input);
-        pricing.output_cost_per_token_above_272k_tokens = Some(per_token(tier.output?)?);
-        pricing.cache_read_input_token_cost_above_272k_tokens = Some(per_token(tier.cache_read?)?);
-    }
-    Some(pricing)
+        ..pricing
+    })
 }
 
 fn per_token(value: f64) -> Option<f64> {
