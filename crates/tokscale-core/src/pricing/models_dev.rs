@@ -136,17 +136,36 @@ fn map_providers(providers: HashMap<String, Provider>) -> PricingDataset {
     for (provider_id, provider) in providers {
         for (model_key, model) in provider.models {
             let model_id = model.id.as_deref().unwrap_or(&model_key);
-            let Some(pricing) = model.cost.and_then(cost_to_pricing) else {
+            let key = format!("{provider_id}/{model_id}").to_lowercase();
+            let Some(pricing) = model.cost.and_then(|cost| cost_to_pricing(&key, cost)) else {
                 continue;
             };
-            result.insert(format!("{provider_id}/{model_id}").to_lowercase(), pricing);
+            result.insert(key, pricing);
         }
     }
 
     result
 }
 
-fn cost_to_pricing(cost: ModelCost) -> Option<ModelPricing> {
+// These provider-specific IDs have a documented whole-request threshold.
+// https://kunavo.com/pricing and https://kunavo.com/pricing.json
+pub(super) fn uses_kunavo_272k_card(key: &str) -> bool {
+    matches!(
+        key,
+        "kunavo/gpt-5-5"
+            | "kunavo/gpt-5-6-sol"
+            | "kunavo/gpt-5-6-terra"
+            | "kunavo/gpt-6-astra"
+            | "kunavo/gpt-6-sol"
+            | "kunavo/gpt-6-luna"
+            | "kunavo/gpt-6-1-sol"
+            | "kunavo/gpt-6-1-terra"
+            | "kunavo/gpt-6-2-astra"
+            | "kunavo/gpt-6-2-sol"
+    )
+}
+
+fn cost_to_pricing(key: &str, cost: ModelCost) -> Option<ModelPricing> {
     let input = per_token(cost.input?)?;
     let output = per_token(cost.output?)?;
     // models.dev currently encodes the same `> 100,000` boundary both as
@@ -172,7 +191,7 @@ fn cost_to_pricing(cost: ModelCost) -> Option<ModelPricing> {
         return None;
     }
 
-    Some(ModelPricing {
+    let mut pricing = ModelPricing {
         input_cost_per_token: Some(input),
         input_cost_per_token_above_100k_tokens: above_100k
             .as_ref()
@@ -194,7 +213,29 @@ fn cost_to_pricing(cost: ModelCost) -> Option<ModelPricing> {
             .and_then(|tier| tier.cache_write)
             .and_then(per_token),
         ..Default::default()
-    })
+    };
+    if uses_kunavo_272k_card(key) && !cost.tiers.is_empty() {
+        // This calculator derives long cache writes from the input ratio.
+        // Drop a row with an unrepresentable card rather than inventing rates.
+        let [raw] = cost.tiers.as_slice() else {
+            return None;
+        };
+        let header: TierHeader = serde_json::from_value(raw.clone()).ok()?;
+        if header.tier.kind != "context" || header.tier.size != 272_000 {
+            return None;
+        }
+        let tier: ModelCostTier = serde_json::from_value(raw.clone()).ok()?;
+        let high_input = per_token(tier.input?)?;
+        let derived = pricing.cache_creation_input_token_cost? * (high_input / input);
+        let listed = per_token(tier.cache_write?)?;
+        if !derived.is_finite() || (derived - listed).abs() > listed * 1e-9 {
+            return None;
+        }
+        pricing.input_cost_per_token_above_272k_tokens = Some(high_input);
+        pricing.output_cost_per_token_above_272k_tokens = Some(per_token(tier.output?)?);
+        pricing.cache_read_input_token_cost_above_272k_tokens = Some(per_token(tier.cache_read?)?);
+    }
+    Some(pricing)
 }
 
 fn per_token(value: f64) -> Option<f64> {

@@ -2412,6 +2412,79 @@ mod tests {
     }
 
     #[test]
+    fn models_dev_kunavo_gpt_uses_one_272k_tier_per_request() {
+        let cost = serde_json::json!({
+            "input": 0.8, "output": 4, "cache_read": 0.04, "cache_write": 1,
+            "tiers": [{
+                "tier": {"type": "context", "size": 272000},
+                "input": 1.6, "output": 6, "cache_read": 0.08, "cache_write": 2
+            }]
+        });
+        let mut bad = cost.clone();
+        bad["tiers"][0]["cache_write"] = serde_json::json!(1.5);
+        // 0.8 -> 1.2 and 1 -> 1.5 are the same ratio despite per-token rounding.
+        let mut fractional = bad.clone();
+        fractional["tiers"][0]["input"] = serde_json::json!(1.2);
+        let data = models_dev::parse_dataset(
+            &serde_json::json!({
+                "kunavo": {"models": {
+                    "gpt-6-2-sol": {"cost": cost},
+                    "gpt-6-2-astra": {"cost": bad},
+                    "gpt-6-sol": {"cost": fractional},
+                    "gpt-unknown": {"cost": cost}
+                }},
+                "other": {"models": {"gpt-6-2-sol": {"cost": cost}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let service = custom_service_with_models_dev(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            data.clone(),
+        );
+        let model = "gpt-6-2-sol";
+        let provider = Some("kunavo");
+        for (input, cache_read, cache_write, expected) in [
+            (272_000, 0, 0, 0.2216),
+            (272_001, 0, 0, 0.4412016),
+            (271_999, 1, 1, 0.44120048),
+        ] {
+            let usage = TokenBreakdown {
+                input,
+                output: 1_000,
+                cache_read,
+                cache_write,
+                ..Default::default()
+            };
+            let (cost, source) =
+                service.calculate_cost_detailed_with_provider(model, provider, &usage);
+            assert_eq!(source, Some(crate::EstimateSource::Catalog));
+            assert!(
+                (cost - expected).abs() < 1e-10,
+                "{usage:?}: got {cost}, expected {expected}"
+            );
+        }
+
+        let usage = TokenBreakdown {
+            input: 272_001,
+            output: 1_000,
+            ..Default::default()
+        };
+        let (total, _) =
+            service.calculate_cost_detailed_for_multi_call_aggregate(model, provider, &usage);
+        assert!((total - 0.2216008).abs() < 1e-10);
+        // Do not guess the write multiplier, or apply this provider's policy to other rows.
+        assert!(!data.contains_key("kunavo/gpt-6-2-astra"));
+        assert!(data.contains_key("kunavo/gpt-6-sol"));
+        for key in ["other/gpt-6-2-sol", "kunavo/gpt-unknown"] {
+            assert!(data[key].input_cost_per_token_above_272k_tokens.is_none());
+        }
+    }
+
+    #[test]
     fn models_dev_fills_provider_aware_fallback_prices() {
         let service = custom_service_with_models_dev(
             HashMap::new(),

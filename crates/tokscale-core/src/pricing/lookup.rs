@@ -3024,12 +3024,14 @@ fn compute_cost_for_lookup_inner(
         .max(0)
         .saturating_add(usage.cache_read.max(0))
         .saturating_add(usage.cache_write.max(0));
-    if !uses_openai_full_request_272k_pricing(result, provider_id) {
+    let kunavo = result.source == "Models.dev"
+        && super::models_dev::uses_kunavo_272k_card(&result.matched_key);
+    if !kunavo && !uses_openai_full_request_272k_pricing(result, provider_id) {
         return calculate(&result.pricing);
     }
 
     let mut pricing = result.pricing.clone();
-    // Like xAI's 200K tier, OpenAI's 272K tier is selected per request, so a
+    // Like xAI's 200K tier, the 272K tier is selected per request, so a
     // multi-call aggregate stays on the base rates.
     if multi_call_aggregate || total_input <= TIERED_PRICING_THRESHOLD_272K_TOKENS as i64 {
         pricing.input_cost_per_token_above_272k_tokens = None;
