@@ -497,7 +497,7 @@ fn render_search_bar(
     let lang = app.settings.tui_language;
     let total_width = area.width as usize;
 
-    if !app.project_search_active && app.project_search_query.is_empty() {
+    if !app.project_search_active && !app.is_project_search_filtered() {
         let idle = format!("[/] {}", tr(lang, MessageKey::ProjectSearchPlaceholder));
         let fitted = truncate_to_width(&idle, total_width);
         let line = Paragraph::new(Line::from(Span::styled(
@@ -513,7 +513,7 @@ fn render_search_bar(
     const MIN_QUERY_BUDGET_WITH_HINT: usize = 6;
     const MIN_QUERY_BUDGET_COMPACT: usize = 4;
 
-    let right_full = if !app.project_search_active && !app.project_search_query.is_empty() {
+    let right_full = if !app.project_search_active && app.is_project_search_filtered() {
         format!("{filtered_len}/{total_len} [Esc]")
     } else {
         format!("{filtered_len}/{total_len}")
@@ -1171,7 +1171,19 @@ mod tests {
         let body = render_body(&mut app, 100, 8);
         let search_line = body.lines().nth(1).unwrap_or_default();
         assert!(search_line.contains("[/]"));
-        assert!(search_line.contains("Type to filter (filename or path)..."));
+        assert!(search_line.contains("Type to filter (label or path)..."));
+    }
+
+    #[test]
+    fn render_whitespace_only_query_shows_idle_search_bar_when_locked() {
+        let mut app = make_app(100);
+        app.data.projects = vec![project("alpha", 10.0, 2_000)];
+        app.project_search_query = "   ".to_string();
+        app.project_search_active = false;
+        let body = render_body(&mut app, 100, 8);
+        let search_line = body.lines().nth(1).unwrap_or_default();
+        assert!(search_line.contains("Type to filter (label or path)..."));
+        assert!(!search_line.contains("[Esc]"));
     }
 
     #[test]

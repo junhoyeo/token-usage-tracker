@@ -8,6 +8,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tokscale_core::ClientId;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::commands::usage::{UsageAccount, UsageFetchReport, UsageOutput};
 use crate::ClientFilter;
@@ -321,6 +322,15 @@ struct MinutelySortCache {
     indices: Vec<usize>,
 }
 
+struct ProjectFilterCache {
+    sort_field: SortField,
+    sort_direction: SortDirection,
+    data_version: u64,
+    data_len: usize,
+    query: String,
+    entries: Vec<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HourlyRowKey {
     hour: NaiveDateTime,
@@ -477,6 +487,7 @@ pub struct App {
 
     data_version: u64,
     minutely_sort_cache: RefCell<Option<MinutelySortCache>>,
+    project_filter_cache: RefCell<Option<ProjectFilterCache>>,
 }
 
 impl App {
@@ -663,6 +674,7 @@ impl App {
             remote_stats_last_attempt: None,
             data_version: 0,
             minutely_sort_cache: RefCell::new(None),
+            project_filter_cache: RefCell::new(None),
         };
         app.build_model_shade_map();
         app.maybe_fetch_usage_on_entry();
@@ -695,6 +707,7 @@ impl App {
         self.needs_redraw = true;
         self.build_model_shade_map();
         self.minutely_sort_cache.borrow_mut().take();
+        self.project_filter_cache.borrow_mut().take();
 
         // Exit Daily-detail mode if the refresh dropped the day we were
         // viewing; otherwise `get_sorted_daily_detail_rows()` would return
@@ -1000,7 +1013,11 @@ impl App {
                     self.project_search_active = false;
                 }
                 KeyCode::Backspace => {
-                    self.project_search_query.pop();
+                    if let Some((idx, _)) =
+                        self.project_search_query.grapheme_indices(true).next_back()
+                    {
+                        self.project_search_query.truncate(idx);
+                    }
                     self.selected_index = 0;
                     self.scroll_offset = 0;
                 }
@@ -1017,9 +1034,8 @@ impl App {
                     self.navigate_to_tab(prev);
                 }
                 KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::ALT) =>
                 {
                     self.project_search_query.push(c);
                     self.selected_index = 0;
@@ -3288,22 +3304,6 @@ impl App {
         sessions
     }
 
-    pub fn get_sorted_projects(&self) -> Vec<&ProjectUsage> {
-        let mut projects: Vec<&ProjectUsage> = self.data.projects.iter().collect();
-        sort_usage_rows(
-            &mut projects,
-            self.sort_field,
-            self.sort_direction,
-            |a, b| {
-                a.label
-                    .cmp(&b.label)
-                    .then_with(|| a.workspace_key.cmp(&b.workspace_key))
-                    .then_with(|| a.group_key.cmp(&b.group_key))
-            },
-        );
-        projects
-    }
-
     fn clear_project_search(&mut self) {
         self.project_search_query.clear();
         self.selected_index = 0;
@@ -3315,31 +3315,97 @@ impl App {
     }
 
     pub fn get_filtered_projects(&self) -> Vec<(usize, &ProjectUsage)> {
-        let sorted = self.get_sorted_projects();
-        let tokens = crate::tui::fuzzy::prepare_tokens(&self.project_search_query);
-        if tokens.is_empty() {
-            return sorted
-                .into_iter()
+        let sort_field = self.sort_field;
+        let sort_direction = self.sort_direction;
+        let data_version = self.data_version;
+        let data_len = self.data.projects.len();
+
+        let cached_entries = {
+            let cache = self.project_filter_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.sort_field == sort_field
+                        && cache.sort_direction == sort_direction
+                        && cache.data_version == data_version
+                        && cache.data_len == data_len
+                        && cache.query == self.project_search_query
+                })
+                .map(|cache| cache.entries.clone())
+        };
+
+        let entries = if let Some(entries) = cached_entries {
+            entries
+        } else {
+            struct IndexedProject<'a>(usize, &'a ProjectUsage);
+            impl SortableUsage for IndexedProject<'_> {
+                fn cost(&self) -> f64 {
+                    self.1.cost
+                }
+                fn token_total(&self) -> u64 {
+                    self.1.tokens.total()
+                }
+                fn last_active_ms(&self) -> i64 {
+                    self.1.last_active_ms
+                }
+            }
+
+            let indexed: Vec<IndexedProject<'_>> = self
+                .data
+                .projects
+                .iter()
                 .enumerate()
-                .map(|(idx, project)| (idx + 1, project))
+                .map(|(idx, project)| IndexedProject(idx, project))
                 .collect();
-        }
-        sorted
+            let mut sorted: Vec<&IndexedProject<'_>> = indexed.iter().collect();
+            sort_usage_rows(&mut sorted, sort_field, sort_direction, |a, b| {
+                a.1.label
+                    .cmp(&b.1.label)
+                    .then_with(|| a.1.workspace_key.cmp(&b.1.workspace_key))
+                    .then_with(|| a.1.group_key.cmp(&b.1.group_key))
+            });
+
+            let tokens = crate::tui::fuzzy::prepare_tokens(&self.project_search_query);
+            let entries: Vec<(usize, usize)> = if tokens.is_empty() {
+                sorted
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, item)| (idx + 1, item.0))
+                    .collect()
+            } else {
+                sorted
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| {
+                        let matched = match item.1.path.as_deref() {
+                            Some(path) => crate::tui::fuzzy::fuzzy_match_prepared(
+                                &tokens,
+                                &[item.1.label.as_str(), path],
+                            ),
+                            None => crate::tui::fuzzy::fuzzy_match_prepared(
+                                &tokens,
+                                &[item.1.label.as_str()],
+                            ),
+                        };
+                        matched.then_some((idx + 1, item.0))
+                    })
+                    .collect()
+            };
+
+            *self.project_filter_cache.borrow_mut() = Some(ProjectFilterCache {
+                sort_field,
+                sort_direction,
+                data_version,
+                data_len,
+                query: self.project_search_query.clone(),
+                entries: entries.clone(),
+            });
+            entries
+        };
+
+        entries
             .into_iter()
-            .enumerate()
-            .filter_map(|(idx, project)| {
-                let matched = match project.path.as_deref() {
-                    Some(path) => crate::tui::fuzzy::fuzzy_match_prepared(
-                        &tokens,
-                        &[project.label.as_str(), path],
-                    ),
-                    None => crate::tui::fuzzy::fuzzy_match_prepared(
-                        &tokens,
-                        &[project.label.as_str()],
-                    ),
-                };
-                matched.then_some((idx + 1, project))
-            })
+            .map(|(rank, idx)| (rank, &self.data.projects[idx]))
             .collect()
     }
 }
@@ -7053,5 +7119,25 @@ mod tests {
             app.selected_copy_text().as_deref(),
             Some("c-threejs: 150 tokens, $10.0000")
         );
+    }
+
+    #[test]
+    fn test_projects_search_accepts_altgr_and_removes_full_grapheme() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.handle_key_event(key(KeyCode::Char('/')));
+
+        // Windows AltGr (CONTROL | ALT) should insert characters, while plain CONTROL is ignored.
+        app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.project_search_query, "\\");
+
+        // Backspace should remove a decomposed grapheme cluster (e + combining acute) as one unit.
+        app.project_search_query = "cafe\u{301}".to_string();
+        app.handle_key_event(key(KeyCode::Backspace));
+        assert_eq!(app.project_search_query, "caf");
     }
 }

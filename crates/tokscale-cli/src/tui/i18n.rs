@@ -701,7 +701,7 @@ const fn tr_en(key: MessageKey) -> &'static str {
 
         MessageKey::HelpSessionDetails => "[enter/i:details]",
         MessageKey::HelpSearch => "[/:search]",
-        MessageKey::ProjectSearchPlaceholder => "Type to filter (filename or path)...",
+        MessageKey::ProjectSearchPlaceholder => "Type to filter (label or path)...",
         MessageKey::SessionDetailDialogTitle => " Session Details ",
         MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i close {separator} {vertical}/j/k scroll {separator} % cache metric",
         MessageKey::SessionDetailId => "Session ID",
@@ -1133,7 +1133,7 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:상세]",
         MessageKey::HelpSearch => "[/:검색]",
-        MessageKey::ProjectSearchPlaceholder => "필터링할 파일명 또는 경로 입력...",
+        MessageKey::ProjectSearchPlaceholder => "필터링할 라벨 또는 경로 입력...",
         MessageKey::SessionDetailDialogTitle => " 세션 상세 ",
         MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 닫기 {separator} {vertical}/j/k 스크롤 {separator} % 캐시 지표",
         MessageKey::SessionDetailId => "세션 ID",
@@ -1572,7 +1572,7 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:詳細]",
         MessageKey::HelpSearch => "[/:検索]",
-        MessageKey::ProjectSearchPlaceholder => "ファイル名またはパスで絞り込み...",
+        MessageKey::ProjectSearchPlaceholder => "ラベルまたはパスで絞り込み...",
         MessageKey::SessionDetailDialogTitle => " セッション詳細 ",
         MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 閉じる {separator} {vertical}/j/k スクロール {separator} % キャッシュ指標",
         MessageKey::SessionDetailId => "セッションID",
@@ -2002,7 +2002,7 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:详情]",
         MessageKey::HelpSearch => "[/:搜索]",
-        MessageKey::ProjectSearchPlaceholder => "输入文件名或路径过滤...",
+        MessageKey::ProjectSearchPlaceholder => "输入标签或路径过滤...",
         MessageKey::SessionDetailDialogTitle => " 会话详情 ",
         MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 关闭 {separator} {vertical}/j/k 滚动 {separator} % 缓存指标",
         MessageKey::SessionDetailId => "会话 ID",
@@ -2424,7 +2424,7 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:détails]",
         MessageKey::HelpSearch => "[/:chercher]",
-        MessageKey::ProjectSearchPlaceholder => "Filtrer (nom de fichier ou chemin)...",
+        MessageKey::ProjectSearchPlaceholder => "Filtrer (libellé ou chemin)...",
         MessageKey::SessionDetailDialogTitle => " Détails de la session ",
         MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i fermer {separator} {vertical}/j/k défiler {separator} % métrique de cache",
         MessageKey::SessionDetailId => "ID de session",

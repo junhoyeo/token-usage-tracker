@@ -1,17 +1,23 @@
-/// Splits `query` into lowercase whitespace-separated tokens once so callers
-/// filtering many items do not re-split and re-lowercase the query per item.
-pub(crate) fn prepare_tokens(query: &str) -> Vec<String> {
-    query.split_whitespace().map(str::to_lowercase).collect()
+use unicode_normalization::UnicodeNormalization;
+
+fn normalize_lower(s: &str) -> String {
+    s.nfc().collect::<String>().to_lowercase()
 }
 
-/// Returns true if every pre-lowercased token in `tokens` is a case-insensitive
-/// ordered subsequence of at least one string in `fields`.
+/// Splits `query` into normalized, lowercase whitespace-separated tokens once so callers
+/// filtering many items do not re-split and re-normalize the query per item.
+pub(crate) fn prepare_tokens(query: &str) -> Vec<String> {
+    query.split_whitespace().map(normalize_lower).collect()
+}
+
+/// Returns true if every pre-normalized, pre-lowercased token in `tokens` is a
+/// case-insensitive ordered subsequence of at least one string in `fields`.
 pub(crate) fn fuzzy_match_prepared(tokens: &[String], fields: &[&str]) -> bool {
     if tokens.is_empty() {
         return true;
     }
 
-    let fields_lower: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
+    let fields_lower: Vec<String> = fields.iter().map(|field| normalize_lower(field)).collect();
     tokens.iter().all(|token_lower| {
         fields_lower
             .iter()
@@ -66,5 +72,11 @@ mod tests {
         assert!(fuzzy_match_fields("專案測試", &["我的專案-自動化測試"]));
         assert!(fuzzy_match_fields("прк", &["Проект"]));
         assert!(!fuzzy_match_fields("測試專案", &["我的專案-自動化測試"]));
+    }
+
+    #[test]
+    fn canonically_equivalent_unicode_matches() {
+        assert!(fuzzy_match_fields("café", &["cafe\u{301}-app"]));
+        assert!(fuzzy_match_fields("cafe\u{301}", &["CAFÉ-app"]));
     }
 }

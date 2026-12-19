@@ -162,7 +162,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
             let (tokens, cost) = filtered
                 .into_iter()
                 .fold((0u64, 0.0f64), |(tokens, cost), (_, project)| {
-                    (tokens + project.tokens.total(), cost + project.cost)
+                    (tokens.saturating_add(project.tokens.total()), cost + project.cost)
                 });
             (count, tokens, cost)
         });
