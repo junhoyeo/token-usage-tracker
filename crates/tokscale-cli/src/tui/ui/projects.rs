@@ -498,7 +498,7 @@ fn render_search_bar(
     let total_width = area.width as usize;
 
     if !app.project_search_active && app.project_search_query.is_empty() {
-        let idle = format!("[/] {}", tr(lang, MessageKey::DialogFilterPlaceholder));
+        let idle = format!("[/] {}", tr(lang, MessageKey::ProjectSearchPlaceholder));
         let fitted = truncate_to_width(&idle, total_width);
         let line = Paragraph::new(Line::from(Span::styled(
             fitted,
@@ -508,15 +508,20 @@ fn render_search_bar(
         return;
     }
 
+    // Keep enough room on the left for `/ ` plus at least a few query cells
+    // before showing the right-aligned match count or `[Esc]` hint.
+    const MIN_QUERY_BUDGET_WITH_HINT: usize = 6;
+    const MIN_QUERY_BUDGET_COMPACT: usize = 4;
+
     let right_full = if !app.project_search_active && !app.project_search_query.is_empty() {
         format!("{filtered_len}/{total_len} [Esc]")
     } else {
         format!("{filtered_len}/{total_len}")
     };
     let right_compact = format!("{filtered_len}/{total_len}");
-    let right_text = if display_width(&right_full) + 6 <= total_width {
+    let right_text = if display_width(&right_full) + MIN_QUERY_BUDGET_WITH_HINT <= total_width {
         right_full
-    } else if display_width(&right_compact) + 4 <= total_width {
+    } else if display_width(&right_compact) + MIN_QUERY_BUDGET_COMPACT <= total_width {
         right_compact
     } else {
         String::new()
@@ -1166,7 +1171,7 @@ mod tests {
         let body = render_body(&mut app, 100, 8);
         let search_line = body.lines().nth(1).unwrap_or_default();
         assert!(search_line.contains("[/]"));
-        assert!(search_line.contains("Type to filter..."));
+        assert!(search_line.contains("Type to filter (filename or path)..."));
     }
 
     #[test]

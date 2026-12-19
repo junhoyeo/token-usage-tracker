@@ -1,18 +1,29 @@
-/// Returns true if every whitespace-separated token in `query` is a case-insensitive
+/// Splits `query` into lowercase whitespace-separated tokens once so callers
+/// filtering many items do not re-split and re-lowercase the query per item.
+pub(crate) fn prepare_tokens(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Returns true if every pre-lowercased token in `tokens` is a case-insensitive
 /// ordered subsequence of at least one string in `fields`.
-pub(crate) fn fuzzy_match_fields(query: &str, fields: &[&str]) -> bool {
-    let mut tokens = query.split_whitespace().peekable();
-    if tokens.peek().is_none() {
+pub(crate) fn fuzzy_match_prepared(tokens: &[String], fields: &[&str]) -> bool {
+    if tokens.is_empty() {
         return true;
     }
 
     let fields_lower: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
-    tokens.all(|token| {
-        let token_lower = token.to_lowercase();
+    tokens.iter().all(|token_lower| {
         fields_lower
             .iter()
-            .any(|haystack| is_subsequence(&token_lower, haystack))
+            .any(|haystack| is_subsequence(token_lower, haystack))
     })
+}
+
+/// Returns true if every whitespace-separated token in `query` is a case-insensitive
+/// ordered subsequence of at least one string in `fields`.
+#[cfg(test)]
+pub(crate) fn fuzzy_match_fields(query: &str, fields: &[&str]) -> bool {
+    fuzzy_match_prepared(&prepare_tokens(query), fields)
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {

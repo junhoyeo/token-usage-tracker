@@ -157,16 +157,19 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
     let project_scope = (app.current_tab == Tab::Projects && app.is_project_search_filtered())
         .then(|| {
-            app.get_filtered_projects()
+            let filtered = app.get_filtered_projects();
+            let count = filtered.len();
+            let (tokens, cost) = filtered
                 .into_iter()
                 .fold((0u64, 0.0f64), |(tokens, cost), (_, project)| {
                     (tokens + project.tokens.total(), cost + project.cost)
-                })
+                });
+            (count, tokens, cost)
         });
     let (total_tokens, total_cost) = if let Some(scope) = stats.as_ref() {
         (scope.tokens.total(), scope.cost)
-    } else if let Some(totals) = project_scope {
-        totals
+    } else if let Some((_, tokens, cost)) = project_scope {
+        (tokens, cost)
     } else {
         (app.data.total_tokens, app.data.total_cost)
     };
@@ -198,7 +201,8 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Current list count
     if !is_very_narrow {
-        let count_label = current_count_label(app);
+        let count_label =
+            current_count_label_with_project_count(app, project_scope.map(|(count, _, _)| count));
         right_spans.push(Span::styled(
             count_label,
             Style::default().fg(app.theme.muted),
@@ -226,7 +230,15 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(right_para, chunks[1]);
 }
 
+#[cfg(test)]
 fn current_count_label(app: &App) -> String {
+    current_count_label_with_project_count(app, None)
+}
+
+fn current_count_label_with_project_count(
+    app: &App,
+    filtered_projects_count: Option<usize>,
+) -> String {
     let lang = app.settings.tui_language;
     match app.current_tab {
         Tab::Models if app.is_model_trend_active() => format_count(
@@ -255,7 +267,7 @@ fn current_count_label(app: &App) -> String {
         Tab::Sessions => format_count(lang, app.active_sessions().len(), MessageKey::CountSessions),
         Tab::Projects if app.is_project_search_filtered() => crate::tui::i18n::format_filtered_count(
             lang,
-            app.get_filtered_projects().len(),
+            filtered_projects_count.unwrap_or_else(|| app.get_filtered_projects().len()),
             app.data.projects.len(),
             MessageKey::CountProjects,
         ),
@@ -1279,7 +1291,16 @@ mod tests {
             .buffer()
             .content()
             .chunks(width as usize)
-            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .map(|row| {
+                let mut line = String::new();
+                let mut x = 0usize;
+                while x < row.len() {
+                    let symbol = row[x].symbol();
+                    line.push_str(symbol);
+                    x += unicode_width::UnicodeWidthStr::width(symbol).max(1);
+                }
+                line
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -1344,29 +1365,7 @@ mod tests {
             ];
             app.project_search_query = "threejs".to_string();
 
-            app.terminal_width = 140;
-            let backend = ratatui::backend::TestBackend::new(140, 5);
-            let mut terminal = ratatui::Terminal::new(backend).unwrap();
-            terminal
-                .draw(|frame| render(frame, &mut app, frame.area()))
-                .unwrap();
-            let text = terminal
-                .backend()
-                .buffer()
-                .content()
-                .chunks(140)
-                .map(|row| {
-                    let mut line = String::new();
-                    let mut x = 0usize;
-                    while x < row.len() {
-                        let symbol = row[x].symbol();
-                        line.push_str(symbol);
-                        x += unicode_width::UnicodeWidthStr::width(symbol).max(1);
-                    }
-                    line
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = render_footer_text(&mut app, 140);
             assert!(
                 text.contains(expected),
                 "expected {expected:?} for {lang:?} in: {text}"

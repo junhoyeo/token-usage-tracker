@@ -994,9 +994,7 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     self.project_search_active = false;
-                    self.project_search_query.clear();
-                    self.selected_index = 0;
-                    self.scroll_offset = 0;
+                    self.clear_project_search();
                 }
                 KeyCode::Enter => {
                     self.project_search_active = false;
@@ -1256,9 +1254,7 @@ impl App {
             KeyCode::Esc
                 if self.current_tab == Tab::Projects && !self.project_search_query.is_empty() =>
             {
-                self.project_search_query.clear();
-                self.selected_index = 0;
-                self.scroll_offset = 0;
+                self.clear_project_search();
             }
             KeyCode::Esc if self.selected_graph_cell.is_some() => {
                 self.selected_graph_cell = None;
@@ -2714,8 +2710,8 @@ impl App {
         }
     }
 
-    fn copy_selected_to_clipboard(&mut self) {
-        let text = match self.current_tab {
+    fn selected_copy_text(&self) -> Option<String> {
+        match self.current_tab {
             Tab::Models if self.is_model_trend_active() => self
                 .get_sorted_model_trend_rows()
                 .get(self.selected_index)
@@ -2806,9 +2802,11 @@ impl App {
                 .get_filtered_projects()
                 .get(self.selected_index)
                 .map(|(_, p)| format!("{}: {} tokens, ${:.4}", p.label, p.tokens.total(), p.cost)),
-        };
+        }
+    }
 
-        if let Some(text) = text {
+    fn copy_selected_to_clipboard(&mut self) {
+        if let Some(text) = self.selected_copy_text() {
             #[cfg(not(target_os = "android"))]
             match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text)) {
                 Ok(_) => self.set_status("Copied to clipboard"),
@@ -3306,13 +3304,20 @@ impl App {
         projects
     }
 
+    fn clear_project_search(&mut self) {
+        self.project_search_query.clear();
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+    }
+
     pub fn is_project_search_filtered(&self) -> bool {
         !self.project_search_query.trim().is_empty()
     }
 
     pub fn get_filtered_projects(&self) -> Vec<(usize, &ProjectUsage)> {
         let sorted = self.get_sorted_projects();
-        if !self.is_project_search_filtered() {
+        let tokens = crate::tui::fuzzy::prepare_tokens(&self.project_search_query);
+        if tokens.is_empty() {
             return sorted
                 .into_iter()
                 .enumerate()
@@ -3324,12 +3329,12 @@ impl App {
             .enumerate()
             .filter_map(|(idx, project)| {
                 let matched = match project.path.as_deref() {
-                    Some(path) => crate::tui::fuzzy::fuzzy_match_fields(
-                        &self.project_search_query,
+                    Some(path) => crate::tui::fuzzy::fuzzy_match_prepared(
+                        &tokens,
                         &[project.label.as_str(), path],
                     ),
-                    None => crate::tui::fuzzy::fuzzy_match_fields(
-                        &self.project_search_query,
+                    None => crate::tui::fuzzy::fuzzy_match_prepared(
+                        &tokens,
                         &[project.label.as_str()],
                     ),
                 };
@@ -7013,5 +7018,40 @@ mod tests {
         assert_eq!(app.project_search_query, "threejs");
         assert_eq!(app.get_current_list_len(), 1);
         assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn test_projects_search_ctrl_c_quits_even_while_active() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.handle_key_event(key(KeyCode::Char('/')));
+        assert!(app.project_search_active);
+
+        let quit = app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(quit);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_projects_search_copy_text_uses_filtered_row() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.sort_field = SortField::Cost;
+        app.sort_direction = SortDirection::Descending;
+        app.data.projects = vec![
+            make_project_usage("a-threejs", None, 30.0),
+            make_project_usage("b-other", None, 20.0),
+            make_project_usage("c-threejs", None, 10.0),
+        ];
+        app.project_search_query = "threejs".to_string();
+        app.selected_index = 1;
+
+        assert_eq!(
+            app.selected_copy_text().as_deref(),
+            Some("c-threejs: 150 tokens, $10.0000")
+        );
     }
 }
