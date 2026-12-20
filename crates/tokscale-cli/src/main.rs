@@ -8872,6 +8872,7 @@ fn run_capture_command(
     args: &[String],
     output_path: &Path,
     timeout: Duration,
+    header: Option<&str>,
 ) -> Result<CaptureCommandOutcome> {
     use std::io::{Read, Write};
     use std::process::Command;
@@ -8898,6 +8899,18 @@ fn run_capture_command(
             e
         )
     })?;
+    if let Some(header) = header {
+        output_file
+            .write_all(header.as_bytes())
+            .and_then(|()| output_file.write_all(b"\n"))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to write capture header to '{}': {}",
+                    output_path.display(),
+                    e
+                )
+            })?;
+    }
 
     // The pump reports completion over a channel rather than only through its
     // JoinHandle, so the timeout path below can wait for it with a bound.
@@ -8994,6 +9007,87 @@ fn run_capture_command(
     })
 }
 
+/// Explicit model/provider hints for a Codex headless capture, taken only
+/// from command flags before `--`. Only the parsed flag values are kept, so
+/// prompts, URLs and other arguments never reach the capture header.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HeadlessHints {
+    model: Option<String>,
+    provider: Option<String>,
+}
+
+fn extract_headless_hints(source: &str, args: &[String]) -> HeadlessHints {
+    if source != "codex" {
+        return HeadlessHints::default();
+    }
+    let mut model: Option<String> = None;
+    let mut local_provider: Option<String> = None;
+    let mut saw_oss = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            break;
+        }
+        let next_value = |index: usize| -> Option<String> {
+            args.get(index + 1).and_then(|value| {
+                (!value.starts_with('-') && !value.trim().is_empty())
+                    .then(|| value.trim().to_string())
+            })
+        };
+        if arg == "--oss" {
+            saw_oss = true;
+        } else if arg == "--model" || arg == "-m" {
+            if let Some(value) = next_value(index) {
+                model = Some(value);
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--model=") {
+            if !value.trim().is_empty() {
+                model = Some(value.trim().to_string());
+            }
+        } else if arg == "--local-provider" {
+            if let Some(value) = next_value(index) {
+                local_provider = Some(value);
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--local-provider=") {
+            if !value.trim().is_empty() {
+                local_provider = Some(value.trim().to_string());
+            }
+        }
+        index += 1;
+    }
+    HeadlessHints {
+        model,
+        provider: if saw_oss { local_provider } else { None },
+    }
+}
+
+fn headless_hints_header(hints: &HeadlessHints) -> Option<String> {
+    if hints.model.is_none() && hints.provider.is_none() {
+        return None;
+    }
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "type".to_string(),
+        serde_json::Value::String("tokscale_headless_hints".to_string()),
+    );
+    if let Some(model) = &hints.model {
+        object.insert(
+            "model".to_string(),
+            serde_json::Value::String(model.clone()),
+        );
+    }
+    if let Some(provider) = &hints.provider {
+        object.insert(
+            "model_provider".to_string(),
+            serde_json::Value::String(provider.clone()),
+        );
+    }
+    Some(serde_json::Value::Object(object).to_string())
+}
+
 fn run_headless_command(
     source: &str,
     args: Vec<String>,
@@ -9074,8 +9168,18 @@ fn run_headless_command(
     );
     println!();
 
-    let outcome =
-        run_capture_command(&source_lower, &final_args, Path::new(&output_path), timeout)?;
+    let hint_header = if source_lower == "codex" {
+        headless_hints_header(&extract_headless_hints(&source_lower, &final_args))
+    } else {
+        None
+    };
+    let outcome = run_capture_command(
+        &source_lower,
+        &final_args,
+        Path::new(&output_path),
+        timeout,
+        hint_header.as_deref(),
+    )?;
 
     if outcome.timed_out {
         eprintln!(
@@ -9143,6 +9247,76 @@ mod tests {
         calculate_summary_v2, calculate_years_v2, ClientContributionV2, DailyContributionV2,
         DailyTotalsV2, GraphMeta, GraphResultV2, TokenBreakdown,
     };
+
+    #[test]
+    fn headless_hints_use_only_explicit_oss_flags_before_double_dash() {
+        let args: Vec<String> = [
+            "exec",
+            "--ephemeral",
+            "--json",
+            "--oss",
+            "--local-provider",
+            "ollama",
+            "-m",
+            "muse-glimmer-1.5:latest",
+            "--",
+            "-m",
+            "should-not-win",
+            "--local-provider",
+            "should-not-win",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &args),
+            HeadlessHints {
+                model: Some("muse-glimmer-1.5:latest".to_string()),
+                provider: Some("ollama".to_string()),
+            }
+        );
+        let header = headless_hints_header(&extract_headless_hints("codex", &args)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&header).unwrap(),
+            serde_json::json!({
+                "type": "tokscale_headless_hints",
+                "model": "muse-glimmer-1.5:latest",
+                "model_provider": "ollama",
+            })
+        );
+        // Equals forms work, and --local-provider without --oss is ignored.
+        let eq_args: Vec<String> = [
+            "exec",
+            "--oss",
+            "--local-provider=ollama",
+            "--model=gpt-5.4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &eq_args),
+            HeadlessHints {
+                model: Some("gpt-5.4".to_string()),
+                provider: Some("ollama".to_string()),
+            }
+        );
+        let non_oss: Vec<String> = ["exec", "--local-provider", "ollama", "-m", "gpt-5.4"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &non_oss),
+            HeadlessHints {
+                model: Some("gpt-5.4".to_string()),
+                provider: None,
+            }
+        );
+        assert_eq!(
+            extract_headless_hints("mcode", &args),
+            HeadlessHints::default()
+        );
+    }
 
     #[test]
     fn format_number_promotes_to_millions_at_the_rounding_boundary() {
