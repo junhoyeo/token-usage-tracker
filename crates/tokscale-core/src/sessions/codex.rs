@@ -2742,7 +2742,7 @@ fn parse_codex_headless_line(
     let provider = state
         .session_provider
         .as_deref()
-        .or_else(|| state.headless_hint_provider.as_deref())
+        .or(state.headless_hint_provider.as_deref())
         .or_else(|| inferred_provider_from_model(&model))
         .unwrap_or("openai");
     let agent = if state.session_is_headless {
