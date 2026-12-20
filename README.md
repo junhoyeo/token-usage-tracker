@@ -396,6 +396,8 @@ Press `g` in the TUI or use `--group-by` in `--light`/`--json` mode to control h
 
 Use `--group-by client,session,model` when you also need the client name on every row (one spawn across all 20+ supported CLIs at once).
 
+Model JSON rows containing Codex usage include `codexOllamaTokens`, the portion of their existing token total explicitly attributed to Ollama. A value of zero means no tokens in that row were attributed to Ollama. Rows without Codex usage omit the field.
+
 #### Per-workspace cost
 
 `--group-by workspace,model` attributes usage to the directory an agent ran in, so you can see what a given project cost:

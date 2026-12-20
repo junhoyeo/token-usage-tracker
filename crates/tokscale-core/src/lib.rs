@@ -1076,6 +1076,10 @@ pub struct ModelUsage {
     pub machine: Option<String>,
     pub model: String,
     pub provider: String,
+    /// Tokens from Codex messages attributed to Ollama. Present on every row
+    /// containing Codex usage, including when the subtotal is zero.
+    #[serde(rename = "codexOllamaTokens", skip_serializing_if = "Option::is_none")]
+    pub codex_ollama_tokens: Option<i64>,
     pub input: i64,
     pub output: i64,
     pub cache_read: i64,
@@ -6735,6 +6739,7 @@ impl ModelUsageFold {
                 },
                 model: normalized.clone(),
                 provider: msg.provider_id.to_string(),
+                codex_ollama_tokens: None,
                 input: 0,
                 output: 0,
                 cache_read: 0,
@@ -6764,6 +6769,14 @@ impl ModelUsageFold {
             && !entry.provider.split(", ").any(|p| p == msg.provider_id)
         {
             entry.provider = format!("{}, {}", entry.provider, msg.provider_id);
+        }
+
+        if msg.client == "codex" {
+            let subtotal = entry.codex_ollama_tokens.get_or_insert(0);
+            // Codex's model-provider inference does not yield Ollama.
+            if msg.provider_id.trim().eq_ignore_ascii_case("ollama") {
+                *subtotal = subtotal.saturating_add(msg.tokens.total().max(0));
+            }
         }
 
         // saturating_add so clamped (i64::MAX) buckets from a corrupt source
