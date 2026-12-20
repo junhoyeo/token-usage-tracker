@@ -8892,25 +8892,32 @@ fn run_capture_command(
         .take()
         .ok_or_else(|| anyhow::anyhow!("Failed to capture stdout from command"))?;
 
-    let mut output_file = std::fs::File::create(output_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to create output file '{}': {}",
-            output_path.display(),
-            e
-        )
+    let mut output_file = (|| -> Result<std::fs::File> {
+        let mut output_file = std::fs::File::create(output_path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to create output file '{}': {}",
+                output_path.display(),
+                e
+            )
+        })?;
+        if let Some(header) = header {
+            output_file
+                .write_all(header.as_bytes())
+                .and_then(|()| output_file.write_all(b"\n"))
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to write capture header to '{}': {}",
+                        output_path.display(),
+                        e
+                    )
+                })?;
+        }
+        Ok(output_file)
+    })()
+    .inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
     })?;
-    if let Some(header) = header {
-        output_file
-            .write_all(header.as_bytes())
-            .and_then(|()| output_file.write_all(b"\n"))
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to write capture header to '{}': {}",
-                    output_path.display(),
-                    e
-                )
-            })?;
-    }
 
     // The pump reports completion over a channel rather than only through its
     // JoinHandle, so the timeout path below can wait for it with a bound.
@@ -9247,6 +9254,52 @@ mod tests {
         calculate_summary_v2, calculate_years_v2, ClientContributionV2, DailyContributionV2,
         DailyTotalsV2, GraphMeta, GraphResultV2, TokenBreakdown,
     };
+
+    #[test]
+    fn headless_capture_stops_child_on_output_setup_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("subprocess-survived");
+        // The fixture stays silent so closing stdout cannot stop it before
+        // it writes the marker.
+        let marker_path = marker.to_str().unwrap();
+        #[cfg(windows)]
+        let (command, args) = (
+            "powershell.exe",
+            [
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!(
+                    "Start-Sleep -Milliseconds 200; [IO.File]::WriteAllText('{}', 'survived')",
+                    marker_path.replace('\'', "''"),
+                ),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = (
+            "/bin/sh",
+            [
+                "-c".to_string(),
+                r#"sleep 0.2; printf survived > "$1""#.to_string(),
+                "sh".to_string(),
+                marker_path.to_string(),
+            ],
+        );
+        // Linux can fail the header write after a successful open. Elsewhere
+        // fail file creation to exercise the same child cleanup.
+        #[cfg(target_os = "linux")]
+        let (output, message) = (Path::new("/dev/full"), "Failed to write capture header");
+        #[cfg(not(target_os = "linux"))]
+        let (output, message) = (temp.path(), "Failed to create output file");
+        let result =
+            run_capture_command(command, &args, output, Duration::from_secs(5), Some("{}"));
+        assert!(matches!(result, Err(ref error) if error.to_string().contains(message)));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !marker.exists(),
+            "the subprocess survived failed capture setup"
+        );
+    }
 
     #[test]
     fn headless_hints_use_only_explicit_oss_flags_before_double_dash() {
