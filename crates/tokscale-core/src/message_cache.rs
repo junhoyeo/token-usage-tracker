@@ -175,6 +175,28 @@ fn cache_shard_dir() -> Option<PathBuf> {
     Some(cache_dir()?.join(CACHE_SHARD_DIRNAME))
 }
 
+#[cfg(test)]
+pub(crate) fn write_test_source_shard(
+    identity: CacheIdentity,
+    path: &Path,
+    messages: Vec<UnifiedMessage>,
+) {
+    let entry = CachedSourceEntry::new(
+        identity,
+        path,
+        SourceFingerprint::from_path(path).unwrap(),
+        messages,
+        Vec::new(),
+        None,
+    );
+    let shard = shard_path(
+        &cache_shard_dir().unwrap(),
+        &CacheKey::new(identity, path).shard(),
+    );
+    std::fs::create_dir_all(shard.parent().unwrap()).unwrap();
+    write_shard_with_limit(&shard, identity, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+}
+
 fn cache_lock_path() -> Option<PathBuf> {
     Some(cache_dir()?.join(CACHE_LOCK_FILENAME))
 }
@@ -8969,7 +8991,7 @@ mod tests {
             }
             let cache = SourceMessageCache::load();
             let rebuilt = cache.get(current, &source).unwrap();
-            assert_eq!(rebuilt.parser_version, 5);
+            assert_eq!(rebuilt.parser_version, current.parser_version);
             assert_eq!(rebuilt.messages[0].dedup_key, parsed[0].dedup_key);
         }
     }
@@ -9643,12 +9665,9 @@ mod tests {
     }
 
     #[test]
-    fn test_tencent_buddy_parser_version_invalidates_v2_entries() {
-        // Extension logs and JSONL transcripts are append-only and keep their
-        // fingerprints forever, so only the family version retires the v2 rows
-        // that were cached before either duration source was read.
-        assert_eq!(parser_version(ClientId::CodeBuddy), 3);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 5);
+    fn test_tencent_buddy_parser_version_invalidates_signed_prompt_entries() {
+        assert_eq!(parser_version(ClientId::CodeBuddy), 4);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 6);
     }
 
     #[test]

@@ -14487,6 +14487,91 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn tencent_buddy_prompt_overlap_keeps_cold_and_warm_totals_and_cost_in_sync() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(home.path());
+        let pricing = pricing::PricingService::new_with_custom(
+            pricing::custom::CustomPricing::load_from_str(
+                r#"{"models":{"audit-buddy-model":{"input_cost_per_token":0,"output_cost_per_token":0,"cache_read_input_token_cost":1}}}"#,
+                Path::new("synthetic.json"),
+            ),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        for (client, stale_version) in [(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 5)] {
+            let dir = home
+                .path()
+                .join(format!(".{}/projects/proj", client.as_str()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("session.jsonl");
+            std::fs::write(&path,
+                r#"{"id":"a","timestamp":1780000000100,"type":"message","role":"assistant","status":"completed","sessionId":"session","providerData":{"model":"audit-buddy-model","messageId":"a"},"message":{"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5,"cache_read_input_tokens":4}}}
+{"id":"b","timestamp":1780000000200,"type":"message","role":"assistant","status":"completed","sessionId":"session","providerData":{"model":"audit-buddy-model","messageId":"b"},"message":{"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,"cache_read_input_tokens":3}}}"#,
+            ).unwrap();
+            let identity =
+                message_cache::CacheIdentity::for_client_at_version(client, stale_version);
+            let mut stale = UnifiedMessage::new(
+                client.as_str(),
+                "audit-buddy-model",
+                "tencent",
+                "session",
+                1780000000100,
+                TokenBreakdown {
+                    input: -1,
+                    output: 2,
+                    cache_read: 4,
+                    ..TokenBreakdown::default()
+                },
+                4.0,
+            );
+            stale.mark_estimated_cost();
+            message_cache::write_test_source_shard(identity, &path, vec![stale]);
+            let scan = || {
+                parse_all_messages_with_pricing_with_cache_policy(
+                    home.path().to_str().unwrap(),
+                    &[client.as_str().to_string()],
+                    Some(&pricing),
+                    false,
+                    &scanner::ScannerSettings::default(),
+                    SourceCachePolicy::Persistent,
+                )
+            };
+            let cold = scan();
+            let cache = message_cache::SourceMessageCache::load();
+            let persisted = cache
+                .get(message_cache::CacheIdentity::for_client(client), &path)
+                .unwrap();
+            assert!(persisted
+                .messages
+                .iter()
+                .map(|row| &row.tokens)
+                .eq(cold.iter().map(|row| &row.tokens)));
+            let warm = scan();
+            assert_eq!(cold, warm, "{client:?}");
+            assert_eq!(warm.len(), 2, "{client:?}");
+            let models = aggregate_model_usage_entries(warm.clone(), &GroupBy::Model);
+            assert_eq!(models[0].input, 7);
+            assert_eq!(models[0].cache_read, 6);
+            assert_eq!(models[0].output, 4);
+            assert_eq!(models[0].cost, 6.0);
+            let sessions = crate::aggregator::aggregate_by_session_v2(warm.clone());
+            assert_eq!(sessions[0].totals.tokens, 17);
+            let graph = build_graph_from_messages(
+                warm,
+                Some(&pricing),
+                GraphPricingRequirement::Submission,
+                std::time::Instant::now(),
+                &crate::bucket_tz::BucketTimezone::Local,
+            )
+            .unwrap();
+            assert_eq!(graph.summary.total_tokens, 17);
+            assert_eq!(graph.summary.total_cost, 6.0);
+            assert!(graph.incomplete_cost_dates.is_empty());
+        }
+    }
+
+    #[test]
     fn workbuddy_counts_a_copied_provider_call_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut detailed = Vec::new();
