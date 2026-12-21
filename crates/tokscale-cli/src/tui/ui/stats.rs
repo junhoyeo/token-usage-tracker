@@ -106,7 +106,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             ])
             .split(area);
 
-        render_graph(frame, app, chunks[0], &scope);
+        render_graph(frame, app, chunks[0], &scope, false);
         render_stats_panel(frame, app, chunks[1], &scope);
         render_breakdown_panel(frame, app, chunks[2], &scope);
     } else if has_selected_cell {
@@ -116,7 +116,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             .constraints([Constraint::Min(12), Constraint::Length(12)])
             .split(area);
 
-        render_graph(frame, app, chunks[0], &scope);
+        render_graph(frame, app, chunks[0], &scope, true);
         render_breakdown_panel(frame, app, chunks[1], &scope);
     } else {
         // No cell selected: graph + full stats
@@ -125,12 +125,18 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             .constraints([Constraint::Min(12), Constraint::Length(12)])
             .split(area);
 
-        render_graph(frame, app, chunks[0], &scope);
+        render_graph(frame, app, chunks[0], &scope, false);
         render_stats_panel(frame, app, chunks[1], &scope);
     }
 }
 
-fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope) {
+fn render_graph(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    scope: &StatsScope,
+    show_period_cache_rate: bool,
+) {
     let theme_border = app.theme.border;
     let theme_accent = app.theme.accent;
     let theme_background = app.theme.background;
@@ -140,7 +146,7 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
     let is_narrow = app.is_narrow();
 
     let lang = app.settings.tui_language;
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_set(app.glyphs.border)
         .border_style(Style::default().fg(theme_border))
@@ -151,6 +157,14 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
                 .add_modifier(Modifier::BOLD),
         ))
         .style(Style::default().bg(theme_background));
+    if show_period_cache_rate && metric == GraphMetric::CacheHitRate {
+        let label = tr(lang, MessageKey::StatsPeriodCacheHitRate);
+        let rate = CacheMetric::HitRate.format(&scope.tokens, app.glyphs);
+        block = block.title_bottom(Line::from(vec![
+            Span::styled(format!(" {label} "), app.theme.secondary_text_style()),
+            Span::styled(format!("{rate} "), app.theme.count_style()),
+        ]));
+    }
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1182,6 +1196,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn short_selected_day_layout_shows_period_and_day_cache_rates() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = make_app();
+        app.current_tab = crate::tui::app::Tab::Stats;
+        app.stats.selection.borrow_mut().metric = GraphMetric::CacheHitRate;
+        let date = NaiveDate::from_ymd_opt(2026, 5, 29).unwrap();
+        app.data.stats_window = StatsWindow { end: date };
+        app.data.daily = [(date.pred_opt().unwrap(), 100, 0), (date, 0, 100)]
+            .into_iter()
+            .map(|(date, input, cache_read)| DailyUsage {
+                date,
+                tokens: TokenBreakdown {
+                    input,
+                    cache_read,
+                    ..Default::default()
+                },
+                cost: 0.0,
+                source_breakdown: Default::default(),
+                message_count: 1,
+                turn_count: 0,
+            })
+            .collect();
+        app.data.graph = Some(crate::tui::data::GraphData {
+            weeks: vec![app
+                .data
+                .daily
+                .iter()
+                .map(|day| {
+                    Some(ContributionDay {
+                        date: day.date,
+                        tokens: day.tokens.total(),
+                        cost: day.cost,
+                        intensity: 1.0,
+                    })
+                })
+                .collect()],
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| crate::tui::ui::render(frame, app))
+                .unwrap();
+        };
+        draw(&mut terminal, &mut app);
+        let target = app
+            .click_areas
+            .iter()
+            .find(|area| matches!(area.action, ClickAction::GraphCell { week: 0, day: 1 }))
+            .unwrap()
+            .rect;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: target.x,
+            row: target.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        draw(&mut terminal, &mut app);
+        let body: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(body.contains("Period cache hit rate 50.00%"), "{body}");
+        assert!(body.contains("Cache hit rate 100.00%"), "{body}");
     }
 
     #[test]
