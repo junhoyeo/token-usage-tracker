@@ -763,6 +763,8 @@ After the first sync, each account fetches new usage plus the hour before the ne
 
 Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pendingBackfill`. A healthy sync clears older operational warnings and reports any still-unchecked portion of the stored range. Fully checking that range clears the pending status. Run the explicit sync again to resume unfinished older windows. Background sync keeps its short default budget.
 
+`tokscale cursor sync` exits nonzero on a failed or incomplete sync, including with `--json`. In the JSON result, `synced` means at least one cache was written and `rows` counts events in the updated caches. Check `error` for accounts or date ranges that still need attention.
+
 Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, a V2 request fails, or V2 returns no rows or only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
 
 ### Antigravity Commands

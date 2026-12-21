@@ -15,16 +15,17 @@
 
 use super::{
     build_cursor_json_headers, cached_usage_events, cursor_cache_owner_hash,
-    cursor_http_client_builder, extract_user_id_from_session_token, fetch_cursor_usage_events_json,
-    read_cursor_body_with_cap, CursorUsageFetch, CURSOR_HTTP_TIMEOUT, CURSOR_MAX_JSON_BYTES,
-    CURSOR_MAX_JSON_PAGES, CURSOR_USAGE_CORRECTION_WINDOW_MS,
+    cursor_http_client_builder, error_is_reqwest_timeout, extract_user_id_from_session_token,
+    fetch_cursor_usage_events_json, read_cursor_response_bytes_with_cap, CursorUsageFetch,
+    CURSOR_HTTP_TIMEOUT, CURSOR_MAX_JSON_BYTES, CURSOR_MAX_JSON_PAGES,
+    CURSOR_USAGE_CORRECTION_WINDOW_MS,
 };
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Duration as DateDuration, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tokscale_core::sessions::cursor::{
     parse_cursor_usage_event_identity, parse_cursor_usage_event_metered_cents,
@@ -55,6 +56,9 @@ thread_local! {
 struct Page {
     data: Vec<Value>,
     pagination: Pagination,
+    // Flatten requires a JSON object rather than allowing sequence-form structs.
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +66,54 @@ struct Page {
 struct Pagination {
     has_more: bool,
     next_cursor: Option<String>,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn json_type(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "array",
+        Some(Value::Object(_)) => "object",
+    }
+}
+
+// Only include known key names and types. Arbitrary keys, JSON parser details,
+// and header values can contain account data even when the page is invalid.
+fn page_shape(value: &Value) -> String {
+    format!(
+        "root={}, data={}, pagination={}, pagination.hasMore={}, pagination.nextCursor={}, error={}, message={}",
+        json_type(Some(value)),
+        json_type(value.get("data")),
+        json_type(value.get("pagination")),
+        json_type(value.pointer("/pagination/hasMore")),
+        json_type(value.pointer("/pagination/nextCursor")),
+        json_type(value.get("error")),
+        json_type(value.get("message")),
+    )
+}
+
+fn response_media_type(headers: &reqwest::header::HeaderMap) -> &'static str {
+    let Some(header) = headers.get(reqwest::header::CONTENT_TYPE) else {
+        return "missing";
+    };
+    match header
+        .to_str()
+        .ok()
+        .and_then(|text| text.split(';').next())
+        .map(|media| media.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("application/json") => "application/json",
+        Some("application/problem+json") => "application/problem+json",
+        Some("text/html") => "text/html",
+        Some("text/plain") => "text/plain",
+        _ => "other",
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,6 +129,14 @@ struct HistoryCoverage {
     checked_from_ms: Option<i64>,
     /// Exclusive end of that contiguous range.
     checked_to_ms: Option<i64>,
+}
+
+impl HistoryCoverage {
+    fn range(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let from = DateTime::from_timestamp_millis(self.checked_from_ms?)?;
+        let to = DateTime::from_timestamp_millis(self.checked_to_ms?)?;
+        (from < to).then_some((from, to))
+    }
 }
 
 /// Explicit `--billing-since` target that has not been fully covered yet.
@@ -100,6 +160,8 @@ struct BillingMeta {
     last_warning: Option<String>,
     /// Optional structured remainder of a manual backfill request.
     pending_backfill: Option<PendingBackfill>,
+    /// Event timestamps whose disjoint correction windows still need a full walk.
+    pending_corrections_ms: BTreeSet<i64>,
 }
 
 // Pending overlap and coverage alone do not replace a reportable legacy ledger.
@@ -170,53 +232,35 @@ pub(super) async fn sync_account(
         .unwrap_or_else(Utc::now);
     #[cfg(not(test))]
     let end = Utc::now();
+    let end = DateTime::from_timestamp_millis(end.timestamp_millis())
+        .context("Invalid billing sync end time")?;
     let budget = timeout.unwrap_or(CURSOR_HTTP_TIMEOUT);
     let billing = match fetch_billing(
         &fetch.session_token,
         &cached,
-        meta.alternate_owner.clone(),
         end,
         fetch.billing_since,
-        &meta.history,
+        &meta,
         budget,
     )
     .await
     {
         Ok(Some(result)) => result,
-        Ok(None) => {
-            // Only a real V2 ledger blocks unavailable→legacy fallback. Coverage
-            // from an empty inspected window must not freeze the legacy report.
-            ensure!(
-                !ledger_established,
-                "Cursor Billing V2 is no longer available for this account"
+        failure => {
+            let reason = failure.err().map_or_else(
+                || "Cursor Billing V2 is unavailable for this account".to_owned(),
+                |error| error.to_string(),
             );
-            let legacy = legacy_fetch().await?;
-            return Ok(finish_legacy_fallback(
-                legacy,
-                meta,
+            return finish_failed_billing_sync(
+                &reason,
+                existing,
                 fetch.billing_since,
                 end,
-                "Cursor Billing V2 is unavailable; kept legacy usage".to_owned(),
-            ));
-        }
-        Err(error) => {
-            let timed_out = error.to_string().contains("timed out");
-            if ledger_established {
-                return Err(error);
-            }
-            let legacy = legacy_fetch().await?;
-            let operational = if timed_out {
-                "Cursor Billing V2 incomplete (timed out); kept legacy usage".to_owned()
-            } else {
-                format!("Cursor Billing V2 incomplete ({error}); kept legacy usage")
-            };
-            return Ok(finish_legacy_fallback(
-                legacy,
                 meta,
-                fetch.billing_since,
-                end,
-                operational,
-            ));
+                legacy_fetch,
+                &cached,
+            )
+            .await;
         }
     };
 
@@ -287,67 +331,83 @@ pub(super) async fn sync_account(
         .alternate_owner
         .clone()
         .or(meta.alternate_owner.take());
+    meta.pending_corrections_ms = billing.pending_corrections_ms;
     record_explicit_backfill_progress(&mut meta, fetch.billing_since, end);
-    let walk_warning = billing.walk_error.as_ref().map(|error| {
-        format_backfill_progress_warning(error, fetch.billing_since, end, &meta.history)
-    });
     // Current-round errors replace prior operational text (no concatenation).
     // Unfinished manual backfill keeps a recomputed hint from structured bounds;
     // old caches without pendingBackfill treat lastWarning as transient.
-    meta.last_warning = resolve_last_warning(legacy_warning, walk_warning, &meta);
+    meta.last_warning = resolve_last_warning(legacy_warning, billing.walk_error, &meta);
     merge_billing(cached, billing.events, meta)
 }
 
-fn format_backfill_progress_warning(
-    error: &str,
+async fn finish_failed_billing_sync<Fut>(
+    reason: &str,
+    existing: Option<&str>,
     billing_since: Option<DateTime<Utc>>,
     end: DateTime<Utc>,
-    history: &HistoryCoverage,
-) -> String {
-    let Some(since) = billing_since else {
-        return error.to_owned();
+    mut meta: BillingMeta,
+    legacy_fetch: impl FnOnce() -> Fut,
+    cached: &[Value],
+) -> Result<String>
+where
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let ledger_established = billing_v2_ledger_present(cached);
+    if ledger_established && billing_since.is_none() {
+        bail!("{reason}");
+    }
+    record_explicit_backfill_progress(&mut meta, billing_since, end);
+    let warning = |reason: &str| {
+        resolve_last_warning(None, Some(reason.to_owned()), &meta)
+            .expect("current warning is present")
     };
-    let remaining = backfill_windows(since, end, history);
-    format!(
-        "{error}; {}",
-        format_coverage_and_pending(since, end, history, &remaining)
-    )
+    if ledger_established {
+        // Keep the existing ledger and record the explicit retry target,
+        // including when the first outstanding window fails again.
+        meta.last_warning = Some(warning(&format!("{reason}; kept cached Billing V2 usage")));
+        return rewrite_billing_meta(existing.context("Missing Cursor Billing V2 cache")?, &meta);
+    }
+    let legacy = match legacy_fetch().await {
+        Ok(legacy) => match parse_usage_events_array(&legacy) {
+            Some(events) if !events.is_empty() || cached.is_empty() => {
+                let operational = format!("{reason}; kept legacy usage");
+                let warning = warning(&operational);
+                return Ok(with_billing_warning(legacy, meta, &warning));
+            }
+            Some(_) => "returned no events".to_owned(),
+            None => "returned an invalid response".to_owned(),
+        },
+        Err(error) => format!("failed ({error})"),
+    };
+    let reasons = format!("{reason}; Cursor legacy usage refresh {legacy}");
+    if let Some(existing) = existing.filter(|json| parse_usage_events_array(json).is_some()) {
+        meta.last_warning = Some(warning(&format!("{reasons}; kept cached usage")));
+        return rewrite_billing_meta(existing, &meta);
+    }
+    bail!("{}", warning(&reasons));
 }
 
 fn format_coverage_and_pending(
-    since: DateTime<Utc>,
-    end: DateTime<Utc>,
     history: &HistoryCoverage,
     remaining: &[(DateTime<Utc>, DateTime<Utc>)],
 ) -> String {
-    let checked = match (history.checked_from_ms, history.checked_to_ms) {
-        (Some(from), Some(to)) => format!(
-            "checked coverage {}..{}",
-            DateTime::from_timestamp_millis(from)
-                .unwrap_or(since)
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-            DateTime::from_timestamp_millis(to)
-                .unwrap_or(end)
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
-        ),
-        _ => "no completed coverage yet".to_owned(),
+    let range = |from: DateTime<Utc>, to: DateTime<Utc>| {
+        format!(
+            "{}..{}",
+            from.to_rfc3339_opts(SecondsFormat::Millis, true),
+            to.to_rfc3339_opts(SecondsFormat::Millis, true),
+        )
     };
-    if remaining.is_empty() {
-        return checked;
-    }
-    let pending_start = remaining
+    let checked = history
+        .range()
+        .map(|(from, to)| format!("checked coverage {}", range(from, to)))
+        .unwrap_or_else(|| "no completed coverage yet".to_owned());
+    let pending = remaining
         .iter()
-        .map(|(start, _)| *start)
-        .min()
-        .unwrap_or(since)
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
-    let pending_end = remaining
-        .iter()
-        .map(|(_, stop)| *stop)
-        .max()
-        .unwrap_or(end)
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
-    format!("{checked}; still pending {pending_start}..{pending_end}")
+        .map(|&(from, to)| range(from, to))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{checked}; still pending {pending}")
 }
 
 fn pending_backfill_remaining(
@@ -360,7 +420,7 @@ fn pending_backfill_remaining(
     let Some(to) = DateTime::from_timestamp_millis(pending.to_ms) else {
         return Vec::new();
     };
-    backfill_windows(from, to, history)
+    uncovered_ranges(from, to, history)
 }
 
 fn clear_pending_backfill_if_covered(meta: &mut BillingMeta) {
@@ -382,7 +442,7 @@ fn record_explicit_backfill_progress(
     end: DateTime<Utc>,
 ) {
     if let Some(since) = billing_since {
-        let remaining = backfill_windows(since, end, &meta.history);
+        let remaining = uncovered_ranges(since, end, &meta.history);
         if !remaining.is_empty() {
             let from_ms = since.timestamp_millis();
             let to_ms = end.timestamp_millis();
@@ -403,24 +463,20 @@ fn resolve_last_warning(
     walk_warning: Option<String>,
     meta: &BillingMeta,
 ) -> Option<String> {
-    let current = [legacy_warning, walk_warning]
+    let progress = meta.pending_backfill.as_ref().and_then(|pending| {
+        let remaining = pending_backfill_remaining(pending, &meta.history);
+        let since = DateTime::from_timestamp_millis(pending.from_ms)?.date_naive();
+        (!remaining.is_empty()).then(|| {
+            format!(
+                "Cursor Billing V2 backfill incomplete; {}; to resume, rerun `tokscale cursor sync --billing-since {since}` (UTC)",
+                format_coverage_and_pending(&meta.history, &remaining)
+            )
+        })
+    });
+    [legacy_warning, walk_warning, progress]
         .into_iter()
         .flatten()
-        .reduce(|previous, next| format!("{previous}; {next}"));
-    if current.is_some() {
-        return current;
-    }
-    let pending = meta.pending_backfill.as_ref()?;
-    let remaining = pending_backfill_remaining(pending, &meta.history);
-    if remaining.is_empty() {
-        return None;
-    }
-    let since = DateTime::from_timestamp_millis(pending.from_ms)?;
-    let end = DateTime::from_timestamp_millis(pending.to_ms)?;
-    Some(format!(
-        "Cursor Billing V2 backfill incomplete; {}",
-        format_coverage_and_pending(since, end, &meta.history, &remaining)
-    ))
+        .reduce(|previous, next| format!("{previous}; {next}"))
 }
 
 fn rewrite_billing_meta(existing: &str, meta: &BillingMeta) -> Result<String> {
@@ -434,6 +490,7 @@ fn rewrite_billing_meta(existing: &str, meta: &BillingMeta) -> Result<String> {
 struct FetchedBilling {
     events: BillingEvents,
     completed_windows: Vec<(i64, i64)>,
+    pending_corrections_ms: BTreeSet<i64>,
     /// Set when a later window failed after earlier windows completed.
     walk_error: Option<String>,
 }
@@ -451,10 +508,9 @@ fn billing_endpoint() -> String {
 async fn fetch_billing(
     token: &str,
     cached: &[Value],
-    alternate_owner: Option<String>,
     end: DateTime<Utc>,
     billing_since: Option<DateTime<Utc>>,
-    history: &HistoryCoverage,
+    meta: &BillingMeta,
     budget: Duration,
 ) -> Result<Option<FetchedBilling>> {
     let mut headers = build_cursor_json_headers(token);
@@ -467,7 +523,7 @@ async fn fetch_billing(
         .build()?;
     let session_user = extract_user_id_from_session_token(token);
     let mut billing = BillingEvents {
-        alternate_owner,
+        alternate_owner: meta.alternate_owner.clone(),
         ..BillingEvents::default()
     };
     let mut remaining_bytes = CURSOR_MAX_JSON_BYTES;
@@ -476,38 +532,27 @@ async fn fetch_billing(
     let endpoint = billing_endpoint();
     let started = std::time::Instant::now();
 
-    let mut windows = incremental_windows(cached, end);
-    if let Some(since) = billing_since {
-        windows.extend(backfill_windows(since, end, history));
-    }
-    windows = coalesce_windows(windows);
-    // With an existing checked_from, walk earlier gaps adjacent-first so each
-    // success can extend coverage immediately. Fresh coverage keeps the
-    // oldest-first order from coalesce (first success still seeds the range).
-    windows = order_coverage_windows(windows, history);
+    let mut pending_corrections_ms = meta.pending_corrections_ms.clone();
+    let windows = billing_windows(
+        cached,
+        end,
+        billing_since,
+        &meta.history,
+        &mut pending_corrections_ms,
+    );
     ensure!(
         windows.iter().all(|(start, end)| (*end - *start) <= WINDOW),
         "Cursor Billing V2 request window exceeds seven days"
     );
-    if windows.is_empty() {
-        return Ok(Some(FetchedBilling {
-            events: billing,
-            completed_windows,
-            walk_error: None,
-        }));
-    }
-
+    let mut walk_error = None;
     for (start, window_end) in windows {
         let elapsed = started.elapsed();
         if elapsed >= budget {
             if completed_windows.is_empty() {
                 bail!("Cursor Billing V2 sync timed out");
             }
-            return Ok(Some(FetchedBilling {
-                events: billing,
-                completed_windows,
-                walk_error: Some("Cursor Billing V2 sync timed out".to_owned()),
-            }));
+            walk_error = Some("Cursor Billing V2 sync timed out".to_owned());
+            break;
         }
         let start_ms = start.timestamp_millis();
         let end_ms = window_end.timestamp_millis();
@@ -533,41 +578,45 @@ async fn fetch_billing(
             completed_windows.is_empty(),
             remaining,
         )
-        .await;
+        .await
+        .and_then(|outcome| {
+            ensure!(
+                !window_billing.events.iter().any(|(id, event)| {
+                    billing
+                        .events
+                        .get(id)
+                        .is_some_and(|previous| previous != event)
+                }),
+                "Conflicting snapshots in Cursor Billing V2 response"
+            );
+            Ok(outcome)
+        });
         match walk {
             Ok(WindowWalk::Unavailable) => return Ok(None),
             Ok(WindowWalk::Complete) => {
                 billing.alternate_owner = window_billing
                     .alternate_owner
                     .or(billing.alternate_owner.take());
-                for (id, event) in window_billing.events {
-                    if let Some(previous) = billing.events.get(&id) {
-                        ensure!(
-                            previous == &event,
-                            "Conflicting snapshots in Cursor Billing V2 response"
-                        );
-                    } else {
-                        billing.events.insert(id, event);
-                    }
-                }
+                billing.events.extend(window_billing.events);
                 completed_windows.push((start_ms, end_ms));
+                pending_corrections_ms.retain(|&event| {
+                    !(start_ms <= event - CURSOR_USAGE_CORRECTION_WINDOW_MS && event < end_ms)
+                });
             }
             Err(error) => {
                 if completed_windows.is_empty() {
                     return Err(error);
                 }
-                return Ok(Some(FetchedBilling {
-                    events: billing,
-                    completed_windows,
-                    walk_error: Some(error.to_string()),
-                }));
+                walk_error = Some(error.to_string());
+                break;
             }
         }
     }
     Ok(Some(FetchedBilling {
         events: billing,
         completed_windows,
-        walk_error: None,
+        pending_corrections_ms,
+        walk_error,
     }))
 }
 
@@ -617,109 +666,165 @@ async fn fetch_billing_window(
         if let Some(cursor) = cursor.as_deref() {
             request = request.query(&[("cursor", cursor)]);
         }
-        let response = tokio::time::timeout(remaining, request.send())
+        let page_number = *pages - pages_before + 1;
+        // Reqwest's per-request timeout includes reading the body, not only the
+        // headers, and cannot outlast either the walk budget or the HTTP cap.
+        let response = request
+            .timeout(remaining.min(CURSOR_HTTP_TIMEOUT))
+            .send()
             .await
-            .map_err(|_| anyhow::anyhow!("Cursor Billing V2 sync timed out"))?
-            .map_err(|error| error.without_url())?;
-        let status = response.status();
-        #[cfg(test)]
-        eprintln!(
-            "Cursor Billing V2 page {} returned HTTP {status}",
-            *pages + 1
-        );
-        if first_overall_window
-            && *pages == pages_before
-            && matches!(status.as_u16(), 401 | 403 | 404 | 405)
+            .map_err(|error| {
+                let reason = if error.is_timeout() {
+                    "request timed out"
+                } else if error.is_connect() {
+                    "connection failed"
+                } else {
+                    "request failed"
+                };
+                anyhow::anyhow!("Cursor Billing V2 page {page_number}: {reason}")
+            })?;
+        let status = response.status().as_u16();
+        let media_type = response_media_type(response.headers());
+        let context = || format!("page {page_number}, HTTP {status}, content type {media_type}");
+        if first_overall_window && *pages == pages_before && matches!(status, 401 | 403 | 404 | 405)
         {
             return Ok(WindowWalk::Unavailable);
         }
         ensure!(
-            status.is_success(),
-            "Cursor Billing V2 returned HTTP {status}"
+            response.status().is_success(),
+            "Cursor Billing V2 returned HTTP {status} (page {page_number}, content type {media_type})"
         );
-        let body = read_cursor_body_with_cap(response, *remaining_bytes, "billing items JSON")
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", super::cursor_sync_error_text(&error)))?;
+        let body =
+            read_cursor_response_bytes_with_cap(response, *remaining_bytes, "billing items JSON")
+                .await
+                .map_err(|error| {
+                    if error_is_reqwest_timeout(&error) {
+                        anyhow::anyhow!("Cursor Billing V2 response timed out ({})", context())
+                    } else {
+                        // Only the top-level read/cap error is safe, not the transport chain.
+                        anyhow::anyhow!("{error} ({})", context())
+                    }
+                })?;
         *remaining_bytes -= body.len();
         *pages += 1;
-        let page: Page = serde_json::from_str(&body).context("Invalid Cursor Billing V2 page")?;
-        for row in page.data {
+        let Page {
+            data, pagination, ..
+        } = serde_json::from_slice(&body).map_err(|_| {
+            let shape = serde_json::from_slice::<Value>(&body)
+                .map(|value| page_shape(&value))
+                .unwrap_or_else(|_| "expected JSON".to_owned());
+            anyhow::anyhow!("Invalid Cursor Billing V2 page ({}): {shape}", context())
+        })?;
+        for row in &data {
             collect_event(
                 billing,
-                &row,
+                row,
                 session_user,
                 start.timestamp_millis(),
                 window_end.timestamp_millis(),
-            )?;
+            )
+            .map_err(|error| anyhow::anyhow!("{error} ({})", context()))?;
         }
-        let Some(next) = page
-            .pagination
-            .next_cursor
-            .filter(|cursor| !cursor.is_empty())
-        else {
+        let Some(next) = pagination.next_cursor.filter(|value| !value.is_empty()) else {
             ensure!(
-                !page.pagination.has_more,
-                "Cursor Billing V2 page is missing its next cursor"
+                !pagination.has_more,
+                "Cursor Billing V2 page is missing its next cursor ({})",
+                context()
             );
             break;
         };
         ensure!(
-            page.pagination.has_more && seen_cursors.insert(next.clone()),
-            "Cursor Billing V2 pagination did not advance"
+            pagination.has_more && seen_cursors.insert(next.clone()),
+            "Cursor Billing V2 pagination did not advance ({})",
+            context()
         );
         cursor = Some(next);
     }
     Ok(WindowWalk::Complete)
 }
 
-fn incremental_windows(
+fn billing_windows(
     cached: &[Value],
     end: DateTime<Utc>,
+    billing_since: Option<DateTime<Utc>>,
+    history: &HistoryCoverage,
+    pending_corrections_ms: &mut BTreeSet<i64>,
 ) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
-    let mut start = window_start(cached, end);
-    let mut windows = Vec::new();
+    let covered = history.range();
+    let mut older = Vec::new();
+    if let Some(since) = billing_since.filter(|since| *since < end) {
+        let mut stop = covered.map_or(end, |(from, _)| from);
+        while stop > since {
+            let start = (stop - WINDOW).max(since);
+            older.push((start, stop));
+            stop = start;
+        }
+    }
+
+    let correction = DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS);
+    let newest = newest_billing_event(cached, end);
+    let mut start = match covered {
+        Some((from, to)) if from < end => {
+            // Coverage controls forward progress; the newest row can lag far behind.
+            let frontier = (to.min(end) - correction).max(from);
+            match newest {
+                Some(event) if event < frontier => {
+                    pending_corrections_ms.insert(event.timestamp_millis());
+                    frontier
+                }
+                Some(event) => frontier.min(event - correction),
+                None => frontier,
+            }
+        }
+        _ => newest.map_or(end - WINDOW, |event| event - correction),
+    };
+    let mut windows = older;
     while start < end {
-        let window_end = (start + WINDOW).min(end);
-        windows.push((start, window_end));
-        start = window_end;
+        let stop = (start + WINDOW).min(end);
+        windows.push((start, stop));
+        start = stop;
+    }
+    if covered.is_none() {
+        // The first walk must seed a contiguous range from oldest to newest.
+        windows = coalesce_windows(windows);
+    }
+    // Disjoint corrections must not consume the forward walk's budget first.
+    for event in pending_corrections_ms
+        .iter()
+        .filter_map(|&ms| DateTime::from_timestamp_millis(ms))
+    {
+        if event >= end {
+            continue;
+        }
+        let start = event - correction;
+        // Include the event even when the provider uses an exclusive end.
+        let stop = event + DateDuration::milliseconds(1);
+        if !windows
+            .iter()
+            .any(|&(from, to)| from <= start && stop <= to)
+        {
+            windows.push((start, stop));
+        }
     }
     windows
 }
 
-fn backfill_windows(
+/// Unchecked portions of the requested interval, excluding any already covered middle.
+fn uncovered_ranges(
     since: DateTime<Utc>,
     end: DateTime<Utc>,
     history: &HistoryCoverage,
 ) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
-    let target = since.min(end);
-    if let (Some(from), Some(to)) = (history.checked_from_ms, history.checked_to_ms) {
-        if from <= target.timestamp_millis() && to >= end.timestamp_millis() {
-            return Vec::new();
-        }
+    if since >= end {
+        return Vec::new();
     }
-    let mut windows = Vec::new();
-    // Walk older than the contiguous covered prefix.
-    let mut cursor = history
-        .checked_from_ms
-        .and_then(DateTime::from_timestamp_millis)
-        .unwrap_or(end);
-    while cursor > target {
-        let window_start = (cursor - WINDOW).max(target);
-        windows.push((window_start, cursor));
-        cursor = window_start;
-    }
-    // Resume the unfinished suffix after a partially completed coverage range.
-    if let Some(to) = history.checked_to_ms {
-        if to < end.timestamp_millis() {
-            let mut start = DateTime::from_timestamp_millis(to).unwrap_or(end);
-            while start < end {
-                let window_end = (start + WINDOW).min(end);
-                windows.push((start, window_end));
-                start = window_end;
-            }
-        }
-    }
-    windows
+    let Some((from, to)) = history.range() else {
+        return vec![(since, end)];
+    };
+    [(since, from.min(end)), (to.max(since), end)]
+        .into_iter()
+        .filter(|(start, stop)| start < stop)
+        .collect()
 }
 
 fn coalesce_windows(
@@ -756,41 +861,14 @@ fn coalesce_windows(
     out
 }
 
-/// Reorder normalized windows so older gaps before an existing checked_from are
-/// requested adjacent-first. Forward/suffix windows keep ascending order.
-fn order_coverage_windows(
-    windows: Vec<(DateTime<Utc>, DateTime<Utc>)>,
-    history: &HistoryCoverage,
-) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
-    let Some(from) = history
-        .checked_from_ms
-        .and_then(DateTime::from_timestamp_millis)
-    else {
-        return windows;
-    };
-    let mut earlier = Vec::new();
-    let mut rest = Vec::new();
-    for (start, end) in windows {
-        if end <= from {
-            earlier.push((start, end));
-        } else {
-            rest.push((start, end));
-        }
-    }
-    earlier.reverse();
-    earlier.extend(rest);
-    earlier
-}
-
-fn window_start(cached: &[Value], end: DateTime<Utc>) -> DateTime<Utc> {
+fn newest_billing_event(cached: &[Value], end: DateTime<Utc>) -> Option<DateTime<Utc>> {
     cached
         .iter()
         .filter(|row| is_billing_event(row))
         .filter_map(event_timestamp)
         .filter(|ms| *ms > 0 && *ms < end.timestamp_millis())
         .max()
-        .and_then(|ms| DateTime::from_timestamp_millis(ms - CURSOR_USAGE_CORRECTION_WINDOW_MS))
-        .unwrap_or(end - WINDOW)
+        .and_then(DateTime::from_timestamp_millis)
 }
 
 fn collect_event(
@@ -800,7 +878,18 @@ fn collect_event(
     start: i64,
     end: i64,
 ) -> Result<()> {
-    if row["product"] != "cursor" || row["chargeCategory"] != "usage" {
+    let product = row["product"]
+        .as_str()
+        .filter(|product| !product.is_empty())
+        .context("Cursor billing item has an invalid product field")?;
+    if product != "cursor" {
+        return Ok(());
+    }
+    let category = row["chargeCategory"]
+        .as_str()
+        .filter(|category| !category.is_empty())
+        .context("Cursor billing item has an invalid chargeCategory field")?;
+    if category != "usage" {
         return Ok(());
     }
     let id = row["billingItemId"]
@@ -1207,6 +1296,13 @@ fn read_billing_meta(existing: Option<&str>) -> BillingMeta {
                 to_ms: value.get("toMs")?.as_i64()?,
             })
         }),
+        pending_corrections_ms: meta["pendingCorrectionsMs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .filter(|&ms| ms > 0 && DateTime::from_timestamp_millis(ms).is_some())
+            .collect(),
     }
 }
 
@@ -1226,6 +1322,9 @@ fn serialize_meta(meta: &BillingMeta) -> Value {
             "fromMs": pending.from_ms,
             "toMs": pending.to_ms,
         });
+    }
+    if !meta.pending_corrections_ms.is_empty() {
+        value["pendingCorrectionsMs"] = json!(meta.pending_corrections_ms);
     }
     value
 }
@@ -1283,7 +1382,8 @@ fn finish_legacy_fallback(
     operational: String,
 ) -> String {
     record_explicit_backfill_progress(&mut meta, billing_since, end);
-    let warning = format_backfill_progress_warning(&operational, billing_since, end, &meta.history);
+    let warning =
+        resolve_last_warning(None, Some(operational), &meta).expect("current warning is present");
     with_billing_warning(legacy_json, meta, &warning)
 }
 
@@ -1321,6 +1421,15 @@ mod tests {
         fn drop(&mut self) {
             BILLING_ENDPOINT_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
         }
+    }
+
+    fn fixture_billing_windows(
+        cached: &[Value],
+        end: DateTime<Utc>,
+        billing_since: Option<DateTime<Utc>>,
+        history: &HistoryCoverage,
+    ) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        billing_windows(cached, end, billing_since, history, &mut BTreeSet::new())
     }
 
     fn event(id: &str, owner: &str, at: i64, tokens: u64) -> Value {
@@ -1377,6 +1486,13 @@ mod tests {
     fn serve_billing_pages_delayed(
         pages: Vec<(u16, Vec<u8>, Duration)>,
     ) -> (String, Arc<Mutex<Vec<String>>>, EndpointOverride) {
+        serve_billing_pages_with_delay(pages, false)
+    }
+
+    fn serve_billing_pages_with_delay(
+        pages: Vec<(u16, Vec<u8>, Duration)>,
+        delay_body: bool,
+    ) -> (String, Arc<Mutex<Vec<String>>>, EndpointOverride) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1392,7 +1508,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&request[..read]).into_owned());
-                if !delay_before.is_zero() {
+                if !delay_body && !delay_before.is_zero() {
                     std::thread::sleep(delay_before);
                 }
                 let head = format!(
@@ -1400,6 +1516,9 @@ mod tests {
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
+                if delay_body && !delay_before.is_zero() {
+                    std::thread::sleep(delay_before);
+                }
                 let _ = stream.write_all(&body);
                 let _ = stream.flush();
                 std::thread::sleep(Duration::from_millis(50));
@@ -1670,14 +1789,14 @@ mod tests {
             checked_from_ms: Some((end - DateDuration::days(7)).timestamp_millis()),
             checked_to_ms: Some(end.timestamp_millis()),
         };
-        let windows = backfill_windows(since, end, &history);
+        let windows = fixture_billing_windows(&[], end, Some(since), &history);
         assert!(!windows.is_empty());
         assert_eq!(
             windows[0].1.timestamp_millis(),
             history.checked_from_ms.unwrap()
         );
         assert!(windows.iter().all(|(start, stop)| *start < *stop));
-        assert!(windows.last().unwrap().0 <= since);
+        assert!(windows.iter().any(|&(start, _)| start == since));
     }
 
     #[test]
@@ -1693,10 +1812,9 @@ mod tests {
         let result = runtime.block_on(fetch_billing(
             "user_test::token",
             &cached_usage_events(Some(&legacy)),
-            None,
             DateTime::from_timestamp_millis(AT).unwrap(),
             None,
-            &HistoryCoverage::default(),
+            &BillingMeta::default(),
             Duration::from_secs(10),
         ))?;
         assert!(result.is_none());
@@ -1717,23 +1835,62 @@ mod tests {
     fn m3_mid_pagination_failure_does_not_complete_window() -> Result<()> {
         let item = event("a", "session", AT - 1_000, 7);
         let page1 = billing_page(vec![item], true, Some("cursor-2"));
-        let (_url, requests, _guard) =
-            serve_billing_pages(vec![(200, page1), (500, b"boom".to_vec())]);
+        let page2 = serde_json::to_vec(&json!({
+            "data": [],
+            "pagination": {"hasMore": "private-value", "nextCursor": "private-cursor"},
+            "private-key": {"error": "private-account-data"},
+        }))?;
+        let (_url, requests, _guard) = serve_billing_pages(vec![(200, page1), (200, page2)]);
         let runtime = tokio::runtime::Runtime::new()?;
         let end = DateTime::from_timestamp_millis(AT).unwrap();
         let err = runtime
             .block_on(fetch_billing(
                 "user_test::token",
                 &[],
-                None,
                 end,
                 None,
-                &HistoryCoverage::default(),
+                &BillingMeta::default(),
                 Duration::from_secs(10),
             ))
-            .expect_err("page-2 500 must fail the walk");
-        assert!(err.to_string().contains("500"), "{err}");
+            .expect_err("malformed page 2 must not complete the window");
+        let diagnostic = format!("{err:#}");
+        assert!(
+            diagnostic.contains("page 2, HTTP 200, content type application/json"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("pagination.hasMore=string"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("private-"), "{diagnostic}");
         assert_eq!(requests.lock().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_success_responses_do_not_count_as_empty_windows() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let malformed: &[&[u8]] = &[
+            b"<html>synthetic logged-out response</html>",
+            br#"[[],[false,null]]"#,
+            br#"{"data":[],"pagination":[false,null]}"#,
+            br#"{"data":null,"data":[],"pagination":{"hasMore":false}}"#,
+            br#"{"data":[null],"pagination":{"hasMore":false}}"#,
+            br#"{"data":[{"product":"cursor"}],"pagination":{"hasMore":false}}"#,
+        ];
+        for body in malformed {
+            let (_url, _requests, _guard) = serve_billing_pages(vec![(200, body.to_vec())]);
+            let result = runtime.block_on(fetch_billing(
+                "user_test::token",
+                &[],
+                end,
+                None,
+                &BillingMeta::default(),
+                Duration::from_secs(1),
+            ));
+            assert!(result.is_err(), "must reject malformed page: {result:?}");
+        }
         Ok(())
     }
 
@@ -1752,10 +1909,10 @@ mod tests {
     }
 
     #[test]
-    fn h2_mock_backfill_is_idempotent_across_complete_windows() -> Result<()> {
+    fn explicit_rerun_fetches_correction_overlap_and_new_suffix_together() -> Result<()> {
         let end = DateTime::from_timestamp_millis(AT).unwrap();
         let older_at = (end - DateDuration::days(10)).timestamp_millis();
-        let recent_at = (end - DateDuration::days(1)).timestamp_millis();
+        let recent_at = (end - DateDuration::minutes(1)).timestamp_millis();
         let recent = event("recent", "session", recent_at, 7);
         let older = event("older", "session", older_at, 8);
         // Windows are sorted oldest-first: backfill chunk then incremental chunk.
@@ -1770,10 +1927,9 @@ mod tests {
             .block_on(fetch_billing(
                 "user_test::token",
                 &[],
-                None,
                 end,
                 Some(since),
-                &HistoryCoverage::default(),
+                &BillingMeta::default(),
                 Duration::from_secs(10),
             ))?
             .expect("v2 available");
@@ -1793,23 +1949,42 @@ mod tests {
         assert!(covered.checked_from_ms.is_some());
         assert!(covered.checked_to_ms.is_some());
 
-        // Repeat backfill: coverage already reaches `since`, so only incremental runs.
-        let second_pages = vec![(200, billing_page(vec![recent], false, None))];
+        // Same explicit backfill, a little later: the single forward request
+        // must reread the corrected item and include the newly available item.
+        let later_end = end + DateDuration::minutes(5);
+        let second_pages = vec![(
+            200,
+            billing_page(
+                vec![
+                    event("recent", "session", recent_at, 9),
+                    event(
+                        "new",
+                        "session",
+                        (end + DateDuration::minutes(1)).timestamp_millis(),
+                        2,
+                    ),
+                ],
+                false,
+                None,
+            ),
+        )];
         let (_url2, requests2, _guard2) = serve_billing_pages(second_pages);
         let second = runtime
             .block_on(fetch_billing(
                 "user_test::token",
                 &cached_usage_events(Some(&merged)),
-                None,
-                end,
+                later_end,
                 Some(since),
-                &covered,
+                &BillingMeta {
+                    history: covered.clone(),
+                    ..BillingMeta::default()
+                },
                 Duration::from_secs(10),
             ))?
             .expect("v2 available");
         assert_eq!(requests2.lock().unwrap().len(), 1);
         assert!(
-            backfill_windows(since, end, &covered).is_empty(),
+            uncovered_ranges(since, end, &covered).is_empty(),
             "completed coverage must not re-queue older backfill windows"
         );
         let again = merge_billing(
@@ -1817,13 +1992,18 @@ mod tests {
             second.events,
             read_billing_meta(Some(&merged)),
         )?;
-        let ids: HashSet<_> = cached_usage_events(Some(&again))
+        let events = cached_usage_events(Some(&again));
+        assert_eq!(events.len(), 3);
+        assert!(events
             .iter()
-            .filter_map(|row| row["usageEventId"].as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains("billing-v2:recent"));
-        assert!(ids.contains("billing-v2:older"));
+            .any(|row| row["usageEventId"] == "billing-v2:recent"
+                && row["tokenUsage"]["inputTokens"] == 9));
+        assert!(events
+            .iter()
+            .any(|row| row["usageEventId"] == "billing-v2:older"));
+        assert!(events
+            .iter()
+            .any(|row| row["usageEventId"] == "billing-v2:new"));
         Ok(())
     }
 
@@ -2335,12 +2515,10 @@ mod tests {
             },
         )?;
 
-        let planned = order_coverage_windows(
-            coalesce_windows({
-                let mut windows = incremental_windows(&cached_usage_events(Some(&seed)), end);
-                windows.extend(backfill_windows(since, end, &history));
-                windows
-            }),
+        let planned = fixture_billing_windows(
+            &cached_usage_events(Some(&seed)),
+            end,
+            Some(since),
             &history,
         );
         let earlier: Vec<_> = planned
@@ -2404,7 +2582,12 @@ mod tests {
             (end - DateDuration::minutes(30)).timestamp_millis(),
             2,
         );
-        let incremental_plan = incremental_windows(&cached_usage_events(Some(&partial)), end);
+        let incremental_plan = fixture_billing_windows(
+            &cached_usage_events(Some(&partial)),
+            end,
+            None,
+            &read_billing_meta(Some(&partial)).history,
+        );
         let mut incremental_pages: Vec<(u16, Vec<u8>)> = incremental_plan
             .iter()
             .map(|_| (200, billing_page(vec![], false, None)))
@@ -2453,16 +2636,16 @@ mod tests {
         let _ = after_partial;
 
         // Explicit resume finishes the remaining windows and clears structured state.
-        let remaining = backfill_windows(since, end, &incremental_meta.history);
-        assert!(!remaining.is_empty());
-        let resume_pages: Vec<(u16, Vec<u8>)> = {
-            let mut planned = incremental_windows(&cached_usage_events(Some(&incremental)), end);
-            planned.extend(remaining.iter().copied());
-            order_coverage_windows(coalesce_windows(planned), &incremental_meta.history)
-                .into_iter()
-                .map(|_| (200, billing_page(vec![], false, None)))
-                .collect()
-        };
+        assert!(!uncovered_ranges(since, end, &incremental_meta.history).is_empty());
+        let resume_pages = fixture_billing_windows(
+            &cached_usage_events(Some(&incremental)),
+            end,
+            Some(since),
+            &incremental_meta.history,
+        )
+        .into_iter()
+        .map(|_| (200, billing_page(vec![], false, None)))
+        .collect();
         let (_resume_url, _resume_requests, _resume_guard) = serve_billing_pages(resume_pages);
         let completed = runtime.block_on(sync_account(
             CursorUsageFetch {
@@ -2478,7 +2661,7 @@ mod tests {
         let completed_meta = read_billing_meta(Some(&completed));
         assert!(completed_meta.pending_backfill.is_none());
         assert!(sync_warning_from_cache(&completed).is_none());
-        assert!(backfill_windows(since, end, &completed_meta.history).is_empty());
+        assert!(uncovered_ranges(since, end, &completed_meta.history).is_empty());
         Ok(())
     }
 
@@ -2528,7 +2711,12 @@ mod tests {
         assert!(failed_warning.contains("still pending"), "{failed_warning}");
 
         // Reload + ordinary healthy sync: keep pending, do not schedule older windows.
-        let incremental_plan = incremental_windows(&cached_usage_events(Some(&failed)), end);
+        let incremental_plan = fixture_billing_windows(
+            &cached_usage_events(Some(&failed)),
+            end,
+            None,
+            &read_billing_meta(Some(&failed)).history,
+        );
         let incremental_pages: Vec<(u16, Vec<u8>)> = incremental_plan
             .iter()
             .map(|_| (200, billing_page(vec![], false, None)))
@@ -2567,16 +2755,16 @@ mod tests {
             "ordinary sync must regenerate pending hint without prior operational text: {incremental_warning}"
         );
 
-        let remaining = backfill_windows(since, end, &incremental_meta.history);
-        assert!(!remaining.is_empty());
-        let resume_pages: Vec<(u16, Vec<u8>)> = {
-            let mut planned = incremental_windows(&cached_usage_events(Some(&incremental)), end);
-            planned.extend(remaining.iter().copied());
-            order_coverage_windows(coalesce_windows(planned), &incremental_meta.history)
-                .into_iter()
-                .map(|_| (200, billing_page(vec![], false, None)))
-                .collect()
-        };
+        assert!(!uncovered_ranges(since, end, &incremental_meta.history).is_empty());
+        let resume_pages = fixture_billing_windows(
+            &cached_usage_events(Some(&incremental)),
+            end,
+            Some(since),
+            &incremental_meta.history,
+        )
+        .into_iter()
+        .map(|_| (200, billing_page(vec![], false, None)))
+        .collect();
         let (_resume_url, _resume_requests, _resume_guard) = serve_billing_pages(resume_pages);
         let completed = runtime.block_on(sync_account(
             CursorUsageFetch {
@@ -2592,7 +2780,7 @@ mod tests {
         let completed_meta = read_billing_meta(Some(&completed));
         assert!(completed_meta.pending_backfill.is_none());
         assert!(sync_warning_from_cache(&completed).is_none());
-        assert!(backfill_windows(since, end, &completed_meta.history).is_empty());
+        assert!(uncovered_ranges(since, end, &completed_meta.history).is_empty());
         assert!(cached_usage_events(Some(&completed))
             .iter()
             .any(|row| row["usageEventId"] == "legacy-keep"));
@@ -2687,7 +2875,12 @@ mod tests {
             .iter()
             .any(|row| row["usageEventId"] == "legacy-404"));
 
-        let incremental_plan = incremental_windows(&cached_usage_events(Some(&failed)), end);
+        let incremental_plan = fixture_billing_windows(
+            &cached_usage_events(Some(&failed)),
+            end,
+            None,
+            &read_billing_meta(Some(&failed)).history,
+        );
         let incremental_pages: Vec<(u16, Vec<u8>)> = incremental_plan
             .iter()
             .map(|_| (200, billing_page(vec![], false, None)))
@@ -2725,16 +2918,16 @@ mod tests {
             "ordinary sync must not copy the prior unavailable operational text: {incremental_warning}"
         );
 
-        let remaining = backfill_windows(since, end, &incremental_meta.history);
-        assert!(!remaining.is_empty());
-        let resume_pages: Vec<(u16, Vec<u8>)> = {
-            let mut planned = incremental_windows(&cached_usage_events(Some(&incremental)), end);
-            planned.extend(remaining.iter().copied());
-            order_coverage_windows(coalesce_windows(planned), &incremental_meta.history)
-                .into_iter()
-                .map(|_| (200, billing_page(vec![], false, None)))
-                .collect()
-        };
+        assert!(!uncovered_ranges(since, end, &incremental_meta.history).is_empty());
+        let resume_pages = fixture_billing_windows(
+            &cached_usage_events(Some(&incremental)),
+            end,
+            Some(since),
+            &incremental_meta.history,
+        )
+        .into_iter()
+        .map(|_| (200, billing_page(vec![], false, None)))
+        .collect();
         let (_resume_url, _resume_requests, _resume_guard) = serve_billing_pages(resume_pages);
         let completed = runtime.block_on(sync_account(
             CursorUsageFetch {
@@ -2755,8 +2948,7 @@ mod tests {
     }
 
     #[test]
-    fn established_v2_ledger_first_window_http_500_returns_err_without_legacy_fallback(
-    ) -> Result<()> {
+    fn explicit_failure_keeps_established_v2_ledger_without_legacy_fallback() -> Result<()> {
         let runtime = tokio::runtime::Runtime::new()?;
         let end = DateTime::from_timestamp_millis(AT).unwrap();
         let since = end - DateDuration::days(14);
@@ -2785,7 +2977,7 @@ mod tests {
         assert!(billing_v2_ledger_present(&cached_usage_events(Some(&seed))));
 
         // Sentinel surfaces only if sync_account incorrectly takes the legacy
-        // fallback path; the HTTP 500 Err path must never call legacy_fetch.
+        // fallback path; the failed explicit walk must never call legacy_fetch.
         const LEGACY_SENTINEL: &str = "legacy-fallback-must-not-run";
         let (_url, requests, _guard) = serve_billing_pages(vec![(500, b"boom".to_vec())]);
         LEGACY_FETCH_FORCE_ERR.with(|cell| {
@@ -2794,7 +2986,7 @@ mod tests {
         let failed = runtime.block_on(sync_account(
             CursorUsageFetch {
                 session_token: "user_test::token".to_owned(),
-                existing_cache: Some(seed),
+                existing_cache: Some(seed.clone()),
                 billing_since: Some(since),
             },
             Some(Duration::from_secs(5)),
@@ -2802,10 +2994,24 @@ mod tests {
         ));
         LEGACY_FETCH_FORCE_ERR.with(|cell| *cell.borrow_mut() = None);
         SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
-        let err = failed.expect_err(
-            "active V2 ledger must return first-window HTTP 500 without legacy fallback",
+        let failed = failed?;
+        assert_eq!(
+            cached_usage_events(Some(&failed)),
+            cached_usage_events(Some(&seed))
         );
-        let text = err.to_string();
+        let failed_meta = read_billing_meta(Some(&failed));
+        assert_eq!(
+            failed_meta.history.range(),
+            read_billing_meta(Some(&seed)).history.range()
+        );
+        assert_eq!(
+            failed_meta.pending_backfill,
+            Some(PendingBackfill {
+                from_ms: since.timestamp_millis(),
+                to_ms: end.timestamp_millis(),
+            })
+        );
+        let text = sync_warning_from_cache(&failed).expect("walk warning");
         assert!(text.contains("500"), "{text}");
         assert!(
             !text.contains(LEGACY_SENTINEL),
@@ -2881,10 +3087,9 @@ mod tests {
             .block_on(fetch_billing(
                 "user_test::token",
                 &[],
-                None,
                 end,
                 None,
-                &HistoryCoverage::default(),
+                &BillingMeta::default(),
                 Duration::from_secs(10),
             ))?
             .expect("empty 200 is available");
@@ -2896,6 +3101,414 @@ mod tests {
         }
         assert!(meta.history.checked_from_ms.is_some());
         assert!(billing_v2_committed(&[], &meta));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_backfill_checkpoints_keep_advancing_on_disk() -> Result<()> {
+        use super::super::{
+            sync_cursor_cache_with_store, CursorCredentials, CursorCredentialsStore,
+        };
+        let account = "user_synthetic";
+        let cache = tempfile::tempdir()?;
+        let store = CursorCredentialsStore {
+            version: 1,
+            active_account_id: account.to_owned(),
+            accounts: HashMap::from([(
+                account.to_owned(),
+                CursorCredentials {
+                    session_token: "user_synthetic::mock-token".to_owned(),
+                    user_id: None,
+                    created_at: String::new(),
+                    expires_at: None,
+                    label: None,
+                },
+            )]),
+        };
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let since = end - WINDOW * 2;
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        LEGACY_FETCH_FORCE_ERR
+            .with(|cell| *cell.borrow_mut() = Some("legacy unavailable in fixture".into()));
+        let sync = || {
+            runtime.block_on(sync_cursor_cache_with_store(
+                cache.path(),
+                &store,
+                Some(since),
+                |fetch| sync_account(fetch, Some(Duration::from_secs(2)), true),
+            ))
+        };
+        let (_url, _requests, _guard) = serve_billing_pages(vec![
+            (200, billing_page(vec![], false, None)),
+            (500, vec![]),
+        ]);
+        let result = sync();
+        assert!(result.synced && result.rows == 0, "{result:?}");
+        let read_meta = || -> Result<_> {
+            let text = std::fs::read_to_string(cache.path().join("usage.json"))?;
+            Ok(read_billing_meta(Some(&text)))
+        };
+        let first = read_meta()?;
+        assert_eq!(first.history.range(), Some((since, since + WINDOW)));
+        assert!(first.pending_backfill.is_some());
+
+        // A repeated failure reports both feeds without erasing the prior checkpoint.
+        let (_url, _requests, _repeat_guard) = serve_billing_pages(vec![(500, vec![])]);
+        let result = sync();
+        assert!(result.synced && result.rows == 0, "{result:?}");
+        let warning = result.error.unwrap();
+        assert!(
+            warning.contains("HTTP 500")
+                && warning.contains("legacy unavailable in fixture")
+                && warning.contains("still pending"),
+            "{warning}"
+        );
+        assert_eq!(read_meta()?.history.range(), first.history.range());
+
+        let (_url, requests, _resume_guard) = serve_billing_pages(vec![
+            (200, billing_page(vec![], false, None)),
+            (200, billing_page(vec![], false, None)),
+        ]);
+        let result = sync();
+        LEGACY_FETCH_FORCE_ERR.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert!(result.synced && result.rows == 0, "{result:?}");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let complete = read_meta()?;
+        assert_eq!(complete.history.range(), Some((since, end)));
+        assert!(complete.pending_backfill.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn correction_around_a_stale_latest_event_runs_after_forward_progress() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let seam = DateTime::from_timestamp_millis(AT).unwrap();
+        let end = seam + DateDuration::minutes(5);
+        let old = seam - DateDuration::hours(2);
+        let correction = DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS);
+        let since = seam - WINDOW;
+        let history = HistoryCoverage {
+            checked_from_ms: Some(since.timestamp_millis()),
+            checked_to_ms: Some(seam.timestamp_millis()),
+        };
+        let cached = [legacy_row(
+            "billing-v2:old",
+            old.timestamp_millis(),
+            "auto",
+            1,
+        )];
+        for billing_since in [None, Some(since)] {
+            let (_url, requests, _guard) = serve_billing_pages(vec![
+                (
+                    200,
+                    billing_page(
+                        vec![event(
+                            "fresh",
+                            "session",
+                            (end - DateDuration::minutes(1)).timestamp_millis(),
+                            1,
+                        )],
+                        false,
+                        None,
+                    ),
+                ),
+                (
+                    200,
+                    billing_page(
+                        vec![event("old", "session", old.timestamp_millis(), 5)],
+                        false,
+                        None,
+                    ),
+                ),
+            ]);
+            let fetched = runtime
+                .block_on(fetch_billing(
+                    "user_test::token",
+                    &cached,
+                    end,
+                    billing_since,
+                    &BillingMeta {
+                        history: history.clone(),
+                        ..BillingMeta::default()
+                    },
+                    Duration::from_secs(1),
+                ))?
+                .expect("completed walk");
+            assert!(fetched.walk_error.is_none());
+            assert_eq!(
+                fetched.completed_windows,
+                vec![
+                    (
+                        (seam - correction).timestamp_millis(),
+                        end.timestamp_millis()
+                    ),
+                    (
+                        (old - correction).timestamp_millis(),
+                        old.timestamp_millis() + 1
+                    ),
+                ]
+            );
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert!(fetched.events.events.contains_key("fresh"));
+            assert_eq!(fetched.events.events["old"]["tokenUsage"]["inputTokens"], 5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_correction_survives_partial_write_with_a_newer_event() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let seam = DateTime::from_timestamp_millis(AT).unwrap();
+        let initial_end = seam + DateDuration::minutes(5);
+        let retry_end = initial_end + DateDuration::minutes(5);
+        let old = (seam - DateDuration::hours(2)).timestamp_millis();
+        let fresh = (seam + DateDuration::minutes(1)).timestamp_millis();
+        let since = seam - WINDOW;
+        let seed = merge_billing(
+            vec![legacy_row("billing-v2:old", old, "auto", 1)],
+            BillingEvents::default(),
+            BillingMeta {
+                history: HistoryCoverage {
+                    checked_from_ms: Some(since.timestamp_millis()),
+                    checked_to_ms: Some(seam.timestamp_millis()),
+                },
+                ..BillingMeta::default()
+            },
+        )?;
+        let sync = |existing: String, end, billing_since| {
+            SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+            let result = runtime.block_on(sync_account(
+                CursorUsageFetch {
+                    session_token: "user_test::token".to_owned(),
+                    existing_cache: Some(existing),
+                    billing_since,
+                },
+                Some(Duration::from_secs(2)),
+                true,
+            ));
+            SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+            result
+        };
+        let old_tokens = |cache: &str| {
+            cached_usage_events(Some(cache))
+                .into_iter()
+                .find(|row| row["usageEventId"] == "billing-v2:old")
+                .and_then(|row| row["tokenUsage"]["inputTokens"].as_i64())
+        };
+        for billing_since in [None, Some(since)] {
+            let corrected = event("old", "session", old, 5);
+            let (_url, requests, _guard) = serve_billing_pages(vec![
+                (
+                    200,
+                    billing_page(vec![event("fresh", "session", fresh, 2)], false, None),
+                ),
+                (
+                    200,
+                    billing_page(vec![corrected.clone()], true, Some("correction-page-2")),
+                ),
+                (500, vec![]),
+            ]);
+            let partial = sync(seed.clone(), initial_end, Some(since))?;
+            let written = read_billing_meta(Some(&partial));
+            assert_eq!(requests.lock().unwrap().len(), 3);
+            assert_eq!(written.history.range(), Some((since, initial_end)));
+            assert_eq!(written.pending_corrections_ms, BTreeSet::from([old]));
+            assert!(
+                written.pending_backfill.is_none(),
+                "history and corrections are tracked separately"
+            );
+            assert_eq!(
+                old_tokens(&partial),
+                Some(1),
+                "incomplete correction must not replace the cached row"
+            );
+            assert_eq!(
+                newest_billing_event(&cached_usage_events(Some(&partial)), retry_end)
+                    .map(|at| at.timestamp_millis()),
+                Some(fresh)
+            );
+
+            let (_url, requests, _retry_guard) = serve_billing_pages(vec![
+                (200, billing_page(vec![], false, None)),
+                (200, billing_page(vec![corrected], false, None)),
+            ]);
+            let recovered = sync(partial, retry_end, billing_since)?;
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert_eq!(old_tokens(&recovered), Some(5));
+            let written = read_billing_meta(Some(&recovered));
+            assert_eq!(written.history.range(), Some((since, retry_end)));
+            assert!(written.pending_corrections_ms.is_empty());
+            assert!(written.last_warning.is_none());
+
+            let (_url, requests, _complete_guard) =
+                serve_billing_pages(vec![(200, billing_page(vec![], false, None))]);
+            let settled = sync(
+                recovered,
+                retry_end + DateDuration::minutes(5),
+                billing_since,
+            )?;
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert!(
+                sync_warning_from_cache(&settled).is_none(),
+                "completed correction must not be retried"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_ordinary_sync_advances_from_each_completed_window() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let seam = DateTime::from_timestamp_millis(AT).unwrap();
+        let end = seam + DateDuration::days(12);
+        let correction = DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS);
+        let old_time = seam - DateDuration::days(6);
+        let old_row = legacy_row("billing-v2:old", old_time.timestamp_millis(), "auto", 1);
+        for cached in [vec![], vec![old_row]] {
+            let mut history = HistoryCoverage {
+                checked_from_ms: Some((seam - WINDOW).timestamp_millis()),
+                checked_to_ms: Some(seam.timestamp_millis()),
+            };
+            let (_url, _requests, _guard) = serve_billing_pages_with_delay(
+                vec![
+                    (200, billing_page(vec![], false, None), Duration::ZERO),
+                    (
+                        200,
+                        billing_page(vec![], false, None),
+                        Duration::from_secs(2),
+                    ),
+                ],
+                true,
+            );
+            let first = runtime
+                .block_on(fetch_billing(
+                    "user_test::token",
+                    &cached,
+                    end,
+                    None,
+                    &BillingMeta {
+                        history: history.clone(),
+                        ..BillingMeta::default()
+                    },
+                    Duration::from_millis(500),
+                ))?
+                .expect("partial walk");
+            let start = seam - correction;
+            let next = start + WINDOW;
+            assert_eq!(
+                first.completed_windows,
+                vec![(start.timestamp_millis(), next.timestamp_millis())]
+            );
+            assert!(first
+                .walk_error
+                .as_deref()
+                .is_some_and(|error| error.contains("timed out")));
+            extend_history_coverage(
+                &mut history,
+                start.timestamp_millis(),
+                next.timestamp_millis(),
+            );
+
+            // No rows were added in the first walk, but the next one must begin
+            // at the advanced checkpoint and reach usage beyond the first window.
+            let fresh = event(
+                "fresh",
+                "session",
+                (next + DateDuration::days(1)).timestamp_millis(),
+                1,
+            );
+            let mut pages = vec![(200, billing_page(vec![fresh], false, None))];
+            let mut expected = vec![(
+                (next - correction).timestamp_millis(),
+                end.timestamp_millis(),
+            )];
+            if !cached.is_empty() {
+                pages.push((200, billing_page(vec![], false, None)));
+                expected.push((
+                    (old_time - correction).timestamp_millis(),
+                    old_time.timestamp_millis() + 1,
+                ));
+            }
+            let (_url, requests, _retry_guard) = serve_billing_pages(pages);
+            let second = runtime
+                .block_on(fetch_billing(
+                    "user_test::token",
+                    &cached,
+                    end,
+                    None,
+                    &BillingMeta {
+                        history: history.clone(),
+                        ..BillingMeta::default()
+                    },
+                    Duration::from_secs(1),
+                ))?
+                .expect("completed walk");
+            assert!(second.walk_error.is_none());
+            assert_eq!(second.completed_windows, expected);
+            assert!(second.events.events.contains_key("fresh"));
+            assert_eq!(requests.lock().unwrap().len(), expected.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_second_window_leaves_first_window_intact() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let seam = end - WINDOW;
+        let since = seam - WINDOW;
+        let (_url, requests, _guard) = serve_billing_pages(vec![
+            (
+                200,
+                billing_page(
+                    vec![event("boundary", "session", seam.timestamp_millis(), 1)],
+                    false,
+                    None,
+                ),
+            ),
+            (
+                200,
+                billing_page(
+                    vec![
+                        event("boundary", "session", seam.timestamp_millis(), 2),
+                        event(
+                            "new",
+                            "session",
+                            (seam + DateDuration::minutes(1)).timestamp_millis(),
+                            3,
+                        ),
+                    ],
+                    false,
+                    None,
+                ),
+            ),
+        ]);
+        let fetched = runtime
+            .block_on(fetch_billing(
+                "user_test::token",
+                &[],
+                end,
+                Some(since),
+                &BillingMeta::default(),
+                Duration::from_secs(2),
+            ))?
+            .expect("partial walk");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            fetched.completed_windows,
+            vec![(since.timestamp_millis(), seam.timestamp_millis())]
+        );
+        assert_eq!(fetched.events.events.len(), 1);
+        assert_eq!(
+            fetched.events.events["boundary"]["tokenUsage"]["inputTokens"],
+            1
+        );
+        assert!(fetched
+            .walk_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Conflicting snapshots")));
         Ok(())
     }
 
@@ -2929,10 +3542,9 @@ mod tests {
             .block_on(fetch_billing(
                 "user_test::token",
                 &[],
-                None,
                 end,
                 Some(since),
-                &HistoryCoverage::default(),
+                &BillingMeta::default(),
                 Duration::from_secs(10),
             ))?
             .expect("partial progress must return completed windows");
@@ -2949,7 +3561,7 @@ mod tests {
         }
         let merged = merge_billing(Vec::new(), fetched.events, meta)?;
         let covered = read_billing_meta(Some(&merged)).history;
-        let resume = backfill_windows(since, end, &covered);
+        let resume = uncovered_ranges(since, end, &covered);
         assert!(
             !resume.is_empty(),
             "restart must continue from the incomplete newer range"
@@ -3050,10 +3662,9 @@ mod tests {
             .block_on(fetch_billing(
                 "user_test::token",
                 &[],
-                None,
                 end,
                 Some(since),
-                &HistoryCoverage::default(),
+                &BillingMeta::default(),
                 Duration::from_secs(10),
             ))?
             .expect("partial");
@@ -3072,7 +3683,7 @@ mod tests {
             reloaded.history.checked_from_ms,
             read_billing_meta(Some(&on_disk)).history.checked_from_ms
         );
-        let resume = backfill_windows(since, end, &reloaded.history);
+        let resume = uncovered_ranges(since, end, &reloaded.history);
         assert!(!resume.is_empty());
         assert_eq!(
             resume[0].0.timestamp_millis(),
@@ -3368,18 +3979,15 @@ mod tests {
             },
             "billingMatchStatus": "confirmed",
         });
-        let mut newer = incremental_windows(std::slice::from_ref(&billing_row), end);
-        let incremental_start = newer.first().map(|(start, _)| *start);
-        newer.extend(backfill_windows(newer_since, end, &history));
-        let newer_planned = coalesce_windows(newer);
+        let newer_planned =
+            fixture_billing_windows(&[billing_row], end, Some(newer_since), &history);
         assert!(newer_planned
             .iter()
             .all(|(start, stop)| (*stop - *start) <= WINDOW));
         let earliest = newer_planned.first().unwrap().0;
-        assert_eq!(earliest, incremental_start.unwrap().min(newer_since));
-        assert!(
-            earliest >= incremental_start.unwrap().min(newer_since),
-            "newer since must not force requests before incremental/backfill needs"
+        assert_eq!(
+            earliest,
+            day0 - DateDuration::milliseconds(CURSOR_USAGE_CORRECTION_WINDOW_MS)
         );
     }
 
@@ -3405,9 +4013,7 @@ mod tests {
             },
             "billingMatchStatus": "confirmed",
         })];
-        let mut windows = incremental_windows(&cached, end);
-        windows.extend(backfill_windows(since, end, &history));
-        let planned = order_coverage_windows(coalesce_windows(windows), &history);
+        let planned = fixture_billing_windows(&cached, end, Some(since), &history);
         let earlier: Vec<_> = planned
             .iter()
             .copied()
@@ -3441,10 +4047,12 @@ mod tests {
             .block_on(fetch_billing(
                 "user_test::token",
                 &cached,
-                None,
                 end,
                 Some(since),
-                &history,
+                &BillingMeta {
+                    history: history.clone(),
+                    ..BillingMeta::default()
+                },
                 Duration::from_secs(10),
             ))?
             .expect("available");
@@ -3502,10 +4110,12 @@ mod tests {
             .block_on(fetch_billing(
                 "user_test::token",
                 &cached,
-                None,
                 end,
                 Some(since),
-                &history,
+                &BillingMeta {
+                    history: history.clone(),
+                    ..BillingMeta::default()
+                },
                 Duration::from_secs(10),
             ))?
             .expect("partial");
@@ -3532,9 +4142,12 @@ mod tests {
         );
         let on_disk = merge_billing(cached, fetched.events, meta)?;
         let reloaded = read_billing_meta(Some(&on_disk));
-        let mut resume_windows = incremental_windows(&cached_usage_events(Some(&on_disk)), end);
-        resume_windows.extend(backfill_windows(since, end, &reloaded.history));
-        let resume = order_coverage_windows(coalesce_windows(resume_windows), &reloaded.history);
+        let resume = fixture_billing_windows(
+            &cached_usage_events(Some(&on_disk)),
+            end,
+            Some(since),
+            &reloaded.history,
+        );
         assert!(!resume.is_empty());
         let earlier_resume: Vec<_> = resume
             .iter()
@@ -3645,10 +4258,9 @@ mod tests {
             .block_on(fetch_billing(
                 "user_test::token",
                 &[],
-                None,
                 end,
                 None,
-                &HistoryCoverage::default(),
+                &BillingMeta::default(),
                 Duration::from_secs(10),
             ))
             .expect_err("non-advancing cursor must fail");
@@ -3984,16 +4596,15 @@ mod tests {
                 Duration::from_millis(500),
             ),
         ];
-        let (_url, _requests, _guard) = serve_billing_pages_delayed(pages);
+        let (_url, _requests, _guard) = serve_billing_pages_with_delay(pages, true);
         let runtime = tokio::runtime::Runtime::new()?;
         let fetched = runtime
             .block_on(fetch_billing(
                 "user_test::token",
                 &[],
-                None,
                 end,
                 Some(since),
-                &HistoryCoverage::default(),
+                &BillingMeta::default(),
                 Duration::from_millis(200),
             ))?
             .expect("timeout after first window must return partial");
@@ -4009,27 +4620,17 @@ mod tests {
         assert!(fetched.events.events.contains_key("older"));
         assert!(!fetched.events.events.contains_key("recent"));
 
-        let warning = format_backfill_progress_warning(
-            fetched.walk_error.as_deref().unwrap(),
-            Some(since),
-            end,
-            &{
-                let mut history = HistoryCoverage::default();
-                for (start, stop) in &fetched.completed_windows {
-                    extend_history_coverage(&mut history, *start, *stop);
-                }
-                history
-            },
-        );
-        assert!(warning.contains("checked coverage"), "{warning}");
-        assert!(warning.contains("still pending"), "{warning}");
-
         let mut meta = BillingMeta::default();
         for (start, stop) in &fetched.completed_windows {
             extend_history_coverage(&mut meta.history, *start, *stop);
         }
+        record_explicit_backfill_progress(&mut meta, Some(since), end);
+        let warning = resolve_last_warning(None, fetched.walk_error, &meta).unwrap();
+        assert!(warning.contains("checked coverage"), "{warning}");
+        assert!(warning.contains("still pending"), "{warning}");
+
         let on_disk = merge_billing(Vec::new(), fetched.events, meta)?;
-        let resume = backfill_windows(since, end, &read_billing_meta(Some(&on_disk)).history);
+        let resume = uncovered_ranges(since, end, &read_billing_meta(Some(&on_disk)).history);
         assert!(!resume.is_empty());
         assert_eq!(
             resume[0].0.timestamp_millis(),
@@ -4038,6 +4639,36 @@ mod tests {
                 .checked_to_ms
                 .unwrap()
         );
+        let reloaded = read_billing_meta(Some(&on_disk));
+        let next_start =
+            DateTime::from_timestamp_millis(reloaded.history.checked_to_ms.unwrap()).unwrap();
+        let (_url, requests, _retry_guard) = serve_billing_pages(vec![
+            (200, billing_page(vec![], false, None)),
+            (200, billing_page(vec![], false, None)),
+            (200, billing_page(vec![], false, None)),
+        ]);
+        let completed = runtime
+            .block_on(fetch_billing(
+                "user_test::token",
+                &cached_usage_events(Some(&on_disk)),
+                end,
+                Some(since),
+                &reloaded,
+                Duration::from_secs(1),
+            ))?
+            .expect("valid retry");
+        assert!(completed.walk_error.is_none());
+        let resume_start = next_start.timestamp_millis() - CURSOR_USAGE_CORRECTION_WINDOW_MS;
+        let stop = resume_start + WINDOW.num_milliseconds();
+        assert_eq!(
+            completed.completed_windows,
+            vec![
+                (resume_start, stop),
+                (stop, end.timestamp_millis()),
+                (older_at - CURSOR_USAGE_CORRECTION_WINDOW_MS, older_at + 1),
+            ]
+        );
+        assert_eq!(requests.lock().unwrap().len(), 3);
         Ok(())
     }
 }
