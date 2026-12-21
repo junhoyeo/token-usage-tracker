@@ -205,9 +205,28 @@ pub enum SortDirection {
     Descending,
 }
 
-struct DailySelection {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DailySelection {
     date: NaiveDate,
     model: Option<(String, String)>,
+}
+
+impl DailySelection {
+    pub(crate) fn new(date: NaiveDate, detail: Option<DailyDetailRow<'_>>) -> Self {
+        Self {
+            date,
+            model: detail.map(|row| (row.source.to_owned(), row.model_key.to_owned())),
+        }
+    }
+
+    fn matches(&self, date: NaiveDate, detail: Option<DailyDetailRow<'_>>) -> bool {
+        self.date == date
+            && self
+                .model
+                .as_ref()
+                .map(|(source, model)| (source.as_str(), model.as_str()))
+                == detail.map(|row| (row.source, row.model_key))
+    }
 }
 
 pub struct ClickArea {
@@ -234,7 +253,7 @@ pub enum ClickAction {
     Sort(SortField),
     GraphCell { week: usize, day: usize },
     HourlyRow(HourlyRowKey),
-    DailyRow(usize),
+    DailyRow(DailySelection),
     StatsPicker { picker: StatsPicker, anchor: Rect },
     UsageRefresh,
     CodexStartLogin,
@@ -1412,7 +1431,7 @@ impl App {
     fn handle_click_action(&mut self, action: ClickAction) {
         match action {
             ClickAction::Tab(tab) => self.navigate_to_tab(tab),
-            ClickAction::DailyRow(index) => self.click_daily_row(index, Instant::now()),
+            ClickAction::DailyRow(key) => self.click_daily_row(&key, Instant::now()),
             ClickAction::HourlyRow(key) => self.click_hourly_row(&key, Instant::now()),
             ClickAction::Sort(field) => {
                 self.set_sort(field);
@@ -2486,10 +2505,7 @@ impl App {
         }
         self.daily_rows()
             .get(self.selected_index)
-            .map(|(day, detail)| DailySelection {
-                date: day.date,
-                model: detail.map(|row| (row.source.to_owned(), row.model_key.to_owned())),
-            })
+            .map(|(day, detail)| DailySelection::new(day.date, *detail))
     }
 
     fn restore_daily_selection(&mut self, key: DailySelection) {
@@ -2498,15 +2514,11 @@ impl App {
             self.clamp_selection();
             return;
         };
-        let index = key
-            .model
-            .and_then(|(source, model)| {
-                rows.iter().position(|(day, detail)| {
-                    day.date == key.date
-                        && detail.is_some_and(|d| d.source == source && d.model_key == model)
-                })
-            })
-            .unwrap_or(parent);
+        let index = rows[parent..]
+            .iter()
+            .take_while(|(day, _)| day.date == key.date)
+            .position(|(day, detail)| key.matches(day.date, *detail))
+            .map_or(parent, |index| parent + index);
         let offset = self.selected_index.saturating_sub(self.scroll_offset);
         self.selected_index = index;
         if index < self.scroll_offset || index >= self.scroll_offset + self.max_visible_items.max(1)
@@ -2545,16 +2557,18 @@ impl App {
         }
     }
 
-    fn click_daily_row(&mut self, index: usize, now: Instant) {
+    fn click_daily_row(&mut self, key: &DailySelection, now: Instant) {
         let previous = self.last_day_click.take();
-        let rows = self.daily_rows();
-        let Some((day, detail)) = rows.get(index) else {
+        let Some(index) = self
+            .daily_rows()
+            .iter()
+            .position(|(day, detail)| key.matches(day.date, *detail))
+        else {
             return;
         };
-        let date = day.date;
-        let parent = detail.is_none();
+        let date = key.date;
         self.selected_index = index;
-        if parent {
+        if key.model.is_none() {
             if previous.is_some_and(|(first, time)| {
                 date == first && now.duration_since(time) <= DOUBLE_CLICK_INTERVAL
             }) {
@@ -4660,10 +4674,12 @@ mod tests {
             vec![("alpha", "openai", 2.0), ("beta", "openai", 1.0)],
         )];
         let now = Instant::now();
-        app.click_daily_row(0, now);
+        let day = app.daily_selection().unwrap();
+        app.click_daily_row(&day, now);
         assert!(app.expanded_day.is_none());
-        app.click_daily_row(0, now + Duration::from_millis(100));
-        app.click_daily_row(1, now);
+        app.click_daily_row(&day, now + Duration::from_millis(100));
+        let (day, detail) = app.daily_rows()[1];
+        app.click_daily_row(&DailySelection::new(day.date, detail), now);
         assert_eq!(app.daily_rows()[1].1.unwrap().model, "alpha");
         app.update_data(UsageData {
             daily: vec![daily_usage(

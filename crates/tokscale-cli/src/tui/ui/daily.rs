@@ -9,7 +9,7 @@ use super::widgets::{
     get_provider_display_name, period_source_display_name, period_source_header, total_tokens_cell,
     truncate_text, viewport_scrollbar_state,
 };
-use crate::tui::app::{App, ClickAction, DailyDetailRow, SortDirection, SortField};
+use crate::tui::app::{App, ClickAction, DailyDetailRow, DailySelection, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
 
@@ -181,15 +181,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let visible_height = inner.height.saturating_sub(1) as usize;
     app.set_max_visible_items(visible_height);
-    // Keep the cursor in view after a resize, leaving room for the model header.
-    let capacity = visible_height
-        .saturating_sub(usize::from(app.expanded_day.is_some()))
-        .max(1);
-    app.scroll_offset = app
-        .scroll_offset
-        .min(app.selected_index)
-        .max((app.selected_index + 1).saturating_sub(capacity));
-
     let daily = app.daily_rows();
     if daily.is_empty() {
         let empty_msg = Paragraph::new(tr(lang, MessageKey::EmptyNoDailyData))
@@ -204,7 +195,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let has_turn_data = daily.iter().any(|(d, _)| d.turn_count > 0);
     let sort_field = app.sort_field;
     let sort_direction = app.sort_direction;
-    let scroll_offset = app.scroll_offset;
     let selected_index = app.selected_index;
     let theme_accent = app.theme.accent;
     let selection_style = app.theme.selection_style();
@@ -293,11 +283,24 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     .height(1);
 
     let daily_len = daily.len();
-    let start = scroll_offset.min(daily_len);
-    let window = &daily[start..(start + visible_height).min(daily_len)];
-    let first_child = window.iter().position(|(_, row)| row.is_some());
-    let show_header = first_child.is_some_and(|i| i + 1 < visible_height);
-    let end = (start + visible_height - usize::from(show_header)).min(daily_len);
+    let mut start = app
+        .scroll_offset
+        .min(selected_index)
+        .max((selected_index + 1).saturating_sub(visible_height.max(1)))
+        .min(daily_len);
+    let window = |start: usize| {
+        let rows = &daily[start..(start + visible_height).min(daily_len)];
+        let first_child = rows.iter().position(|(_, row)| row.is_some());
+        let show_header = first_child.is_some_and(|i| i + 1 < visible_height);
+        let end = start + rows.len().min(visible_height - usize::from(show_header));
+        (first_child, show_header, end)
+    };
+    let (mut first_child, mut show_header, mut end) = window(start);
+    // A header costs one row only when the viewport actually renders it.
+    if show_header && selected_index >= end {
+        start += 1;
+        (first_child, show_header, end) = window(start);
+    }
     let mut details = Vec::new();
     let mut clicks = Vec::new();
     let rows: Vec<Row> = daily[start..end]
@@ -307,7 +310,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             let idx = i + start;
             let extra = show_header && first_child.is_some_and(|first| i >= first);
             let y = inner.y + 1 + i as u16 + u16::from(extra);
-            clicks.push((Rect::new(inner.x, y, inner.width, 1), idx));
+            clicks.push((
+                Rect::new(inner.x, y, inner.width, 1),
+                DailySelection::new(day.date, *detail),
+            ));
             if let Some(detail) = detail {
                 details.push(*detail);
                 // Reserve the nested table's lines in the parent table.
@@ -440,14 +446,15 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             skipped,
         );
     }
-    for (rect, index) in clicks {
-        app.add_click_area(rect, ClickAction::DailyRow(index));
+    app.scroll_offset = start;
+    for (rect, key) in clicks {
+        app.add_click_area(rect, ClickAction::DailyRow(key));
     }
 
     if daily_len > end - start {
         let scrollbar = app.glyphs.scrollbar();
 
-        let mut scrollbar_state = viewport_scrollbar_state(daily_len, scroll_offset, end - start);
+        let mut scrollbar_state = viewport_scrollbar_state(daily_len, start, end - start);
 
         frame.render_stateful_widget(
             scrollbar,
@@ -847,13 +854,99 @@ mod tests {
             body.lines().nth(5).unwrap().contains("2026-05-28"),
             "{body}"
         );
-        assert!(app
-            .click_areas
-            .iter()
-            .any(|area| area.rect.y == 5 && matches!(area.action, ClickAction::DailyRow(2))));
+        let following = DailySelection::new(app.data.daily[1].date, None);
+        assert!(app.click_areas.iter().any(|area| {
+            area.rect.y == 5
+                && matches!(&area.action, ClickAction::DailyRow(key) if key == &following)
+        }));
         app.selected_index = 1;
         let body = render_body(&mut app, 60, 4);
         assert!(body.contains("claude"), "{body}");
+    }
+
+    fn click_row(app: &mut App, row: u16) {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn offscreen_expansion_does_not_move_a_bottom_row_between_clicks() {
+        let mut app = make_app(130);
+        app.data.daily = (1..=10)
+            .rev()
+            .map(|day| day_with_detail(NaiveDate::from_ymd_opt(2026, 5, day).unwrap(), 3.0))
+            .collect();
+        app.expanded_day = Some(app.data.daily[8].date);
+        let clicked = app.data.daily[4].date;
+        render_body(&mut app, 130, 8);
+        click_row(&mut app, 6);
+        app.clear_click_areas();
+        let body = render_body(&mut app, 130, 8);
+        assert!(
+            body.lines().nth(6).unwrap().contains("2026-05-06"),
+            "{body}"
+        );
+        click_row(&mut app, 6);
+        assert_eq!(app.expanded_day, Some(clicked));
+    }
+
+    #[test]
+    fn pending_click_keeps_rendered_day_and_model_across_refresh() {
+        let mut app = make_app(180);
+        app.sort_field = SortField::Cost;
+        let date = app.data.daily[0].date;
+        let mut parent = day_with_detail(date, 3.0);
+        let source = parent.source_breakdown.get_mut("claude-code").unwrap();
+        let mut sibling = source.models["claude-sonnet-4"].clone();
+        sibling.cost = 1.0;
+        sibling.display_name = "other-model".into();
+        source.models.insert("other-model".into(), sibling);
+        app.data.daily[0] = parent.clone();
+        app.expanded_day = Some(date);
+        render_body(&mut app, 180, 10);
+
+        // Change both the parent order and the child order without repainting.
+        let mut other_day = app.data.daily[1].clone();
+        other_day.cost = 5.0;
+        parent
+            .source_breakdown
+            .get_mut("claude-code")
+            .unwrap()
+            .models
+            .get_mut("other-model")
+            .unwrap()
+            .cost = 4.0;
+        app.update_data(crate::tui::data::UsageData {
+            daily: vec![parent.clone(), other_day.clone()],
+            ..Default::default()
+        });
+        click_row(&mut app, 2);
+        assert_eq!(app.daily_rows()[app.selected_index].0.date, date);
+        click_row(&mut app, 4);
+        assert_eq!(
+            app.daily_rows()[app.selected_index].1.unwrap().model_key,
+            "claude-sonnet-4"
+        );
+
+        // If the clicked model disappears, the stale hit area selects nothing.
+        parent
+            .source_breakdown
+            .get_mut("claude-code")
+            .unwrap()
+            .models
+            .remove("claude-sonnet-4");
+        app.update_data(crate::tui::data::UsageData {
+            daily: vec![parent, other_day],
+            ..Default::default()
+        });
+        click_row(&mut app, 4);
+        assert!(app.daily_rows()[app.selected_index].1.is_none());
     }
 
     #[test]
