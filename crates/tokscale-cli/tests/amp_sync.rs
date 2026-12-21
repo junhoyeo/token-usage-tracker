@@ -39,6 +39,10 @@ case "$1:$2:$3" in
         printf '{"id":"%s","messages":[{"content":"synthetic partial output' "$3"
         hold "$3" ;;
     usage::) hold usage ;;
+    threads:export:T-closed-pipes)
+        /bin/sleep 30 >/dev/null 2>&1 &
+        printf '%s\n' "$!" > "$HOME/T-closed-pipes-descendant.pid"
+        printf '{"id":"T-closed-pipes","messages":[]}\n' ;;
     threads:export:T-stderr) exec /bin/cat "$HOME/T-stderr.json" >&2 ;;
     threads:export:T-auth) printf 'synthetic not logged in\n' >&2; exit 1 ;;
     threads:export:*) exec /bin/cat "$HOME/$3.json" ;;
@@ -252,21 +256,34 @@ fn assert_processes_stopped(amp: &FakeAmp, stems: &[&str]) {
     // reaped by the system.
     for stem in stems {
         for name in [stem.to_string(), format!("{stem}-descendant")] {
-            let pid = read_pid(amp, &name).unwrap_or_else(|| panic!("missing PID for {name}"));
-            let until = Instant::now() + Duration::from_secs(2);
-            while unsafe { libc::kill(pid, 0) } == 0 {
-                if Instant::now() >= until {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                    panic!("{name} still running");
-                }
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ESRCH)
-            );
+            assert_process_stopped(amp, &name);
         }
     }
+}
+
+fn assert_process_stopped(amp: &FakeAmp, name: &str) {
+    let pid = read_pid(amp, name).unwrap_or_else(|| panic!("missing PID for {name}"));
+    let until = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        if Instant::now() >= until {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("{name} still running");
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+#[test]
+fn successful_export_stops_same_group_descendant_after_both_pipes_close() {
+    let amp = FakeAmp::new(&["T-closed-pipes"]);
+    let (success, result) = amp.sync(None);
+    assert!(success, "{result}");
+    assert_eq!(result["exported"], 1, "{result}");
+    assert_process_stopped(&amp, "T-closed-pipes-descendant");
 }
 
 #[test]

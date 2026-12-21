@@ -1147,20 +1147,64 @@ impl ProcessScope {
     }
 }
 
+#[cfg(unix)]
+fn child_group_id(child: &tokio::process::Child) -> Option<libc::pid_t> {
+    child
+        .id()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: libc::pid_t) {
+    // process_group(0) assigned the leader's PID to the group. Keep the
+    // leader unreaped until this call so the ID cannot have been recycled.
+    // getpgid(pid) is not suitable here: macOS rejects a zombie PID.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+}
+
 async fn terminate_and_reap(child: &mut tokio::process::Child, _scope: ProcessScope) {
     #[cfg(unix)]
     if let ProcessScope::Group { .. } = _scope {
-        if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            if pid > 1 {
-                // We created this group with PGID equal to the child's PID,
-                // which cannot be reused while the child is still unreaped.
-                // On macOS getpgid(pid) fails for a zombie group leader.
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-            }
+        if let Some(pgid) = child_group_id(child) {
+            kill_group(pgid);
         }
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
+}
+
+#[cfg(unix)]
+async fn finish_process_group(child: &tokio::process::Child) -> std::io::Result<()> {
+    let pgid = child_group_id(child)
+        .ok_or_else(|| std::io::Error::other("subprocess group leader not available"))?;
+    loop {
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // Observe the exit without consuming it. Tokio's wait would reap the
+        // launcher and let the group ID be reused before we can clean it up.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pgid as _,
+                &mut status,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if waited == 0 {
+            if unsafe { status.si_pid() } != 0 {
+                // Children in the owned group must not outlive the command,
+                // even if they close both pipes just as it finishes.
+                kill_group(pgid);
+                return Ok(());
+            }
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 async fn run_command_async<T, F, Fut>(
@@ -1224,6 +1268,10 @@ where
         // the leader unreaped if a signal has already requested cleanup.
         if interrupted.is_some_and(|check| check()) {
             return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        #[cfg(unix)]
+        if let ProcessScope::Group { .. } = scope {
+            finish_process_group(&child).await?;
         }
         let status = child.wait().await?;
         std::io::Result::Ok((status, stdout, stderr))
