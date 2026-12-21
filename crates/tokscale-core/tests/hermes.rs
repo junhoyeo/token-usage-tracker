@@ -1199,7 +1199,7 @@ fn test_parse_hermes_sqlite_sums_actual_and_estimated_costs_per_row() {
     assert_eq!(messages.len(), 2);
     let reported = messages
         .iter()
-        .find(|message| message.has_authoritative_cost())
+        .find(|message| message.cost_source == tokscale_core::CostSource::ProviderReported)
         .unwrap();
     assert_eq!((reported.tokens.input, reported.cost), (1000, 0.50));
     let estimated = messages
