@@ -75,20 +75,23 @@ struct FxSnapshot {
     // from a recorded `0`; see [`reported_cost`].
     #[serde(default)]
     total_cost: Option<f64>,
+    // Token counters are nullable on the wire (`null` in fx native v2 logs and
+    // optional in snapshots), so `Option<i64>` avoids failing the whole frame
+    // or snapshot when a counter is explicitly `null`.
     #[serde(default)]
-    input_tokens: i64,
+    input_tokens: Option<i64>,
     #[serde(default)]
-    output_tokens: i64,
+    output_tokens: Option<i64>,
     #[serde(default)]
-    cache_read_tokens: i64,
+    cache_read_tokens: Option<i64>,
     #[serde(default)]
-    cache_write_tokens: i64,
+    cache_write_tokens: Option<i64>,
     #[serde(default)]
     reasoning_tokens: Option<i64>,
     #[serde(default)]
     request_count: Option<i64>,
     #[serde(default)]
-    models: Vec<FxModelUsage>,
+    models: Option<Vec<FxModelUsage>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -99,17 +102,17 @@ struct FxModelUsage {
     /// from a recorded `0`; see [`reported_cost`].
     #[serde(default)]
     total_cost: Option<f64>,
-    #[serde(default)]
-    input_tokens: i64,
-    #[serde(default)]
-    output_tokens: i64,
-    #[serde(default)]
-    cache_read_tokens: i64,
-    #[serde(default)]
-    cache_write_tokens: i64,
     // Nullable in the wire schema (`writeOptionalU64`), so these must be
     // `Option`; an explicit JSON `null` would otherwise fail the whole file
     // parse and drop the session.
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    output_tokens: Option<i64>,
+    #[serde(default)]
+    cache_read_tokens: Option<i64>,
+    #[serde(default)]
+    cache_write_tokens: Option<i64>,
     #[serde(default)]
     reasoning_tokens: Option<i64>,
     #[serde(default)]
@@ -427,13 +430,13 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
 
     let mut messages = Vec::new();
-    for model_usage in &snapshot.models {
+    for model_usage in snapshot.models.as_deref().unwrap_or(&[]) {
         let raw_model = model_usage.model.as_deref().unwrap_or(UNKNOWN_MODEL);
         let tokens = TokenBreakdown {
-            input: model_usage.input_tokens.max(0),
-            output: model_usage.output_tokens.max(0),
-            cache_read: model_usage.cache_read_tokens.max(0),
-            cache_write: model_usage.cache_write_tokens.max(0),
+            input: model_usage.input_tokens.unwrap_or(0).max(0),
+            output: model_usage.output_tokens.unwrap_or(0).max(0),
+            cache_read: model_usage.cache_read_tokens.unwrap_or(0).max(0),
+            cache_write: model_usage.cache_write_tokens.unwrap_or(0).max(0),
             cache_write_1h: 0,
             reasoning: model_usage.reasoning_tokens.unwrap_or(0).max(0),
         };
@@ -501,10 +504,10 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
     // session's usage silently.
     if messages.is_empty() {
         let tokens = TokenBreakdown {
-            input: snapshot.input_tokens.max(0),
-            output: snapshot.output_tokens.max(0),
-            cache_read: snapshot.cache_read_tokens.max(0),
-            cache_write: snapshot.cache_write_tokens.max(0),
+            input: snapshot.input_tokens.unwrap_or(0).max(0),
+            output: snapshot.output_tokens.unwrap_or(0).max(0),
+            cache_read: snapshot.cache_read_tokens.unwrap_or(0).max(0),
+            cache_write: snapshot.cache_write_tokens.unwrap_or(0).max(0),
             cache_write_1h: 0,
             reasoning: snapshot.reasoning_tokens.unwrap_or(0).max(0),
         };
@@ -1247,6 +1250,112 @@ mod tests {
             assert_eq!(sources[0].1[0].session_title.as_deref(), Some(expected));
             assert_eq!(sources[1].1[0].session_title, None);
         }
+    }
+
+    #[test]
+    fn native_log_tolerates_null_token_fields_in_usage_and_snapshot_frames() {
+        // fx 0.0.21 native v2 logs serialize absent cache/reasoning counters as
+        // explicit JSON `null`. Both `set/usage` and `snapshot` frames must
+        // keep parsing instead of dropping the session.
+        let dir = tempfile::tempdir().unwrap();
+        let native_session = dir.path().join("sessions/v2/sess-nulls");
+        std::fs::create_dir_all(&native_session).unwrap();
+        let set_only_log = write_file(
+            &native_session,
+            "log.jsonl",
+            concat!(
+                r#"{"v":1,"seq":1,"ts":1000,"kind":"session_created","id":"sess-nulls","workspace":"/Users/alice/repo"}"#,
+                "\n",
+                r#"{"v":1,"seq":2,"ts":2000,"kind":"set","key":"usage","value":{"input_tokens":8981,"output_tokens":113,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":64}}"#,
+                "\n"
+            ),
+        );
+
+        let set_only_messages = parse_fx_file(&set_only_log);
+        assert_eq!(set_only_messages.len(), 1);
+        assert_eq!(set_only_messages[0].timestamp, 2000);
+        assert_eq!(
+            set_only_messages[0].tokens,
+            TokenBreakdown {
+                input: 8981,
+                output: 113,
+                cache_read: 0,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 64,
+            }
+        );
+
+        let log = write_file(
+            &native_session,
+            "log.jsonl",
+            concat!(
+                r#"{"v":1,"seq":1,"ts":1000,"kind":"session_created","id":"sess-nulls","workspace":"/Users/alice/repo"}"#,
+                "\n",
+                r#"{"v":1,"seq":2,"ts":2000,"kind":"set","key":"usage","value":{"input_tokens":8981,"output_tokens":113,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":64}}"#,
+                "\n",
+                r#"{"v":1,"seq":3,"ts":3000,"kind":"snapshot","state":{"title":"Survey pass","usage":{"input_tokens":20324,"output_tokens":203,"cache_read_tokens":7168,"cache_write_tokens":null,"reasoning_tokens":null}}}"#,
+                "\n"
+            ),
+        );
+
+        let messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 1);
+        let msg = &messages[0];
+        assert_eq!(msg.client, "fx");
+        assert_eq!(msg.session_id, "sess-nulls");
+        assert_eq!(msg.model_id, "fx-unknown");
+        assert_eq!(msg.provider_id, "unknown");
+        assert_eq!(msg.workspace_key.as_deref(), Some("/Users/alice/repo"));
+        assert_eq!(msg.session_title.as_deref(), Some("Survey pass"));
+        assert_eq!(msg.timestamp, 3000);
+        assert_eq!(
+            msg.tokens,
+            TokenBreakdown {
+                input: 20324,
+                output: 203,
+                cache_read: 7168,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn tolerates_null_token_counters_in_legacy_snapshots() {
+        let (_dir, session) = fixture();
+        let usage = write_file(
+            &session,
+            "usage-v2.json",
+            r#"{
+              "schema_version":1,
+              "session_id":"s-null",
+              "snapshot":{
+                "input_tokens":100,
+                "output_tokens":20,
+                "cache_read_tokens":null,
+                "cache_write_tokens":null,
+                "models":[
+                  {"model":"zai/glm-5.2","input_tokens":100,"output_tokens":20,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null}
+                ]
+              }
+            }"#,
+        );
+
+        let messages = parse_fx_file(&usage);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].tokens,
+            TokenBreakdown {
+                input: 100,
+                output: 20,
+                cache_read: 0,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 0,
+            }
+        );
     }
 
     #[test]
