@@ -580,6 +580,7 @@ fn run_loop_with_background(
             }
         }
 
+        app.save_pending_sort();
         if app.should_quit {
             break;
         }

@@ -136,7 +136,6 @@ pub enum MessageKey {
 
     // Empty state messages
     EmptyNoUsageData,
-    EmptyNoModelDetailsDay,
     EmptyNoModelTrendData,
 
     // Footer counts & labels
@@ -243,8 +242,6 @@ pub enum MessageKey {
     TitleSelectedAccount,
     TitleContributionGraph,
     TitleDayBreakdown,
-    TitleDailyDetail,
-    TitleDailyDetailPrefix,
     TitleModelTrendPrefix,
     TitleDailyBreakdown,
     TitleDailyBreakdownPrefix,
@@ -613,9 +610,6 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::EmptyNoUsageData => {
             "No usage data found. Press 'r' to refresh, 's' for sources, 'g' for grouping."
         }
-        MessageKey::EmptyNoModelDetailsDay => {
-            "No model details found for this day. Press Esc to go back."
-        }
         MessageKey::EmptyNoModelTrendData => "No daily data for this model yet. Press Esc to go back.",
 
         MessageKey::FooterTokens => " tokens",
@@ -713,8 +707,6 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::TitleSelectedAccount => " Selected Account ",
         MessageKey::TitleContributionGraph => " Contribution Graph (52 weeks) ",
         MessageKey::TitleDayBreakdown => " Day Breakdown (ESC to close) ",
-        MessageKey::TitleDailyDetail => " Daily Detail ",
-        MessageKey::TitleDailyDetailPrefix => " Daily Detail: ",
         MessageKey::TitleModelTrendPrefix => " Daily Trend: ",
         MessageKey::TitleDailyBreakdown => " Daily Breakdown ",
         MessageKey::TitleDailyBreakdownPrefix => " Daily Breakdown: ",
@@ -1045,9 +1037,6 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoUsageData => {
             "사용량 데이터를 찾을 수 없습니다. 'r': 새로고침, 's': 소스, 'g': 그룹화."
         }
-        MessageKey::EmptyNoModelDetailsDay => {
-            "이 날짜의 모델 상세 내역이 없습니다. Esc를 눌러 돌아가기."
-        }
         MessageKey::EmptyNoModelTrendData => "이 모델의 일별 데이터가 아직 없습니다. Esc를 눌러 돌아가기.",
 
         MessageKey::FooterTokens => " 토큰",
@@ -1143,8 +1132,6 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " 선택된 계정 ",
         MessageKey::TitleContributionGraph => " 기여도 그래프 (52주) ",
         MessageKey::TitleDayBreakdown => " 일별 상세 (ESC: 닫기) ",
-        MessageKey::TitleDailyDetail => " 일별 상세 ",
-        MessageKey::TitleDailyDetailPrefix => " 일별 상세: ",
         MessageKey::TitleModelTrendPrefix => " 일별 추이: ",
         MessageKey::TitleDailyBreakdown => " 일별 내역 ",
         MessageKey::TitleDailyBreakdownPrefix => " 일별 내역: ",
@@ -1484,7 +1471,6 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoUsageData => {
             "使用量データが見つかりません。'r': 再読み込み, 's': ソース, 'g': グループ化。"
         }
-        MessageKey::EmptyNoModelDetailsDay => "この日のモデル詳細がありません。Escで戻る。",
         MessageKey::EmptyNoModelTrendData => "このモデルの日別データはまだありません。Escで戻る。",
 
         MessageKey::FooterTokens => " トークン",
@@ -1580,8 +1566,6 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " 選択されたアカウント ",
         MessageKey::TitleContributionGraph => " コントリビューショングラフ (52週) ",
         MessageKey::TitleDayBreakdown => " 日別内訳 (ESCで閉じる) ",
-        MessageKey::TitleDailyDetail => " 日別詳細 ",
-        MessageKey::TitleDailyDetailPrefix => " 日別詳細: ",
         MessageKey::TitleModelTrendPrefix => " 日別推移: ",
         MessageKey::TitleDailyBreakdown => " 日別内訳 ",
         MessageKey::TitleDailyBreakdownPrefix => " 日別内訳: ",
@@ -1912,7 +1896,6 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::OverviewTotal => "总计: ",
 
         MessageKey::EmptyNoUsageData => "未找到使用量数据。按 'r' 刷新，'s' 查看来源，'g' 分组。",
-        MessageKey::EmptyNoModelDetailsDay => "当天未找到模型详细信息。按 Esc 返回。",
         MessageKey::EmptyNoModelTrendData => "该模型暂无每日数据。按 Esc 返回。",
 
         MessageKey::FooterTokens => " Token",
@@ -2008,8 +1991,6 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " 所选账户 ",
         MessageKey::TitleContributionGraph => " 贡献图 (52周) ",
         MessageKey::TitleDayBreakdown => " 每日明细 (ESC关闭) ",
-        MessageKey::TitleDailyDetail => " 每日详情 ",
-        MessageKey::TitleDailyDetailPrefix => " 每日详情: ",
         MessageKey::TitleModelTrendPrefix => " 每日趋势: ",
         MessageKey::TitleDailyBreakdown => " 每日明细 ",
         MessageKey::TitleDailyBreakdownPrefix => " 每日明细: ",
@@ -2330,9 +2311,6 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoUsageData => {
             "Aucune donnée d'utilisation. Appuyez sur 'r' pour rafraîchir, 's' pour sources, 'g' pour grouper."
         }
-        MessageKey::EmptyNoModelDetailsDay => {
-            "Aucun détail de modèle pour ce jour. Appuyez sur Échap pour revenir."
-        }
         MessageKey::EmptyNoModelTrendData => "Pas encore de données quotidiennes pour ce modèle. Appuyez sur Échap pour revenir.",
 
         MessageKey::FooterTokens => " jetons",
@@ -2428,8 +2406,6 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " Compte sélectionné ",
         MessageKey::TitleContributionGraph => " Graphique de contribution (52 semaines) ",
         MessageKey::TitleDayBreakdown => " Détail du jour (Échap pour fermer) ",
-        MessageKey::TitleDailyDetail => " Détail quotidien ",
-        MessageKey::TitleDailyDetailPrefix => " Détail quotidien : ",
         MessageKey::TitleModelTrendPrefix => " Tendance quotidienne : ",
         MessageKey::TitleDailyBreakdown => " Détail quotidien ",
         MessageKey::TitleDailyBreakdownPrefix => " Détail quotidien : ",
@@ -2921,7 +2897,6 @@ mod tests {
             MessageKey::OverviewModelsByCost,
             MessageKey::OverviewTotal,
             MessageKey::EmptyNoUsageData,
-            MessageKey::EmptyNoModelDetailsDay,
             MessageKey::EmptyNoModelTrendData,
             MessageKey::FooterTokens,
             MessageKey::FooterUndated,
@@ -3005,8 +2980,6 @@ mod tests {
             MessageKey::TitleSelectedAccount,
             MessageKey::TitleContributionGraph,
             MessageKey::TitleDayBreakdown,
-            MessageKey::TitleDailyDetail,
-            MessageKey::TitleDailyDetailPrefix,
             MessageKey::TitleModelTrendPrefix,
             MessageKey::TitleDailyBreakdown,
             MessageKey::TitleDailyBreakdownPrefix,

@@ -228,11 +228,6 @@ fn current_count_label(app: &App) -> String {
             format_count(lang, app.data.models.len(), MessageKey::CountModels)
         }
         Tab::Agents => format_count(lang, app.data.agents.len(), MessageKey::CountAgents),
-        Tab::Daily if app.is_daily_detail_active() => format_count(
-            lang,
-            app.get_sorted_daily_detail_rows().len(),
-            MessageKey::CountModels,
-        ),
         Tab::Daily => format_count(lang, app.data.daily.len(), MessageKey::CountDays),
         Tab::Hourly => format_count(lang, app.data.hourly.len(), MessageKey::CountHours),
         Tab::Minutely => format_count(lang, app.data.minutely.len(), MessageKey::CountMinutes),
@@ -320,16 +315,17 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 app.glyphs.compact_separator,
                 Style::default().fg(app.theme.muted),
             ));
-            if app.is_daily_detail_active() {
-                spans.push(Span::styled("esc", hint_style));
+            let key = if app.expanded_day.is_some() {
+                "esc"
             } else {
-                spans.push(Span::styled("↵", hint_style));
-                spans.push(Span::styled(
-                    app.glyphs.compact_separator,
-                    Style::default().fg(app.theme.muted),
-                ));
-                spans.push(Span::styled("j", hint_style));
-            }
+                "↵"
+            };
+            spans.push(Span::styled(key, hint_style));
+            spans.push(Span::styled(
+                app.glyphs.compact_separator,
+                Style::default().fg(app.theme.muted),
+            ));
+            spans.push(Span::styled("j", hint_style));
         }
         if app.current_tab == Tab::Monthly {
             spans.push(Span::styled(
@@ -446,13 +442,14 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
             ]
         };
         if app.current_tab == Tab::Daily {
-            if app.is_daily_detail_active() {
-                spans.push(Span::styled(tr(lang, MessageKey::HelpBack), hint_style));
+            let action = if app.expanded_day.is_some() {
+                MessageKey::HelpBack
             } else {
-                spans.push(Span::styled(tr(lang, MessageKey::HelpDetails), hint_style));
-                spans.push(Span::styled(inline_gap, Style::default()));
-                spans.push(Span::styled(tr(lang, MessageKey::HelpToday), hint_style));
-            }
+                MessageKey::HelpDetails
+            };
+            spans.push(Span::styled(tr(lang, action), hint_style));
+            spans.push(Span::styled(inline_gap, Style::default()));
+            spans.push(Span::styled(tr(lang, MessageKey::HelpToday), hint_style));
             spans.push(Span::styled(
                 separator,
                 Style::default().fg(app.theme.muted),
@@ -789,6 +786,22 @@ mod tests {
     }
 
     #[test]
+    fn daily_footer_tracks_expansion_in_both_layouts() {
+        let mut app = make_app_on(Tab::Daily);
+        for (width, open, back) in [(80, "↵", "esc"), (200, "[enter:details]", "[esc:back]")] {
+            app.expanded_day = None;
+            let closed = rendered_help_text(&mut app, width, width);
+            assert!(closed.contains(open) && !closed.contains(back), "{closed}");
+            app.expanded_day = Some(chrono::NaiveDate::default());
+            let expanded = rendered_help_text(&mut app, width, width);
+            assert!(
+                expanded.contains(back) && !expanded.contains(open),
+                "{expanded}"
+            );
+        }
+    }
+
+    #[test]
     fn hourly_footer_advertises_cache_metric_in_full_and_compact_tables() {
         let mut app = make_app_on(Tab::Hourly);
         app.settings.cache_metric = crate::tui::settings::CacheMetric::HitRate;
@@ -881,8 +894,7 @@ mod tests {
                     app.auto_refresh_interval = Duration::from_secs(30);
                     *app.group_by.borrow_mut() = GroupBy::ClientProviderModel;
                     app.selected_model_trend = active.then(|| "model".to_string());
-                    app.selected_daily_detail_date =
-                        active.then(|| chrono::NaiveDate::from_ymd_opt(2026, 10, 15).unwrap());
+                    app.expanded_day = active.then_some(chrono::NaiveDate::default());
                     app.selected_monthly_detail_month = active.then(|| "2026-10".to_string());
                     app.roll_up_subagents = active;
 
