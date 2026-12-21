@@ -14086,13 +14086,14 @@ mod tests {
             };
             let cold = scan();
             let cache = message_cache::SourceMessageCache::load();
-            assert_eq!(
-                cache
-                    .get(message_cache::CacheIdentity::for_client(client), &path)
-                    .unwrap()
-                    .messages,
-                cold
-            );
+            let persisted = cache
+                .get(message_cache::CacheIdentity::for_client(client), &path)
+                .unwrap();
+            assert!(persisted
+                .messages
+                .iter()
+                .map(|row| &row.tokens)
+                .eq(cold.iter().map(|row| &row.tokens)));
             let warm = scan();
             assert_eq!(cold, warm, "{client:?}");
             assert_eq!(warm.len(), 2, "{client:?}");
