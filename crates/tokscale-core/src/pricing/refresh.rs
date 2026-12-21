@@ -31,8 +31,12 @@ fn persist(
             if data.is_empty() {
                 return Err("source returned no usable pricing rows".to_string());
             }
-            cache::save_cache(filename, &data)
-                .map_err(|e| format!("could not save pricing cache: {e}"))?;
+            let write = if filename == models_dev::CACHE_FILENAME {
+                models_dev::save_cached(&data)
+            } else {
+                cache::save_cache(filename, &data)
+            };
+            write.map_err(|e| format!("could not save pricing cache: {e}"))?;
             models = data.len();
             Ok(())
         })
@@ -57,7 +61,7 @@ pub(super) async fn refresh() -> Result<PricingRefreshReport, String> {
         sources: vec![
             persist("litellm", "pricing-litellm.json", litellm),
             persist("openrouter", "pricing-openrouter.json", openrouter),
-            persist("models.dev", "pricing-models-dev.json", models_dev),
+            persist("models.dev", models_dev::CACHE_FILENAME, models_dev),
         ],
     })
 }
@@ -66,6 +70,49 @@ pub(super) async fn refresh() -> Result<PricingRefreshReport, String> {
 mod tests {
     use super::*;
     use crate::paths::test_env::EnvGuard;
+
+    #[test]
+    #[serial_test::serial]
+    fn manual_refresh_marks_models_dev_without_changing_other_sources() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut env = EnvGuard::capture(&["TOKSCALE_CONFIG_DIR"]);
+        env.set("TOKSCALE_CONFIG_DIR", temp.path());
+        let data = HashMap::from([(
+            "kunavo/gpt-6-2-sol".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.8e-6),
+                output_cost_per_token: Some(4e-6),
+                ..Default::default()
+            },
+        )]);
+        for (source, file) in [
+            ("litellm", "pricing-litellm.json"),
+            ("openrouter", "pricing-openrouter.json"),
+        ] {
+            assert!(persist(source, file, Ok(data.clone())).error.is_none());
+        }
+        let file = models_dev::CACHE_FILENAME;
+        assert!(persist("models.dev", file, Ok(data)).error.is_none());
+        assert!(models_dev::load_cached().is_some());
+        let path = cache::get_cache_path(file);
+        let saved = std::fs::read(&path).unwrap();
+        assert!(persist("models.dev", file, Err("offline".to_string()))
+            .error
+            .is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let mut expired: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        expired["timestamp"] = 1.into();
+        std::fs::write(&path, expired.to_string()).unwrap();
+        assert!(models_dev::load_cached().is_none());
+        assert!(models_dev::load_cached_any_age().is_some());
+        for other in ["pricing-litellm.json", "pricing-openrouter.json"] {
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(cache::get_cache_path(other)).unwrap())
+                    .unwrap();
+            assert!(record.get("parser_version").is_none());
+            assert!(cache::load_cache::<models_dev::PricingDataset>(other).is_some());
+        }
+    }
 
     #[test]
     #[serial_test::serial]

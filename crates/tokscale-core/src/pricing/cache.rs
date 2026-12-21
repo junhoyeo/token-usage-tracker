@@ -23,8 +23,19 @@ fn load_cache_with_policy<T: for<'de> Deserialize<'de>>(
     filename: &str,
     allow_stale: bool,
 ) -> Option<T> {
+    let cached = read_cache_record(filename, allow_stale, |r: &CachedData<T>| r.timestamp)?;
+    Some(cached.data)
+}
+
+// A source may need metadata beyond timestamp/data. Keep the same path,
+// legacy fallback, and freshness checks for both envelope shapes.
+pub(super) fn read_cache_record<T: for<'de> Deserialize<'de>>(
+    filename: &str,
+    allow_stale: bool,
+    timestamp: impl FnOnce(&T) -> u64,
+) -> Option<T> {
     let canonical_path = get_cache_path(filename);
-    let cached: CachedData<T> = match fs::read_to_string(&canonical_path) {
+    let cached: T = match fs::read_to_string(&canonical_path) {
         Ok(content) => serde_json::from_str(&content).ok()?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             legacy_cache_paths(filename).into_iter().find_map(|path| {
@@ -40,15 +51,16 @@ fn load_cache_with_policy<T: for<'de> Deserialize<'de>>(
         .ok()?
         .as_secs();
 
-    if cached.timestamp > now {
+    let timestamp = timestamp(&cached);
+    if timestamp > now {
         return None;
     }
 
-    if !allow_stale && now.saturating_sub(cached.timestamp) > CACHE_TTL_SECS {
+    if !allow_stale && now.saturating_sub(timestamp) > CACHE_TTL_SECS {
         return None;
     }
 
-    Some(cached.data)
+    Some(cached)
 }
 
 pub fn load_cache<T: for<'de> Deserialize<'de>>(filename: &str) -> Option<T> {
@@ -60,6 +72,13 @@ pub fn load_cache_any_age<T: for<'de> Deserialize<'de>>(filename: &str) -> Optio
 }
 
 pub fn save_cache<T: Serialize>(filename: &str, data: &T) -> Result<(), std::io::Error> {
+    write_cache_record(filename, |timestamp| CachedData { timestamp, data })
+}
+
+pub(super) fn write_cache_record<T: Serialize>(
+    filename: &str,
+    record: impl FnOnce(u64) -> T,
+) -> Result<(), std::io::Error> {
     let dir = get_cache_dir();
     fs::create_dir_all(&dir)?;
 
@@ -68,11 +87,7 @@ pub fn save_cache<T: Serialize>(filename: &str, data: &T) -> Result<(), std::io:
         .unwrap_or(std::time::Duration::ZERO)
         .as_secs();
 
-    let cached = CachedData {
-        timestamp: now,
-        data,
-    };
-    let content = serde_json::to_string(&cached)?;
+    let content = serde_json::to_string(&record(now))?;
 
     let final_path = get_cache_path(filename);
     let nanos = std::time::SystemTime::now()

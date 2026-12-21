@@ -1,9 +1,10 @@
 use super::litellm::ModelPricing;
 use super::{cache, fetch};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const CACHE_FILENAME: &str = "pricing-models-dev.json";
+pub(super) const CACHE_FILENAME: &str = "pricing-models-dev.json";
+const PARSER_VERSION: u32 = 1;
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const PER_MILLION: f64 = 1_000_000.0;
 
@@ -25,11 +26,9 @@ struct ModelCost {
     output: Option<f64>,
     cache_read: Option<f64>,
     cache_write: Option<f64>,
-    // Keep each raw entry isolated until mapping. Catalog providers can add a
-    // new tier shape independently, and one such entry must not make serde
-    // reject every model in the shared dataset.
+    // An invalid optional tier container or entry must not reject the catalog.
     #[serde(default)]
-    tiers: Vec<serde_json::Value>,
+    tiers: serde_json::Value,
 }
 
 /// The rates of a tier entry. Which card the entry is comes from its `tier`
@@ -79,10 +78,43 @@ fn readable_100k_tier(entry: &serde_json::Value) -> Option<ModelCostTier> {
 
 pub type PricingDataset = HashMap<String, ModelPricing>;
 
-pub fn load_cached() -> Option<PricingDataset> {
-    cache::load_cache(CACHE_FILENAME)
+#[derive(Serialize, Deserialize)]
+struct CatalogCache<T> {
+    timestamp: u64,
+    data: T,
+    #[serde(default)]
+    parser_version: u32,
 }
 
+pub(super) fn save_cached(data: &PricingDataset) -> std::io::Result<()> {
+    cache::write_cache_record(CACHE_FILENAME, |timestamp| CatalogCache {
+        timestamp,
+        data,
+        parser_version: PARSER_VERSION,
+    })
+}
+
+pub fn load_cached() -> Option<PricingDataset> {
+    let cached =
+        cache::read_cache_record(CACHE_FILENAME, false, |c: &CatalogCache<PricingDataset>| {
+            c.timestamp
+        })?;
+    // Older parsers discarded the 272K card. Re-fetch only if this cache
+    // could be affected. A new parser may legitimately keep a base-only row.
+    if cached.parser_version < PARSER_VERSION
+        && cached.data.iter().any(|(key, p)| {
+            uses_kunavo_272k_card(key)
+                && (p.input_cost_per_token_above_272k_tokens.is_none()
+                    || p.output_cost_per_token_above_272k_tokens.is_none()
+                    || p.cache_read_input_token_cost_above_272k_tokens.is_none())
+        })
+    {
+        return None;
+    }
+    Some(cached.data)
+}
+
+// Offline reports and failed fetches may still use the old base prices.
 pub fn load_cached_any_age() -> Option<PricingDataset> {
     cache::load_cache_any_age(CACHE_FILENAME)
 }
@@ -119,7 +151,7 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
         return Err("models.dev returned no usable pricing rows".to_string());
     }
     if use_disk_cache {
-        if let Err(e) = cache::save_cache(CACHE_FILENAME, &data) {
+        if let Err(e) = save_cached(&data) {
             crate::tui_signal::emit_or_defer_stderr(format!(
                 "[tokscale] Warning: Failed to cache models.dev pricing at {}: {}",
                 cache::get_cache_path(CACHE_FILENAME).display(),
@@ -136,19 +168,77 @@ fn map_providers(providers: HashMap<String, Provider>) -> PricingDataset {
     for (provider_id, provider) in providers {
         for (model_key, model) in provider.models {
             let model_id = model.id.as_deref().unwrap_or(&model_key);
-            let Some(pricing) = model.cost.and_then(cost_to_pricing) else {
+            let key = format!("{provider_id}/{model_id}").to_lowercase();
+            let Some(pricing) = model.cost.and_then(|cost| cost_to_pricing(&key, cost)) else {
                 continue;
             };
-            result.insert(format!("{provider_id}/{model_id}").to_lowercase(), pricing);
+            result.insert(key, pricing);
         }
     }
 
     result
 }
 
-fn cost_to_pricing(cost: ModelCost) -> Option<ModelPricing> {
-    let input = per_token(cost.input?)?;
-    let output = per_token(cost.output?)?;
+// These provider-specific IDs have a documented whole-request threshold.
+// https://kunavo.com/pricing and https://kunavo.com/pricing.json
+pub(super) fn uses_kunavo_272k_card(key: &str) -> bool {
+    matches!(
+        key,
+        "kunavo/gpt-5-5"
+            | "kunavo/gpt-5-6-sol"
+            | "kunavo/gpt-5-6-terra"
+            | "kunavo/gpt-6-astra"
+            | "kunavo/gpt-6-sol"
+            | "kunavo/gpt-6-luna"
+            | "kunavo/gpt-6-1-sol"
+            | "kunavo/gpt-6-1-terra"
+            | "kunavo/gpt-6-2-astra"
+            | "kunavo/gpt-6-2-sol"
+    )
+}
+
+// Validate the optional card as a unit so a malformed tier cannot erase the
+// base quote or leave a partially populated set of long-context rates.
+fn kunavo_272k_rates(tiers: &[serde_json::Value], base: &ModelPricing) -> Option<(f64, f64, f64)> {
+    let [raw] = tiers else { return None };
+    let header: TierHeader = serde_json::from_value(raw.clone()).ok()?;
+    if header.tier.kind != "context" || header.tier.size != 272_000 {
+        return None;
+    }
+    let tier: ModelCostTier = serde_json::from_value(raw.clone()).ok()?;
+    let high_input = per_token(tier.input?)?;
+    // This calculator derives long cache writes from the input ratio.
+    let derived =
+        base.cache_creation_input_token_cost? * (high_input / base.input_cost_per_token?);
+    let listed = per_token(tier.cache_write?)?;
+    if !derived.is_finite() || (derived - listed).abs() > listed * 1e-9 {
+        return None;
+    }
+    Some((
+        high_input,
+        per_token(tier.output?)?,
+        per_token(tier.cache_read?)?,
+    ))
+}
+
+fn cost_to_pricing(key: &str, cost: ModelCost) -> Option<ModelPricing> {
+    let mut pricing = ModelPricing {
+        input_cost_per_token: Some(per_token(cost.input?)?),
+        output_cost_per_token: Some(per_token(cost.output?)?),
+        cache_read_input_token_cost: cost.cache_read.and_then(per_token),
+        cache_creation_input_token_cost: cost.cache_write.and_then(per_token),
+        ..Default::default()
+    };
+    let tiers = cost.tiers.as_array().map(Vec::as_slice).unwrap_or_default();
+    if uses_kunavo_272k_card(key) {
+        if let Some((input, output, read)) = kunavo_272k_rates(tiers, &pricing) {
+            pricing.input_cost_per_token_above_272k_tokens = Some(input);
+            pricing.output_cost_per_token_above_272k_tokens = Some(output);
+            pricing.cache_read_input_token_cost_above_272k_tokens = Some(read);
+        }
+        return Some(pricing);
+    }
+
     // models.dev currently encodes the same `> 100,000` boundary both as
     // `size: 100000` and `size: 100001`, depending on the provider row. The
     // Anthropic-specific pricing path decides the actual exclusive boundary;
@@ -156,8 +246,7 @@ fn cost_to_pricing(cost: ModelCost) -> Option<ModelPricing> {
     //
     // Entries are decoded one at a time, so an unrelated or unknown tier is
     // ignored locally instead of rejecting the provider dataset.
-    let advertised_100k: Vec<&serde_json::Value> = cost
-        .tiers
+    let advertised_100k: Vec<&serde_json::Value> = tiers
         .iter()
         .filter(|entry| is_100k_context_tier(entry))
         .collect();
@@ -173,27 +262,23 @@ fn cost_to_pricing(cost: ModelCost) -> Option<ModelPricing> {
     }
 
     Some(ModelPricing {
-        input_cost_per_token: Some(input),
         input_cost_per_token_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.input)
             .and_then(per_token),
-        output_cost_per_token: Some(output),
         output_cost_per_token_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.output)
             .and_then(per_token),
-        cache_read_input_token_cost: cost.cache_read.and_then(per_token),
         cache_read_input_token_cost_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.cache_read)
             .and_then(per_token),
-        cache_creation_input_token_cost: cost.cache_write.and_then(per_token),
         cache_creation_input_token_cost_above_100k_tokens: above_100k
             .as_ref()
             .and_then(|tier| tier.cache_write)
             .and_then(per_token),
-        ..Default::default()
+        ..pricing
     })
 }
 
@@ -254,6 +339,65 @@ mod tests {
         });
 
         url
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn legacy_kunavo_cache_refreshes_only_if_a_tier_may_have_been_lost() {
+        let temp = TempDir::new().unwrap();
+        let mut env = EnvGuard::capture(&["TOKSCALE_CONFIG_DIR"]);
+        env.set("TOKSCALE_CONFIG_DIR", temp.path());
+        let key = "kunavo/gpt-6-2-sol";
+        let base = ModelPricing {
+            input_cost_per_token: Some(0.8e-6),
+            output_cost_per_token: Some(4e-6),
+            ..Default::default()
+        };
+        let mut old = HashMap::from([("other/gpt-6-2-sol".to_string(), base.clone())]);
+        cache::save_cache(CACHE_FILENAME, &old).unwrap();
+        assert!(load_cached().unwrap().contains_key("other/gpt-6-2-sol"));
+
+        old.insert(key.to_owned(), base);
+        cache::save_cache(CACHE_FILENAME, &old).unwrap();
+        let path = cache::get_cache_path(CACHE_FILENAME);
+        let original = std::fs::read(&path).unwrap();
+        assert!(
+            load_cached().is_none(),
+            "the old flat rate must not prevent a refresh"
+        );
+        let invalid = response_server("{}");
+        assert!(fetch_inner(&invalid, true).await.is_err());
+        let fallback = load_cached_any_age().unwrap();
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[key].input_cost_per_token, Some(0.8e-6));
+        assert!(fallback[key]
+            .input_cost_per_token_above_272k_tokens
+            .is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let url = response_server(
+            r#"{"kunavo":{"models":{
+            "gpt-6-2-sol":{"cost":{"input":0.8,"output":4,"cache_read":0.04,"cache_write":1,
+              "tiers":[{"tier":{"type":"context","size":272000},"input":1.6,"output":6,"cache_read":0.08,"cache_write":2}]}},
+            "gpt-6-sol":{"cost":{"input":0.8,"output":4}}
+        }}}"#,
+        );
+        fetch_inner(&url, true).await.unwrap();
+        // A row parsed as flat by this version is not a reason to refresh on every run.
+        let refreshed = load_cached().unwrap();
+        assert_eq!(
+            refreshed[key].input_cost_per_token_above_272k_tokens,
+            Some(1.6e-6)
+        );
+        assert!(refreshed["kunavo/gpt-6-sol"]
+            .input_cost_per_token_above_272k_tokens
+            .is_none());
+        // Old readers still see the original timestamp/data shape.
+        let compatible: PricingDataset = cache::load_cache(CACHE_FILENAME).unwrap();
+        assert_eq!(compatible.len(), 2);
+        let complete = HashMap::from([(key.to_owned(), refreshed[key].clone())]);
+        cache::save_cache(CACHE_FILENAME, &complete).unwrap();
+        assert!(load_cached().is_some());
     }
 
     #[tokio::test]
