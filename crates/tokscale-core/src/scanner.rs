@@ -174,6 +174,14 @@ pub struct ScanResult {
     /// Qoder Desktop session migration ledgers (`sessionMigration.sqlite`)
     /// discovered under Electron userData directories (`com.qoder.*` / `com.qodercn.*`).
     pub qoder_migration_dbs: Vec<PathBuf>,
+    /// Antigravity CLI per-conversation JSONL transcripts
+    /// (`brain/<conv>/.system_generated/logs/transcript.jsonl`), used as a
+    /// fallback when a conversation has no `gen_metadata` database rows.
+    pub antigravity_cli_transcripts: Vec<PathBuf>,
+    /// Antigravity IDE extension per-conversation JSONL transcripts
+    /// (`brain/<conv>/.system_generated/logs/transcript.jsonl`), used as a
+    /// fallback when a conversation has no `gen_metadata` database rows.
+    pub antigravity_extension_transcripts: Vec<PathBuf>,
 }
 
 impl Default for ScanResult {
@@ -203,6 +211,8 @@ impl Default for ScanResult {
             copilot_vscode_sessions: Vec::new(),
             bb_dbs: Vec::new(),
             qoder_migration_dbs: Vec::new(),
+            antigravity_cli_transcripts: Vec::new(),
+            antigravity_extension_transcripts: Vec::new(),
         }
     }
 }
@@ -1103,17 +1113,8 @@ fn additional_antigravity_extension_conversation_roots(
     roots
 }
 
-/// Discover Antigravity CLI conversations held in T3 Code's isolated
-/// per-provider homes.
-///
-/// The standard client location derives from `GEMINI_CLI_HOME`, but T3 starts
-/// differently named providers with their own roots. Restrict discovery to the
-/// single provider-home level and its known conversations directory, rather
-/// than recursing through the much larger brain/transcript trees underneath.
-fn discover_t3_antigravity_cli_conversation_roots(
-    home_dir: &str,
-    use_env_roots: bool,
-) -> Vec<PathBuf> {
+/// Discover T3 Code Antigravity ACP provider directories (`antigravity-acp`).
+fn discover_t3_antigravity_cli_parent_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let t3_home = if use_env_roots {
         std::env::var("T3CODE_HOME")
             .ok()
@@ -1131,11 +1132,29 @@ fn discover_t3_antigravity_cli_conversation_roots(
     let mut roots = providers
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| join_native_path(&entry.path(), "antigravity-acp/conversations"))
+        .map(|entry| join_native_path(&entry.path(), "antigravity-acp"))
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
     roots.sort_unstable();
     roots
+}
+
+/// Discover Antigravity CLI conversations held in T3 Code's isolated
+/// per-provider homes.
+///
+/// The standard client location derives from `GEMINI_CLI_HOME`, but T3 starts
+/// differently named providers with their own roots. Restrict discovery to the
+/// single provider-home level and its known conversations directory, rather
+/// than recursing through the much larger brain/transcript trees underneath.
+fn discover_t3_antigravity_cli_conversation_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    discover_t3_antigravity_cli_parent_roots(home_dir, use_env_roots)
+        .into_iter()
+        .map(|parent| parent.join("conversations"))
+        .filter(|path| path.is_dir())
+        .collect()
 }
 
 /// Electron's userData location varies by platform. Check the conventional
@@ -1165,29 +1184,101 @@ fn orca_app_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
 pub(crate) const ORCA_ANTIGRAVITY_SESSION_CONTAINERS: [&str; 2] =
     ["agy-sessions", "antigravity-chat"];
 
-fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+fn orca_antigravity_agent_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
         for container in ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
             let Ok(entries) = std::fs::read_dir(orca_dir.join(container)) else {
                 continue;
             };
             for agent in entries.flatten() {
-                if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                let conversations = agent.path().join("conversations");
-                if conversations
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.is_dir())
-                {
-                    roots.push(conversations);
+                if agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    dirs.push(agent.path());
                 }
             }
         }
     }
+    dirs.sort_unstable();
+    dirs
+}
+
+fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = orca_antigravity_agent_dirs(home_dir, use_env_roots)
+        .into_iter()
+        .map(|agent| agent.join("conversations"))
+        .filter(|conversations| {
+            conversations
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+        })
+        .collect();
     roots.sort_unstable();
     roots
+}
+
+fn discover_antigravity_cli_parent_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let gemini_home = PathBuf::from(
+        ClientId::AntigravityCli
+            .data()
+            .root
+            .resolve_with_env_strategy(home_dir, use_env_roots),
+    );
+    let mut candidates = vec![
+        gemini_home.join("antigravity-cli"),
+        gemini_home.join("antigravity-acp"),
+    ];
+    candidates.extend(discover_t3_antigravity_cli_parent_roots(
+        home_dir,
+        use_env_roots,
+    ));
+    candidates.extend(orca_antigravity_agent_dirs(home_dir, use_env_roots));
+    dedup_dbs_by_canonical_path(candidates.into_iter().filter(|dir| dir.is_dir()))
+}
+
+fn discover_antigravity_extension_parent_roots(
+    home_dir: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let default_gemini_home = join_native_path(Path::new(home_dir), ".gemini");
+    let mut candidates = vec![default_gemini_home.join("antigravity")];
+    candidates.extend(
+        additional_antigravity_extension_conversation_roots(home_dir, use_env_roots)
+            .into_iter()
+            .filter_map(|conv_dir| conv_dir.parent().map(Path::to_path_buf)),
+    );
+    dedup_dbs_by_canonical_path(candidates.into_iter().filter(|dir| dir.is_dir()))
+}
+
+fn antigravity_parent_from_extra_path(path: &Path) -> Option<PathBuf> {
+    let parent = match path.file_name().and_then(|name| name.to_str()) {
+        Some("conversations" | "brain") => path.parent()?.to_path_buf(),
+        _ => path.to_path_buf(),
+    };
+    parent.is_dir().then_some(parent)
+}
+
+fn discover_antigravity_transcripts(parent_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut transcripts = Vec::new();
+    for root in parent_roots {
+        let brain_dir = root.join("brain");
+        let Ok(convs) = std::fs::read_dir(brain_dir) else {
+            continue;
+        };
+        for conv in convs.filter_map(Result::ok) {
+            let conv_path = conv.path();
+            if !conv_path.is_dir() {
+                continue;
+            }
+            let transcript = conv_path
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if transcript.is_file() {
+                transcripts.push(transcript);
+            }
+        }
+    }
+    dedup_dbs_by_canonical_path(transcripts)
 }
 
 pub fn built_in_extra_scan_paths_for(
@@ -1252,8 +1343,7 @@ pub fn built_in_extra_scan_paths_for(
     if enabled.contains(&ClientId::Amp) {
         // Amp moved threads server-side; the primary root is now the
         // `tokscale amp sync` cache. Older Amp builds wrote thread files here,
-        // so keep reading them. `prefer_amp_cache_over_legacy` drops a legacy
-        // file when the cache holds the same thread.
+        // so keep reading them and choose one copy of each shared thread.
         let xdg_data = PathRoot::XdgData.resolve_with_env_strategy(home_dir, use_env_roots);
         paths.push((
             ClientId::Amp,
@@ -3002,6 +3092,8 @@ fn scan_all_clients_with_env_strategy_inner(
     // Every OpenClaw agents root the scan covers; each is also searched for
     // per-agent SQLite transcript databases once the roots are settled.
     let mut openclaw_agent_roots: Vec<PathBuf> = Vec::new();
+    let mut antigravity_cli_extra_parents: Vec<PathBuf> = Vec::new();
+    let mut antigravity_extension_extra_parents: Vec<PathBuf> = Vec::new();
 
     for client_id in &enabled {
         if matches!(
@@ -3103,6 +3195,14 @@ fn scan_all_clients_with_env_strategy_inner(
         } else {
             if client_id == ClientId::OpenClaw {
                 openclaw_agent_roots.push(path.clone());
+            } else if client_id == ClientId::AntigravityCli {
+                if let Some(parent) = antigravity_parent_from_extra_path(&path) {
+                    antigravity_cli_extra_parents.push(parent);
+                }
+            } else if client_id == ClientId::AntigravityExtension {
+                if let Some(parent) = antigravity_parent_from_extra_path(&path) {
+                    antigravity_extension_extra_parents.push(parent);
+                }
             }
             push_unique_scan_task(&mut tasks, &mut seen_scan_roots, client_id, path);
         }
@@ -3223,8 +3323,17 @@ fn scan_all_clients_with_env_strategy_inner(
             } else if client_id == ClientId::Grok {
                 push_grok_scan_tasks(&mut tasks, &mut seen_scan_roots, &PathBuf::from(path), None);
             } else {
+                let extra_path = PathBuf::from(&path);
                 if client_id == ClientId::OpenClaw {
-                    openclaw_agent_roots.push(PathBuf::from(&path));
+                    openclaw_agent_roots.push(extra_path);
+                } else if client_id == ClientId::AntigravityCli {
+                    if let Some(parent) = antigravity_parent_from_extra_path(&extra_path) {
+                        antigravity_cli_extra_parents.push(parent);
+                    }
+                } else if client_id == ClientId::AntigravityExtension {
+                    if let Some(parent) = antigravity_parent_from_extra_path(&extra_path) {
+                        antigravity_extension_extra_parents.push(parent);
+                    }
                 }
                 push_unique_scan_task(&mut tasks, &mut seen_scan_roots, client_id, path);
             }
@@ -4122,7 +4231,7 @@ fn scan_all_clients_with_env_strategy_inner(
         let amp_cache_root = ClientId::Amp
             .data()
             .resolve_path_with_env_strategy(home_dir, use_env_roots);
-        prefer_amp_cache_over_legacy(result.get_mut(ClientId::Amp), Path::new(&amp_cache_root));
+        prefer_amp_thread_copies(result.get_mut(ClientId::Amp), Path::new(&amp_cache_root));
     }
 
     // OpenCode's `claude-agent` provider runs the Claude Agent SDK, which also
@@ -4141,50 +4250,62 @@ fn scan_all_clients_with_env_strategy_inner(
         );
     }
 
+    if enabled.contains(&ClientId::AntigravityCli) {
+        let mut parent_roots = discover_antigravity_cli_parent_roots(home_dir, use_env_roots);
+        parent_roots.extend(antigravity_cli_extra_parents);
+        result.antigravity_cli_transcripts = discover_antigravity_transcripts(&parent_roots);
+    }
+
+    if enabled.contains(&ClientId::AntigravityExtension) {
+        let mut parent_roots = discover_antigravity_extension_parent_roots(home_dir, use_env_roots);
+        parent_roots.extend(antigravity_extension_extra_parents);
+        result.antigravity_extension_transcripts = discover_antigravity_transcripts(&parent_roots);
+    }
+
     result
 }
 
-/// Drop each legacy Amp thread file whose `T-*.json` name also exists under
-/// the synced cache root, so a thread is parsed from exactly one file. The
-/// cached copy always wins: it is exported from the server, which holds a
-/// superset of what the legacy local file recorded.
-fn amp_file_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    path.metadata().ok()?.modified().ok()
-}
+/// Pick one usable snapshot for each shared Amp thread filename. Read payloads
+/// only on collisions, where the thread ID can distinguish unrelated copies.
+fn prefer_amp_thread_copies(files: &mut Vec<PathBuf>, cache_root: &Path) {
+    use std::cmp::Reverse;
 
-fn amp_cache_is_at_least_as_fresh(
-    cache_mtime: Option<std::time::SystemTime>,
-    legacy_mtime: Option<std::time::SystemTime>,
-) -> bool {
-    match (cache_mtime, legacy_mtime) {
-        (Some(cache_mtime), Some(legacy_mtime)) => cache_mtime >= legacy_mtime,
-        _ => true,
-    }
-}
-
-fn prefer_amp_cache_over_legacy(files: &mut Vec<PathBuf>, cache_root: &Path) {
-    let cached: std::collections::HashMap<std::ffi::OsString, PathBuf> = files
-        .iter()
-        .filter(|path| path.starts_with(cache_root))
-        .filter_map(|path| {
-            path.file_name()
-                .map(|name| (name.to_os_string(), path.clone()))
-        })
-        .collect();
-    files.retain(|path| {
-        if path.starts_with(cache_root) {
-            return true;
+    let mut by_name: HashMap<_, Vec<_>> = HashMap::new();
+    for path in files.iter() {
+        if let Some(name) = path.file_name() {
+            by_name.entry(name).or_default().push(path);
         }
-        let Some(name) = path.file_name() else {
-            return true;
-        };
-        let Some(cache) = cached.get(name) else {
-            return true;
-        };
-        // Prefer the server projection only when it is at least as fresh. A
-        // local thread written after the last sync may contain newer messages.
-        !amp_cache_is_at_least_as_fresh(amp_file_mtime(cache), amp_file_mtime(path))
-    });
+    }
+
+    let mut discarded = HashSet::new();
+    for mut copies in by_name.into_values().filter(|copies| copies.len() > 1) {
+        copies.sort_by_cached_key(|&path| {
+            (
+                Reverse(
+                    path.metadata()
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok()),
+                ),
+                Reverse(path.starts_with(cache_root)),
+                path,
+            )
+        });
+
+        let preferred = copies[0];
+        let mut seen = HashSet::new();
+        for path in copies {
+            let id = crate::sessions::amp::usable_snapshot_id(path);
+            if !id.is_some_and(|id| seen.insert(id)) {
+                discarded.insert(path.clone());
+            }
+        }
+        // Leave the preferred path available if every candidate was unreadable
+        // during selection. The caller can retry it when it parses the file.
+        if seen.is_empty() {
+            discarded.remove(preferred);
+        }
+    }
+    files.retain(|path| !discarded.contains(path));
 }
 
 /// Drop each Cursor `usage[.account].csv` whose `usage[.account].json` sibling
@@ -5168,52 +5289,109 @@ mod tests {
         );
     }
 
+    fn write_amp_test_copy(path: &Path, id: Option<&str>, cache_read: i64, age: u64) {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let payload = serde_json::json!({
+            "id": id,
+            "created": 1_770_000_000_000i64,
+            "messages": [{
+                "role": "assistant",
+                "messageId": 2,
+                "usage": {
+                    "model": "claude-sonnet-4-0",
+                    "inputTokens": 8,
+                    "outputTokens": 5,
+                    "cacheReadInputTokens": cache_read,
+                },
+            }],
+        });
+        let mut file = File::create(path).unwrap();
+        write!(file, "{payload}").unwrap();
+        file.set_times(
+            fs::FileTimes::new()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_770_000_000 + age)),
+        )
+        .unwrap();
+    }
+
     #[test]
-    #[serial]
-    fn test_amp_scan_prefers_cache_over_legacy_thread_with_same_name() {
+    fn amp_scan_counts_newest_native_or_cached_copy_once() {
         let home = TempDir::new().unwrap();
-        let config = home.path().join("config");
-        let mut env = EnvGuard::capture(&["TOKSCALE_CONFIG_DIR", "XDG_DATA_HOME"]);
-        env.set("TOKSCALE_CONFIG_DIR", &config);
-        env.remove("XDG_DATA_HOME");
-
-        let cache_dir = config.join("amp-cache/threads");
-        let legacy_dir = home.path().join(".local/share/amp/threads");
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::create_dir_all(&legacy_dir).unwrap();
-        // Same thread in both roots, one only in the cache, one only legacy.
-        for (dir, name) in [
-            (&legacy_dir, "T-shared.json"),
-            (&cache_dir, "T-shared.json"),
-            (&cache_dir, "T-cache-only.json"),
-            (&legacy_dir, "T-legacy-only.json"),
-        ] {
-            File::create(dir.join(name)).unwrap();
-        }
-
-        let result = scan_without_extra_dirs(home.path().to_str().unwrap(), &["amp".to_string()]);
-        let mut files: Vec<_> = result
-            .get(ClientId::Amp)
-            .iter()
-            .map(|path| {
-                let root = if path.starts_with(&cache_dir) {
-                    "cache"
-                } else {
-                    "legacy"
-                };
-                format!("{root}/{}", path.file_name().unwrap().to_string_lossy())
-            })
-            .collect();
-        files.sort();
-
-        assert_eq!(
-            files,
-            vec![
-                "cache/T-cache-only.json",
-                "cache/T-shared.json",
-                "legacy/T-legacy-only.json",
-            ]
+        let home_dir = home.path().to_str().unwrap();
+        let cache_dir = PathBuf::from(
+            ClientId::Amp
+                .data()
+                .resolve_path_with_env_strategy(home_dir, false),
         );
+        let native = home.path().join(".local/share/amp/threads/T-shared.json");
+        let cached = cache_dir.join("T-shared.json");
+        let other = cache_dir.join("T-independent.json");
+        write_amp_test_copy(&other, Some("T-independent"), 0, 0);
+
+        for (native_age, cache_age, expected, tokens) in [
+            (2, 1, &native, 13),
+            (1, 2, &cached, 22),
+            (2, 2, &cached, 22),
+        ] {
+            write_amp_test_copy(&native, Some("T-shared"), 0, native_age);
+            write_amp_test_copy(&cached, Some("T-shared"), 9, cache_age);
+            let scan = scan_all_clients_with_env_strategy(home_dir, &["amp".into()], false);
+            assert_eq!(scan.get(ClientId::Amp).len(), 2);
+            assert!(scan.get(ClientId::Amp).contains(&other));
+            assert!(scan.get(ClientId::Amp).contains(expected));
+            let shared_tokens: i64 = scan
+                .get(ClientId::Amp)
+                .iter()
+                .flat_map(|path| crate::sessions::amp::parse_amp_file(path))
+                .filter(|message| message.session_id == "T-shared")
+                .map(|message| message.tokens.total())
+                .sum();
+            assert_eq!(shared_tokens, tokens);
+        }
+    }
+
+    #[test]
+    fn amp_scan_resolves_extra_roots_in_either_order() {
+        let home = TempDir::new().unwrap();
+        let one = home.path().join("one");
+        let two = home.path().join("two");
+        let older = one.join("T-shared.json");
+        let newer = two.join("T-shared.json");
+        // An old file without a payload ID falls back to its filename.
+        write_amp_test_copy(&older, None, 9, 1);
+
+        for roots in [vec![one.clone(), two.clone()], vec![two, one]] {
+            let settings = ScannerSettings {
+                extra_scan_paths: BTreeMap::from([("amp".to_string(), roots)]),
+                ..Default::default()
+            };
+            let scan = || {
+                scan_all_clients_with_scanner_settings(
+                    home.path().to_str().unwrap(),
+                    &["amp".into()],
+                    false,
+                    &settings,
+                )
+            };
+            write_amp_test_copy(&newer, Some("T-shared"), 0, 2);
+            assert_eq!(scan().get(ClientId::Amp), std::slice::from_ref(&newer));
+            write_amp_test_copy(&newer, Some("T-shared"), 0, 1);
+            assert_eq!(scan().get(ClientId::Amp), std::slice::from_ref(&older));
+            write_amp_test_copy(&newer, Some("T-other-thread"), 0, 2);
+            assert_eq!(scan().get(ClientId::Amp).len(), 2);
+
+            // A newer truncated or metadata-only file must leave usable usage available.
+            for invalid in [r#"{"id":"T-shared","messages":["#, r#"{"id":"T-shared"}"#] {
+                fs::write(&newer, invalid).unwrap();
+                assert_eq!(scan().get(ClientId::Amp), std::slice::from_ref(&older));
+            }
+
+            // A complete thread with no messages can still be the preferred snapshot.
+            fs::write(&newer, r#"{"id":"T-shared","messages":[]}"#).unwrap();
+            assert_eq!(scan().get(ClientId::Amp), std::slice::from_ref(&newer));
+        }
     }
 
     #[test]
@@ -11951,19 +12129,6 @@ mod tests {
     }
 
     #[test]
-    fn amp_scan_keeps_newer_legacy_duplicate() {
-        let epoch = std::time::SystemTime::UNIX_EPOCH;
-        assert!(!amp_cache_is_at_least_as_fresh(
-            Some(epoch),
-            Some(epoch + std::time::Duration::from_secs(1)),
-        ));
-        assert!(amp_cache_is_at_least_as_fresh(
-            Some(epoch + std::time::Duration::from_secs(1)),
-            Some(epoch),
-        ));
-    }
-
-    #[test]
     fn canonical_path_cache_matches_fs_canonicalize_across_regular_unicode_and_depth0_entries() {
         let temp = TempDir::new().unwrap();
         let nested = temp.path().join("sessions/2026/12");
@@ -12287,5 +12452,38 @@ mod tests {
         assert!(without_env.copilot_desktop_db.is_none());
         assert!(without_env.copilot_session_state_files.is_empty());
         assert_eq!(without_env.get(ClientId::Copilot), &[default_otel]);
+    }
+
+    #[test]
+    fn test_scan_all_clients_antigravity_discovers_transcripts_including_dbless_orca() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+
+        let cli_tr_1 = home.join(
+            "Library/Application Support/orca/agy-sessions/sess-dbless/brain/conv-dbless/.system_generated/logs/transcript.jsonl",
+        );
+        let cli_tr_2 = home
+            .join(".gemini/antigravity-cli/brain/conv-cli/.system_generated/logs/transcript.jsonl");
+        let ext_tr_1 = home
+            .join(".gemini/antigravity-ide/brain/conv-ide/.system_generated/logs/transcript.jsonl");
+        for path in [&cli_tr_1, &cli_tr_2, &ext_tr_1] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}\n").unwrap();
+        }
+
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &[
+                "antigravity-cli".to_string(),
+                "antigravity-extension".to_string(),
+            ],
+            false,
+            &ScannerSettings::default(),
+        );
+
+        let cli_tr_set: HashSet<PathBuf> =
+            result.antigravity_cli_transcripts.iter().cloned().collect();
+        assert_eq!(cli_tr_set, HashSet::from([cli_tr_1, cli_tr_2]));
+        assert_eq!(result.antigravity_extension_transcripts, vec![ext_tr_1]);
     }
 }

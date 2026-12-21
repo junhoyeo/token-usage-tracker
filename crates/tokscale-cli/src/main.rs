@@ -2756,6 +2756,8 @@ fn run_models_report(
             machine: Option<String>,
             model: String,
             provider: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            codex_ollama_tokens: Option<i64>,
             input: i64,
             output: i64,
             cache_read: i64,
@@ -2821,6 +2823,7 @@ fn run_models_report(
                     merged_clients: e.merged_clients,
                     model: e.model,
                     provider: e.provider,
+                    codex_ollama_tokens: e.codex_ollama_tokens,
                     input: e.input,
                     output: e.output,
                     cache_read: e.cache_read,
@@ -5706,7 +5709,9 @@ struct TsTimeMetrics {
 }
 
 const SUBMISSION_PARSER_VERSION: u32 = 1;
-const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
+// v3 removes proved reasoning/output overlap from native Copilot CLI records.
+// The receiver applies a matching recount only when switching a v2 device.
+const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 3;
 // Amp v2 moves existing exported messages from synthesized creation-time dates
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
@@ -8876,6 +8881,7 @@ fn run_capture_command(
     args: &[String],
     output_path: &Path,
     timeout: Duration,
+    header: Option<&str>,
 ) -> Result<CaptureCommandOutcome> {
     use std::io::{Read, Write};
     use std::process::Command;
@@ -8895,12 +8901,31 @@ fn run_capture_command(
         .take()
         .ok_or_else(|| anyhow::anyhow!("Failed to capture stdout from command"))?;
 
-    let mut output_file = std::fs::File::create(output_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to create output file '{}': {}",
-            output_path.display(),
-            e
-        )
+    let mut output_file = (|| -> Result<std::fs::File> {
+        let mut output_file = std::fs::File::create(output_path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to create output file '{}': {}",
+                output_path.display(),
+                e
+            )
+        })?;
+        if let Some(header) = header {
+            output_file
+                .write_all(header.as_bytes())
+                .and_then(|()| output_file.write_all(b"\n"))
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to write capture header to '{}': {}",
+                        output_path.display(),
+                        e
+                    )
+                })?;
+        }
+        Ok(output_file)
+    })()
+    .inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
     })?;
 
     // The pump reports completion over a channel rather than only through its
@@ -8998,6 +9023,87 @@ fn run_capture_command(
     })
 }
 
+/// Explicit model/provider hints for a Codex headless capture, taken only
+/// from command flags before `--`. Only the parsed flag values are kept, so
+/// prompts, URLs and other arguments never reach the capture header.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HeadlessHints {
+    model: Option<String>,
+    provider: Option<String>,
+}
+
+fn extract_headless_hints(source: &str, args: &[String]) -> HeadlessHints {
+    if source != "codex" {
+        return HeadlessHints::default();
+    }
+    let mut model: Option<String> = None;
+    let mut local_provider: Option<String> = None;
+    let mut saw_oss = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            break;
+        }
+        let next_value = |index: usize| -> Option<String> {
+            args.get(index + 1).and_then(|value| {
+                (!value.starts_with('-') && !value.trim().is_empty())
+                    .then(|| value.trim().to_string())
+            })
+        };
+        if arg == "--oss" {
+            saw_oss = true;
+        } else if arg == "--model" || arg == "-m" {
+            if let Some(value) = next_value(index) {
+                model = Some(value);
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--model=") {
+            if !value.trim().is_empty() {
+                model = Some(value.trim().to_string());
+            }
+        } else if arg == "--local-provider" {
+            if let Some(value) = next_value(index) {
+                local_provider = Some(value);
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--local-provider=") {
+            if !value.trim().is_empty() {
+                local_provider = Some(value.trim().to_string());
+            }
+        }
+        index += 1;
+    }
+    HeadlessHints {
+        model,
+        provider: if saw_oss { local_provider } else { None },
+    }
+}
+
+fn headless_hints_header(hints: &HeadlessHints) -> Option<String> {
+    if hints.model.is_none() && hints.provider.is_none() {
+        return None;
+    }
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "type".to_string(),
+        serde_json::Value::String("tokscale_headless_hints".to_string()),
+    );
+    if let Some(model) = &hints.model {
+        object.insert(
+            "model".to_string(),
+            serde_json::Value::String(model.clone()),
+        );
+    }
+    if let Some(provider) = &hints.provider {
+        object.insert(
+            "model_provider".to_string(),
+            serde_json::Value::String(provider.clone()),
+        );
+    }
+    Some(serde_json::Value::Object(object).to_string())
+}
+
 fn run_headless_command(
     source: &str,
     args: Vec<String>,
@@ -9078,8 +9184,14 @@ fn run_headless_command(
     );
     println!();
 
-    let outcome =
-        run_capture_command(&source_lower, &final_args, Path::new(&output_path), timeout)?;
+    let hint_header = headless_capture_header(&source_lower, &final_args);
+    let outcome = run_capture_command(
+        &source_lower,
+        &final_args,
+        Path::new(&output_path),
+        timeout,
+        hint_header.as_deref(),
+    )?;
 
     if outcome.timed_out {
         eprintln!(
@@ -9104,6 +9216,27 @@ fn run_headless_command(
     Ok(())
 }
 
+fn codex_option_end(args: &[String]) -> usize {
+    args.iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len())
+}
+
+fn has_codex_json_flag(args: &[String]) -> bool {
+    args[..codex_option_end(args)]
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--json" | "--experimental-json"))
+}
+
+fn headless_capture_header(source: &str, args: &[String]) -> Option<String> {
+    // With --no-auto-flags the subprocess can emit plain text. Only add a
+    // JSONL header when the subprocess is itself emitting JSONL.
+    if source != "codex" || !has_codex_json_flag(args) {
+        return None;
+    }
+    headless_hints_header(&extract_headless_hints(source, args))
+}
+
 fn prepare_headless_args(
     source: &str,
     mut args: Vec<String>,
@@ -9114,8 +9247,8 @@ fn prepare_headless_args(
     }
 
     if source == "codex" {
-        if !args.iter().any(|arg| arg == "--json") {
-            args.push("--json".to_string());
+        if !has_codex_json_flag(&args) {
+            args.insert(codex_option_end(&args), "--json".to_string());
         }
         return Ok(args);
     }
@@ -9147,6 +9280,142 @@ mod tests {
         calculate_summary_v2, calculate_years_v2, ClientContributionV2, DailyContributionV2,
         DailyTotalsV2, GraphMeta, GraphResultV2, TokenBreakdown,
     };
+
+    #[test]
+    fn headless_capture_stops_child_on_output_setup_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("subprocess-survived");
+        // The fixture stays silent so closing stdout cannot stop it before
+        // it writes the marker.
+        let marker_path = marker.to_str().unwrap();
+        #[cfg(windows)]
+        let (command, args) = (
+            "powershell.exe",
+            [
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!(
+                    "Start-Sleep -Milliseconds 200; [IO.File]::WriteAllText('{}', 'survived')",
+                    marker_path.replace('\'', "''"),
+                ),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = (
+            "/bin/sh",
+            [
+                "-c".to_string(),
+                r#"sleep 0.2; printf survived > "$1""#.to_string(),
+                "sh".to_string(),
+                marker_path.to_string(),
+            ],
+        );
+        // Linux can fail the header write after a successful open. Elsewhere
+        // fail file creation to exercise the same child cleanup.
+        #[cfg(target_os = "linux")]
+        let (output, message) = (Path::new("/dev/full"), "Failed to write capture header");
+        #[cfg(not(target_os = "linux"))]
+        let (output, message) = (temp.path(), "Failed to create output file");
+        let result =
+            run_capture_command(command, &args, output, Duration::from_secs(5), Some("{}"));
+        assert!(matches!(result, Err(ref error) if error.to_string().contains(message)));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !marker.exists(),
+            "the subprocess survived failed capture setup"
+        );
+    }
+
+    #[test]
+    fn headless_hints_do_not_change_raw_capture_output() {
+        let args = ["exec", "-m", "fixture", "--", "--json"].map(str::to_string);
+        let raw_args = prepare_headless_args("codex", args.to_vec(), true).unwrap();
+        assert_eq!(raw_args, args);
+        assert!(headless_capture_header("codex", &raw_args).is_none());
+
+        let json_args = prepare_headless_args("codex", args.to_vec(), false).unwrap();
+        assert_eq!(
+            json_args,
+            ["exec", "-m", "fixture", "--json", "--", "--json"]
+        );
+        assert!(headless_capture_header("codex", &json_args).is_some());
+
+        let experimental = ["exec", "-m", "fixture", "--experimental-json"].map(str::to_string);
+        let alias_args = prepare_headless_args("codex", experimental.to_vec(), false).unwrap();
+        assert_eq!(alias_args, experimental);
+        assert!(headless_capture_header("codex", &alias_args).is_some());
+    }
+
+    #[test]
+    fn headless_hints_use_only_explicit_oss_flags_before_double_dash() {
+        let args: Vec<String> = [
+            "exec",
+            "--ephemeral",
+            "--json",
+            "--oss",
+            "--local-provider",
+            "ollama",
+            "-m",
+            "muse-glimmer-1.5:latest",
+            "--",
+            "-m",
+            "should-not-win",
+            "--local-provider",
+            "should-not-win",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &args),
+            HeadlessHints {
+                model: Some("muse-glimmer-1.5:latest".to_string()),
+                provider: Some("ollama".to_string()),
+            }
+        );
+        let header = headless_hints_header(&extract_headless_hints("codex", &args)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&header).unwrap(),
+            serde_json::json!({
+                "type": "tokscale_headless_hints",
+                "model": "muse-glimmer-1.5:latest",
+                "model_provider": "ollama",
+            })
+        );
+        // Equals forms work, and --local-provider without --oss is ignored.
+        let eq_args: Vec<String> = [
+            "exec",
+            "--oss",
+            "--local-provider=ollama",
+            "--model=gpt-5.4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &eq_args),
+            HeadlessHints {
+                model: Some("gpt-5.4".to_string()),
+                provider: Some("ollama".to_string()),
+            }
+        );
+        let non_oss: Vec<String> = ["exec", "--local-provider", "ollama", "-m", "gpt-5.4"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &non_oss),
+            HeadlessHints {
+                model: Some("gpt-5.4".to_string()),
+                provider: None,
+            }
+        );
+        assert_eq!(
+            extract_headless_hints("mcode", &args),
+            HeadlessHints::default()
+        );
+    }
 
     #[test]
     fn format_number_promotes_to_millions_at_the_rounding_boundary() {
@@ -9373,6 +9642,7 @@ mod tests {
             machine: None,
             model: "gemini-3-pro".to_string(),
             provider: "antigravity".to_string(),
+            codex_ollama_tokens: None,
             input: i64::MAX,
             output: 0,
             cache_read: i64::MAX,
@@ -9398,6 +9668,7 @@ mod tests {
             machine: None,
             model: "gemini-3-pro".to_string(),
             provider: "antigravity".to_string(),
+            codex_ollama_tokens: None,
             input: i64::MAX,
             output: 0,
             cache_read: i64::MAX,
@@ -11912,36 +12183,31 @@ mod tests {
         assert_eq!(intact.full_history_clients.len(), 2);
     }
 
-    /// A readable SQLite COUNT is not proof that every Devin row decoded.
-    /// Exercise the real source graph, then the same authority filtering and
-    /// serializer as submit; a partial graph must not authorize history repair.
-    #[test]
-    #[serial_test::serial]
-    fn partial_devin_graph_withholds_serialized_submission_authority() {
-        struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                for (key, previous) in self.0.drain(..).rev() {
-                    unsafe {
-                        match previous {
-                            Some(value) => std::env::set_var(key, value),
-                            None => std::env::remove_var(key),
-                        }
+    struct SubmitGraphEnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for SubmitGraphEnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..).rev() {
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
                     }
                 }
             }
         }
+    }
 
-        let home = tempfile::TempDir::new().unwrap();
-        let config = tempfile::TempDir::new().unwrap();
+    // Call only from serial tests; HOME and pricing settings are process-wide.
+    fn isolate_submit_graph_env(home: &Path, config: &Path) -> SubmitGraphEnvRestore {
         let values = [
-            ("HOME", home.path().as_os_str().to_owned()),
-            ("TOKSCALE_CONFIG_DIR", config.path().as_os_str().to_owned()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("TOKSCALE_CONFIG_DIR", config.as_os_str().to_owned()),
             ("TOKSCALE_PRICING_CACHE_ONLY", "1".into()),
             ("TOKSCALE_EXTRA_DIRS", "".into()),
             ("TOKSCALE_HEADLESS_DIR", "".into()),
         ];
-        let _restore = EnvRestore(
+        let restore = SubmitGraphEnvRestore(
             values
                 .iter()
                 .map(|(key, _)| (*key, std::env::var_os(key)))
@@ -11950,6 +12216,81 @@ mod tests {
         for (key, value) in values {
             unsafe { std::env::set_var(key, value) };
         }
+        restore
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_submission_recounts_only_a_complete_native_snapshot() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
+        let path = home
+            .path()
+            .join(".copilot/session-state/copilot-synthetic/events.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fixture =
+            include_str!("../../tokscale-core/tests/fixtures/copilot-native-inclusive.jsonl");
+        std::fs::write(&path, fixture).unwrap();
+        let clients = vec!["copilot".to_string()];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let scan = || {
+            let graph = rt
+                .block_on(tokscale_core::generate_source_graph_report_v2(
+                    tokscale_core::ReportOptions {
+                        home_dir: Some(home.path().to_string_lossy().into_owned()),
+                        use_env_roots: false,
+                        clients: Some(clients.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            let mut scope = submit_scan_scope(Some(&clients), true, true).unwrap();
+            withhold_coverage_for_clients(
+                &mut scope,
+                &incompletely_read_clients(&graph.source_reads),
+            );
+            serde_json::to_value(to_ts_token_contribution_data(&graph, None, Some(scope))).unwrap()
+        };
+        let payload = scan();
+        let scope = &payload["scanScope"];
+        assert_eq!(scope["parserVersions"]["copilot"], 3);
+        assert_eq!(scope["fullHistoryClients"], serde_json::json!(["copilot"]));
+        let day = payload["contributions"][0]["date"].as_str().unwrap();
+        let proof = &scope["recountProofs"]["copilot"][day]["gpt-6-luna"];
+        let contribution = &payload["contributions"][0]["clients"][0];
+        assert_eq!(proof["previous"]["tokens"]["output"], 802);
+        assert_eq!(proof["corrected"]["tokens"]["output"], 349);
+        assert_eq!(proof["corrected"]["tokens"], contribution["tokens"]);
+        assert_eq!(proof["corrected"]["tokens"]["reasoning"], 453);
+        assert_eq!(proof["previous"]["cost"], proof["corrected"]["cost"]);
+        assert!((contribution["cost"].as_f64().unwrap() - 0.002_863_95).abs() < 1e-12);
+        assert_eq!(payload["contributions"][0]["totals"]["tokens"], 52_647);
+
+        std::fs::write(
+            &path,
+            format!("{fixture}{{\"type\":\"session.usage_record\",\n"),
+        )
+        .unwrap();
+        let partial = scan();
+        assert_eq!(partial["contributions"][0]["totals"]["tokens"], 52_647);
+        assert_eq!(partial["scanScope"]["fullHistory"], false);
+        assert_eq!(
+            partial["scanScope"]["fullHistoryClients"],
+            serde_json::json!([])
+        );
+        assert!(partial["scanScope"].get("recountProofs").is_none());
+    }
+
+    /// A readable SQLite COUNT is not proof that every Devin row decoded.
+    /// Exercise the real source graph, then the same authority filtering and
+    /// serializer as submit; a partial graph must not authorize history repair.
+    #[test]
+    #[serial_test::serial]
+    fn partial_devin_graph_withholds_serialized_submission_authority() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
 
         let db = home.path().join(".local/share/devin/cli/sessions.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();

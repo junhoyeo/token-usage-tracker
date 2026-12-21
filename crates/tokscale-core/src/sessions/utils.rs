@@ -135,6 +135,67 @@ pub(crate) fn for_each_json_line(path: &Path, sink: &mut dyn FnMut(usize, &str))
     }
 }
 
+/// Outcome of reading one length-bounded JSONL line from a `BufRead` stream.
+pub(crate) enum BoundedJsonlRead {
+    Eof,
+    Line(u64),
+    Oversized(u64),
+}
+
+/// Reads one length-bounded UTF-8 JSONL record for strict callers.
+pub(crate) fn read_bounded_jsonl_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<BoundedJsonlRead> {
+    let mut bytes = std::mem::take(line).into_bytes();
+    let result = read_bounded_jsonl_bytes(reader, &mut bytes, max_bytes)?;
+    *line = String::from_utf8(bytes).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+    })?;
+    Ok(result)
+}
+
+/// Reads one JSONL record without allowing `line` to grow beyond `max_bytes`.
+/// An oversized record is drained through its newline in fixed-size chunks.
+pub(crate) fn read_bounded_jsonl_bytes<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedJsonlRead> {
+    line.clear();
+    let mut consumed = 0_u64;
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if !oversized {
+            if line.len().saturating_add(take) > max_bytes {
+                line.clear();
+                oversized = true;
+            } else {
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        reader.consume(take);
+        consumed += take as u64;
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(if consumed == 0 {
+        BoundedJsonlRead::Eof
+    } else if oversized {
+        BoundedJsonlRead::Oversized(consumed)
+    } else {
+        BoundedJsonlRead::Line(consumed)
+    })
+}
+
 /// One line of a JSONL transcript, borrowed out of the driver's reusable
 /// buffer.
 pub(crate) struct JsonLineBytes<'a> {

@@ -12,7 +12,7 @@
 
 use super::utils::{
     extract_i64, extract_string, file_modified_timestamp_ms, is_zst_path, parse_timestamp_value,
-    session_id_from_path,
+    read_bounded_jsonl_line, session_id_from_path, BoundedJsonlRead,
 };
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
@@ -392,6 +392,13 @@ pub(crate) struct CodexParseState {
     pub forked_child_replay_session_id: Option<String>,
     pub session_provider: Option<String>,
     pub session_agent: Option<String>,
+    /// Model/provider hints written by `tokscale headless codex` from explicit
+    /// command flags into the capture header. Lowest precedence in headless
+    /// fallback parsing: session/usage/event metadata always wins.
+    #[serde(skip)]
+    pub headless_hint_model: Option<String>,
+    #[serde(skip)]
+    pub headless_hint_provider: Option<String>,
     pub session_workspace_key: Option<String>,
     pub session_workspace_label: Option<String>,
     pub forked_child_waiting_for_turn_context: bool,
@@ -1029,99 +1036,6 @@ struct PendingCodexMessage {
     fallback_dedup: Option<CodexFallbackDedupIdentity>,
 }
 
-enum BoundedJsonlRead {
-    Eof,
-    Line(u64),
-    Oversized(u64),
-}
-
-/// Reads one JSONL record without allowing it to grow `line` beyond `max_bytes`.
-/// An oversized record is consumed through its newline in fixed-size BufRead chunks.
-fn read_bounded_jsonl_line<R: BufRead>(
-    reader: &mut R,
-    line: &mut String,
-    max_bytes: usize,
-) -> std::io::Result<BoundedJsonlRead> {
-    line.clear();
-    let mut consumed = 0_u64;
-    let mut oversized = false;
-    let mut utf8_tail = Vec::with_capacity(3);
-    loop {
-        let (take, has_newline) = {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                if !oversized && !utf8_tail.is_empty() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "incomplete UTF-8 at end of JSONL record",
-                    ));
-                }
-                return Ok(if consumed == 0 {
-                    BoundedJsonlRead::Eof
-                } else if oversized {
-                    BoundedJsonlRead::Oversized(consumed)
-                } else {
-                    BoundedJsonlRead::Line(consumed)
-                });
-            }
-            let take = available
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |index| index + 1);
-            if !oversized {
-                if line
-                    .len()
-                    .saturating_add(utf8_tail.len())
-                    .saturating_add(take)
-                    > max_bytes
-                {
-                    oversized = true;
-                } else {
-                    let mut utf8 = Vec::with_capacity(utf8_tail.len() + take);
-                    utf8.extend_from_slice(&utf8_tail);
-                    utf8.extend_from_slice(&available[..take]);
-                    match std::str::from_utf8(&utf8) {
-                        Ok(chunk) => {
-                            line.push_str(chunk);
-                            utf8_tail.clear();
-                        }
-                        Err(error) if error.error_len().is_none() => {
-                            let valid_up_to = error.valid_up_to();
-                            // A BufRead boundary may bisect a valid multi-byte character.
-                            let chunk = std::str::from_utf8(&utf8[..valid_up_to]).unwrap();
-                            line.push_str(chunk);
-                            utf8_tail.clear();
-                            utf8_tail.extend_from_slice(&utf8[valid_up_to..]);
-                        }
-                        Err(error) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                error,
-                            ));
-                        }
-                    }
-                }
-            }
-            (take, take < available.len() || available[take - 1] == b'\n')
-        };
-        reader.consume(take);
-        consumed += take as u64;
-        if has_newline {
-            if !oversized && !utf8_tail.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "incomplete UTF-8 at end of JSONL record",
-                ));
-            }
-            return Ok(if oversized {
-                BoundedJsonlRead::Oversized(consumed)
-            } else {
-                BoundedJsonlRead::Line(consumed)
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 fn parse_codex_reader<R: BufRead>(
     reader: R,
@@ -1138,6 +1052,26 @@ fn parse_codex_reader<R: BufRead>(
         state,
         MAX_CODEX_RECORD_BYTES,
     )
+}
+
+fn read_headless_hints(line: &str, state: &mut CodexParseState) -> bool {
+    if !line.contains("\"tokscale_headless_hints\"") {
+        return false;
+    }
+    let mut bytes = line.as_bytes().to_vec();
+    let Ok(value) = simd_json::from_slice::<Value>(&mut bytes) else {
+        return false;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("tokscale_headless_hints") {
+        return false;
+    }
+    state.headless_hint_model = extract_string(value.get("model"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    state.headless_hint_provider = extract_string(value.get("model_provider"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    true
 }
 
 fn parse_codex_reader_with_record_limit<R: BufRead>(
@@ -1178,6 +1112,10 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+
+        if consumed_offset == bytes_read && read_headless_hints(trimmed, &mut state) {
             continue;
         }
 
@@ -2560,16 +2498,27 @@ pub(crate) fn parse_codex_file_incremental(
         return parsed;
     }
 
-    let mut file = match std::fs::File::open(path) {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(_) => return failed_codex_parse(state, start_offset, None),
     };
-
-    if file.seek(SeekFrom::Start(start_offset)).is_err() {
+    let mut state = state;
+    let mut reader = BufReader::new(file);
+    if start_offset != 0 {
+        // Hints are reconstructed from the capture header on append, keeping
+        // the serialized Codex cache layout compatible with existing shards.
+        let mut header = String::new();
+        if matches!(
+            read_bounded_jsonl_line(&mut reader, &mut header, record_limit_for_path(path)),
+            Ok(BoundedJsonlRead::Line(bytes_read)) if bytes_read <= start_offset
+        ) {
+            read_headless_hints(header.trim(), &mut state);
+        }
+    }
+    if reader.seek(SeekFrom::Start(start_offset)).is_err() {
         return failed_codex_parse(state, start_offset, None);
     }
 
-    let reader = BufReader::new(file);
     parse_codex_reader_with_record_limit(
         reader,
         &session_id,
@@ -2689,6 +2638,7 @@ fn parse_codex_headless_line(
     let model = usage
         .model
         .or_else(|| state.current_model.clone())
+        .or_else(|| state.headless_hint_model.clone())
         .unwrap_or_else(|| "unknown".to_string());
     let timestamp = usage.timestamp_ms.unwrap_or(fallback_timestamp);
 
@@ -2699,6 +2649,7 @@ fn parse_codex_headless_line(
     let provider = state
         .session_provider
         .as_deref()
+        .or(state.headless_hint_provider.as_deref())
         .or_else(|| inferred_provider_from_model(&model))
         .unwrap_or("openai");
     let agent = if state.session_is_headless {
@@ -5267,6 +5218,87 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].provider_id, "openai");
         assert!(messages[0].agent.is_none());
+    }
+
+    #[test]
+    fn test_headless_capture_hints_supply_model_and_provider_without_usage_metadata() {
+        let content = concat!(
+            r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#,
+            "\n",
+            r#"{"type":"thread.started","thread_id":"thread-1"}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#,
+            "\n"
+        );
+        let file = create_test_file(content);
+        let messages = parse_codex_file(file.path());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "muse-glimmer-1.5:latest");
+        assert_eq!(messages[0].provider_id, "ollama");
+        assert_eq!(messages[0].tokens.input, 80);
+        assert_eq!(messages[0].tokens.cache_read, 20);
+        assert_eq!(messages[0].tokens.output, 5);
+        assert_eq!(
+            messages[0].tokens.input + messages[0].tokens.cache_read + messages[0].tokens.output,
+            105
+        );
+    }
+
+    #[test]
+    fn test_headless_capture_hints_do_not_override_session_or_event_metadata() {
+        let content = concat!(
+            r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#,
+            "\n",
+            r#"{"type":"session_meta","payload":{"id":"thread-1","source":"exec","model_provider":"azure"}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#,
+            "\n"
+        );
+        let file = create_test_file(content);
+        let messages = parse_codex_file(file.path());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "gpt-5.4");
+        assert_eq!(messages[0].provider_id, "azure");
+        assert_eq!(messages[0].tokens.input, 80);
+        assert_eq!(messages[0].tokens.cache_read, 20);
+        assert_eq!(messages[0].tokens.output, 5);
+        assert_eq!(
+            messages[0].tokens.input + messages[0].tokens.cache_read + messages[0].tokens.output,
+            105
+        );
+    }
+
+    #[test]
+    fn test_headless_capture_hints_survive_cached_incremental_scan() {
+        use std::io::Write as _;
+
+        let header = r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#;
+        let turn = r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#;
+        let file = create_test_file(&format!("{header}\n{turn}\n"));
+        let first = parse_codex_file_incremental(file.path(), 0, CodexParseState::default());
+        assert_eq!(first.messages[0].model_id, "muse-glimmer-1.5:latest");
+
+        // Cache serialization deliberately excludes the capture hints.
+        let encoded = bincode::serialize(&first.state).unwrap();
+        let restored: CodexParseState = bincode::deserialize(&encoded).unwrap();
+        assert!(restored.headless_hint_model.is_none());
+        assert!(restored.headless_hint_provider.is_none());
+        {
+            let mut writer = std::fs::OpenOptions::new()
+                .append(true)
+                .open(file.path())
+                .unwrap();
+            writeln!(writer, "{turn}").unwrap();
+        }
+        let next = parse_codex_file_incremental(file.path(), first.consumed_offset, restored);
+        assert_eq!(next.messages.len(), 1);
+        assert_eq!(next.messages[0].model_id, "muse-glimmer-1.5:latest");
+        assert_eq!(next.messages[0].provider_id, "ollama");
+        assert_eq!(next.messages[0].tokens.input, 80);
+        assert_eq!(next.messages[0].tokens.cache_read, 20);
+        assert_eq!(next.messages[0].tokens.output, 5);
     }
 
     #[test]

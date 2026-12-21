@@ -155,11 +155,28 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Total tokens
     let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
-    let (total_tokens, total_cost) = stats
-        .as_ref()
-        .map_or((app.data.total_tokens, app.data.total_cost), |scope| {
-            (scope.tokens.total(), scope.cost)
+    let project_scope = (app.current_tab == Tab::Projects && app.is_project_search_filtered())
+        .then(|| {
+            let filtered = app.get_filtered_projects();
+            let count = filtered.len();
+            let (tokens, cost) =
+                filtered
+                    .into_iter()
+                    .fold((0u64, 0.0f64), |(tokens, cost), (_, project)| {
+                        (
+                            tokens.saturating_add(project.tokens.total()),
+                            cost + project.cost,
+                        )
+                    });
+            (count, tokens, cost)
         });
+    let (total_tokens, total_cost) = if let Some(scope) = stats.as_ref() {
+        (scope.tokens.total(), scope.cost)
+    } else if let Some((_, tokens, cost)) = project_scope {
+        (tokens, cost)
+    } else {
+        (app.data.total_tokens, app.data.total_cost)
+    };
     right_spans.push(Span::styled(
         format_tokens(total_tokens),
         app.theme.count_style(),
@@ -188,14 +205,16 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Current list count
     if !is_very_narrow {
-        let count_label = current_count_label(app);
+        let count_label =
+            current_count_label_with_project_count(app, project_scope.map(|(count, _, _)| count));
         right_spans.push(Span::styled(
             count_label,
             Style::default().fg(app.theme.muted),
         ));
     }
 
-    if stats.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
+    if stats.is_none() && project_scope.is_none() && !is_very_narrow && app.data.undated_tokens > 0
+    {
         let annotation = Span::styled(
             format!(
                 " ({} {})",
@@ -216,7 +235,15 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(right_para, chunks[1]);
 }
 
+#[cfg(test)]
 fn current_count_label(app: &App) -> String {
+    current_count_label_with_project_count(app, None)
+}
+
+fn current_count_label_with_project_count(
+    app: &App,
+    filtered_projects_count: Option<usize>,
+) -> String {
     let lang = app.settings.tui_language;
     match app.current_tab {
         Tab::Models if app.is_model_trend_active() => format_count(
@@ -228,11 +255,6 @@ fn current_count_label(app: &App) -> String {
             format_count(lang, app.data.models.len(), MessageKey::CountModels)
         }
         Tab::Agents => format_count(lang, app.data.agents.len(), MessageKey::CountAgents),
-        Tab::Daily if app.is_daily_detail_active() => format_count(
-            lang,
-            app.get_sorted_daily_detail_rows().len(),
-            MessageKey::CountModels,
-        ),
         Tab::Daily => format_count(lang, app.data.daily.len(), MessageKey::CountDays),
         Tab::Hourly => format_count(lang, app.data.hourly.len(), MessageKey::CountHours),
         Tab::Minutely => format_count(lang, app.data.minutely.len(), MessageKey::CountMinutes),
@@ -243,6 +265,14 @@ fn current_count_label(app: &App) -> String {
         ),
         Tab::Monthly => format_count(lang, app.data.monthly.len(), MessageKey::CountMonths),
         Tab::Sessions => format_count(lang, app.active_sessions().len(), MessageKey::CountSessions),
+        Tab::Projects if app.is_project_search_filtered() => {
+            crate::tui::i18n::format_filtered_count(
+                lang,
+                filtered_projects_count.unwrap_or_else(|| app.get_filtered_projects().len()),
+                app.data.projects.len(),
+                MessageKey::CountProjects,
+            )
+        }
         Tab::Projects => format_count(lang, app.data.projects.len(), MessageKey::CountProjects),
         Tab::Stats | Tab::Usage => String::new(),
     }
@@ -320,16 +350,17 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 app.glyphs.compact_separator,
                 Style::default().fg(app.theme.muted),
             ));
-            if app.is_daily_detail_active() {
-                spans.push(Span::styled("esc", hint_style));
+            let key = if app.expanded_day.is_some() {
+                "esc"
             } else {
-                spans.push(Span::styled("↵", hint_style));
-                spans.push(Span::styled(
-                    app.glyphs.compact_separator,
-                    Style::default().fg(app.theme.muted),
-                ));
-                spans.push(Span::styled("j", hint_style));
-            }
+                "↵"
+            };
+            spans.push(Span::styled(key, hint_style));
+            spans.push(Span::styled(
+                app.glyphs.compact_separator,
+                Style::default().fg(app.theme.muted),
+            ));
+            spans.push(Span::styled("j", hint_style));
         }
         if app.current_tab == Tab::Monthly {
             spans.push(Span::styled(
@@ -364,6 +395,13 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 "v"
             };
             spans.push(Span::styled(keys, hint_style));
+        }
+        if app.current_tab == Tab::Projects {
+            spans.push(Span::styled(
+                app.glyphs.compact_separator,
+                Style::default().fg(app.theme.muted),
+            ));
+            spans.push(Span::styled("/", hint_style));
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -446,13 +484,14 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
             ]
         };
         if app.current_tab == Tab::Daily {
-            if app.is_daily_detail_active() {
-                spans.push(Span::styled(tr(lang, MessageKey::HelpBack), hint_style));
+            let action = if app.expanded_day.is_some() {
+                MessageKey::HelpBack
             } else {
-                spans.push(Span::styled(tr(lang, MessageKey::HelpDetails), hint_style));
-                spans.push(Span::styled(inline_gap, Style::default()));
-                spans.push(Span::styled(tr(lang, MessageKey::HelpToday), hint_style));
-            }
+                MessageKey::HelpDetails
+            };
+            spans.push(Span::styled(tr(lang, action), hint_style));
+            spans.push(Span::styled(inline_gap, Style::default()));
+            spans.push(Span::styled(tr(lang, MessageKey::HelpToday), hint_style));
             spans.push(Span::styled(
                 separator,
                 Style::default().fg(app.theme.muted),
@@ -503,6 +542,13 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(app.theme.muted),
                 ));
             }
+        }
+        if app.current_tab == Tab::Projects {
+            spans.push(Span::styled(tr(lang, MessageKey::HelpSearch), hint_style));
+            spans.push(Span::styled(
+                separator,
+                Style::default().fg(app.theme.muted),
+            ));
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -789,6 +835,22 @@ mod tests {
     }
 
     #[test]
+    fn daily_footer_tracks_expansion_in_both_layouts() {
+        let mut app = make_app_on(Tab::Daily);
+        for (width, open, back) in [(80, "↵", "esc"), (200, "[enter:details]", "[esc:back]")] {
+            app.expanded_day = None;
+            let closed = rendered_help_text(&mut app, width, width);
+            assert!(closed.contains(open) && !closed.contains(back), "{closed}");
+            app.expanded_day = Some(chrono::NaiveDate::default());
+            let expanded = rendered_help_text(&mut app, width, width);
+            assert!(
+                expanded.contains(back) && !expanded.contains(open),
+                "{expanded}"
+            );
+        }
+    }
+
+    #[test]
     fn hourly_footer_advertises_cache_metric_in_full_and_compact_tables() {
         let mut app = make_app_on(Tab::Hourly);
         app.settings.cache_metric = crate::tui::settings::CacheMetric::HitRate;
@@ -881,8 +943,7 @@ mod tests {
                     app.auto_refresh_interval = Duration::from_secs(30);
                     *app.group_by.borrow_mut() = GroupBy::ClientProviderModel;
                     app.selected_model_trend = active.then(|| "model".to_string());
-                    app.selected_daily_detail_date =
-                        active.then(|| chrono::NaiveDate::from_ymd_opt(2026, 10, 15).unwrap());
+                    app.expanded_day = active.then_some(chrono::NaiveDate::default());
                     app.selected_monthly_detail_month = active.then(|| "2026-10".to_string());
                     app.roll_up_subagents = active;
 
@@ -1210,6 +1271,124 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn make_project(label: &str, input: u64, cost: f64) -> crate::tui::data::ProjectUsage {
+        crate::tui::data::ProjectUsage {
+            group_key: label.to_string(),
+            workspace_key: Some(label.to_string()),
+            label: label.to_string(),
+            path: None,
+            clients: vec!["opencode".to_string()],
+            models: Vec::new(),
+            tokens: crate::tui::data::TokenBreakdown {
+                input,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                cache_hit_rate_incomplete: false,
+            },
+            cost,
+            message_count: 1,
+            session_count: 1,
+            first_active_ms: 1_000,
+            last_active_ms: 2_000,
+        }
+    }
+
+    fn render_footer_text(app: &mut App, width: u16) -> String {
+        app.terminal_width = width;
+        let backend = ratatui::backend::TestBackend::new(width, 5);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, frame.area()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| {
+                let mut line = String::new();
+                let mut x = 0usize;
+                while x < row.len() {
+                    let symbol = row[x].symbol();
+                    line.push_str(symbol);
+                    x += unicode_width::UnicodeWidthStr::width(symbol).max(1);
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn footer_projects_filtered_shows_subtotal_and_ratio_count() {
+        let mut app = make_app_on(Tab::Projects);
+        app.data.projects = vec![
+            make_project("alpha-threejs", 100, 1.50),
+            make_project("beta-other", 900, 9.00),
+            make_project("gamma-threejs", 200, 2.50),
+        ];
+        app.data.total_tokens = 1_200;
+        app.data.total_cost = 13.00;
+        app.data.undated_tokens = 50;
+        app.project_search_query = "threejs".to_string();
+
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("300"));
+        assert!(text.contains("$4.00"));
+        assert!(text.contains("(2/3 projects)"));
+        assert!(!text.contains("undated"));
+    }
+
+    #[test]
+    fn footer_projects_zero_matches_shows_zero_subtotal() {
+        let mut app = make_app_on(Tab::Projects);
+        app.data.projects = vec![
+            make_project("alpha", 100, 1.50),
+            make_project("beta", 200, 2.50),
+            make_project("gamma", 300, 3.50),
+        ];
+        app.data.total_tokens = 600;
+        app.data.total_cost = 7.50;
+        app.project_search_query = "zzzz".to_string();
+
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("0 tokens"));
+        assert!(text.contains("$0.00"));
+        assert!(text.contains("(0/3 projects)"));
+    }
+
+    #[test]
+    fn footer_projects_help_row_shows_search_hint() {
+        let mut app = make_app_on(Tab::Projects);
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("[/:search]"));
+    }
+
+    #[test]
+    fn footer_projects_filtered_cjk_count_omits_space() {
+        for (lang, expected) in [
+            (TuiLanguage::Ko, "(1/2개 프로젝트)"),
+            (TuiLanguage::Ja, "(1/2プロジェクト)"),
+            (TuiLanguage::ZhCn, "(1/2个项目)"),
+        ] {
+            let mut app = make_app_on(Tab::Projects);
+            app.settings.tui_language = lang;
+            app.data.projects = vec![
+                make_project("alpha-threejs", 100, 1.50),
+                make_project("beta-other", 200, 2.50),
+            ];
+            app.project_search_query = "threejs".to_string();
+
+            let text = render_footer_text(&mut app, 140);
+            assert!(
+                text.contains(expected),
+                "expected {expected:?} for {lang:?} in: {text}"
+            );
         }
     }
 }

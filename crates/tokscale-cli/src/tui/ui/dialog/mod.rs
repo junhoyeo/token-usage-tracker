@@ -21,6 +21,13 @@ pub use source_picker::ClientPickerDialog;
 pub use stack::DialogStack;
 pub(crate) use stats_picker::StatsPickerDialog;
 
+/// Keep the cursor in the middle until the viewport reaches either end.
+fn centered_scroll_start(selected: usize, total: usize, rows: usize) -> usize {
+    selected
+        .saturating_sub(rows.saturating_sub(1) / 2)
+        .min(total.saturating_sub(rows))
+}
+
 /// Result of handling a dialog event
 pub enum DialogResult {
     /// No action, continue showing dialog

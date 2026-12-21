@@ -6,7 +6,7 @@
 //! `session.shutdown` deltas serve as a fallback.
 
 use super::copilot_desktop::{collect_shutdown_usage, shutdown_deltas, ShutdownUsage};
-use super::utils::{lossy_lines, parse_timestamp_str};
+use super::utils::{parse_timestamp_str, read_bounded_jsonl_bytes, BoundedJsonlRead};
 use super::{normalize_workspace_key, workspace_label_from_key, SharedStr, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
@@ -17,6 +17,7 @@ use std::io::BufReader;
 use std::path::Path;
 
 const NANO_AIU_PER_USD: f64 = 1e11;
+const MAX_COPILOT_SESSION_STATE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 /// File-recorded turns take precedence over copies in the session-store DB.
 /// Freeze the file timestamps before filtering DB rows so distinct store rows
@@ -49,18 +50,40 @@ impl SessionStateTurnIndex {
 }
 
 pub fn parse_copilot_session_state_file(path: &Path) -> Vec<UnifiedMessage> {
-    let mut messages = Vec::new();
-    parse_copilot_session_state_file_into(path, &mut |_, msg| messages.push(msg));
-    messages
+    parse_copilot_session_state_with_coverage(path)
+        .0
+        .into_iter()
+        .map(|usage| usage.message)
+        .collect()
 }
 
-pub(crate) fn parse_copilot_session_state_file_into(
-    path: &Path,
-    sink: &mut dyn FnMut(&Path, UnifiedMessage),
-) {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return,
+/// A native CLI row, with the exact amount the former parser counted twice.
+pub(crate) struct CopilotUsage {
+    pub(crate) message: UnifiedMessage,
+    pub(crate) duplicated_output: i64,
+}
+
+impl CopilotUsage {
+    pub(super) fn new(mut message: UnifiedMessage, inclusive: bool) -> Self {
+        let reasoning = message.tokens.reasoning;
+        // A malformed backwards delta or legacy exclusive output does not
+        // prove that any of the source's reasoning was duplicated.
+        let duplicated_output = if inclusive && reasoning <= message.tokens.output {
+            reasoning
+        } else {
+            0
+        };
+        message.tokens.output -= duplicated_output;
+        Self {
+            message,
+            duplicated_output,
+        }
+    }
+}
+
+pub(crate) fn parse_copilot_session_state_with_coverage(path: &Path) -> (Vec<CopilotUsage>, bool) {
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), false);
     };
 
     let fallback_timestamp = super::utils::file_modified_timestamp_ms(path);
@@ -71,19 +94,45 @@ pub(crate) fn parse_copilot_session_state_file_into(
     let mut cwd = sidecar_cwd;
     let mut current_model: Option<String> = None;
     let mut first_event_type: Option<String> = None;
-    let mut usage_records: Vec<UnifiedMessage> = Vec::new();
+    let mut usage_records = Vec::new();
     let mut shutdowns: Vec<ShutdownUsage> = Vec::new();
     let mut first_usage_timestamp: Option<i64> = None;
 
-    let reader = BufReader::new(file);
-    for (line_idx, line) in lossy_lines(reader).enumerate() {
-        let trimmed = line.trim();
+    let mut read_ok = true;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    for line_idx in 0.. {
+        match read_bounded_jsonl_bytes(
+            &mut reader,
+            &mut line,
+            MAX_COPILOT_SESSION_STATE_RECORD_BYTES,
+        ) {
+            Ok(BoundedJsonlRead::Eof) => break,
+            Ok(BoundedJsonlRead::Line(_)) => {}
+            Ok(BoundedJsonlRead::Oversized(_)) => {
+                read_ok = false;
+                continue;
+            }
+            Err(_) => {
+                read_ok = false;
+                break;
+            }
+        }
+        let decoded = std::str::from_utf8(&line).map_or_else(
+            |_| {
+                read_ok = false;
+                String::from_utf8_lossy(&line)
+            },
+            std::borrow::Cow::Borrowed,
+        );
+        let trimmed = decoded.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
 
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-            // Tolerate truncated or partially written lines in active files.
+            // Preserve readable usage but do not authorize a historical recount.
+            read_ok = false;
             continue;
         };
 
@@ -134,7 +183,7 @@ pub(crate) fn parse_copilot_session_state_file_into(
                     fallback_timestamp,
                     line_idx,
                 ) {
-                    let ts = msg.timestamp;
+                    let ts = msg.message.timestamp;
                     first_usage_timestamp =
                         Some(first_usage_timestamp.map_or(ts, |existing| existing.min(ts)));
                     usage_records.push(msg);
@@ -150,6 +199,7 @@ pub(crate) fn parse_copilot_session_state_file_into(
     let workspace_key = cwd.as_deref().and_then(normalize_workspace_key);
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
 
+    let mut messages = Vec::new();
     if !usage_records.is_empty() {
         // If there were shutdowns timestamped strictly before the first usage_record,
         // differencing them accounts for any prefix history recorded before per-request
@@ -170,17 +220,19 @@ pub(crate) fn parse_copilot_session_state_file_into(
                         delta,
                     );
                     if let Some(msg) = msg {
-                        sink(path, msg);
+                        messages.push(msg);
                     }
                 }
             }
         }
 
-        for mut msg in usage_records {
-            if msg.workspace_key.is_none() && workspace_key.is_some() {
-                msg.set_workspace(workspace_key.as_deref(), workspace_label.as_deref());
+        for mut usage in usage_records {
+            if usage.message.workspace_key.is_none() && workspace_key.is_some() {
+                usage
+                    .message
+                    .set_workspace(workspace_key.as_deref(), workspace_label.as_deref());
             }
-            sink(path, msg);
+            messages.push(usage);
         }
     } else if !shutdowns.is_empty() {
         // No per-request records found: fall back to shutdown snapshots so older CLI
@@ -195,10 +247,11 @@ pub(crate) fn parse_copilot_session_state_file_into(
                 delta,
             );
             if let Some(msg) = msg {
-                sink(path, msg);
+                messages.push(msg);
             }
         }
     }
+    (messages, read_ok)
 }
 
 fn parse_usage_record(
@@ -208,7 +261,7 @@ fn parse_usage_record(
     cwd: Option<&str>,
     fallback_timestamp: i64,
     line_idx: usize,
-) -> Option<UnifiedMessage> {
+) -> Option<CopilotUsage> {
     let usage = event
         .get("data")
         .and_then(|d| d.get("usage"))
@@ -316,7 +369,34 @@ fn parse_usage_record(
         message.set_workspace(Some(workspace_key), workspace_label);
     }
 
-    Some(message)
+    let inclusive = usage
+        .pointer("/copilotUsage/tokenDetails")
+        .is_some_and(|details| inclusive_output_details(details, output_tokens));
+    Some(CopilotUsage::new(message, inclusive))
+}
+
+/// Both native per-request sources record a list of charged token categories.
+/// An exact output count with no separate reasoning category is the producer
+/// evidence for removing reasoning from that output bucket. Unknown shapes
+/// and categories retain the earlier accounting.
+pub(super) fn inclusive_output_details(details: &Value, raw_output: i64) -> bool {
+    let Some(details) = details.as_array() else {
+        return false;
+    };
+    let mut output_seen = false;
+    for detail in details {
+        match detail.get("tokenType").and_then(Value::as_str) {
+            Some("input" | "cache_read" | "cache_write") => {}
+            Some("output")
+                if !output_seen
+                    && detail.get("tokenCount").and_then(Value::as_i64) == Some(raw_output) =>
+            {
+                output_seen = true;
+            }
+            _ => return false,
+        }
+    }
+    output_seen
 }
 
 fn shutdown_to_message(
@@ -324,7 +404,7 @@ fn shutdown_to_message(
     workspace_key: Option<&str>,
     workspace_label: Option<&str>,
     delta: ShutdownUsage,
-) -> Option<UnifiedMessage> {
+) -> Option<CopilotUsage> {
     let model_id = delta
         .attributed_model
         .as_deref()
@@ -375,7 +455,7 @@ fn shutdown_to_message(
         message.set_workspace(workspace_key, workspace_label);
     }
 
-    Some(message)
+    Some(CopilotUsage::new(message, delta.output_includes_reasoning))
 }
 
 fn extract_fallback_session_id(path: &Path) -> String {
@@ -464,7 +544,7 @@ mod tests {
 
         let content = r#"{"type":"session.start","data":{"sessionId":"c79fb3cc-c0ef-4d0c-b212-07c79099fe36","context":{"cwd":"/Users/dev/myrepo"}},"id":"start-1","timestamp":"2026-11-02T10:00:00.000Z"}
 {"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":32832,"outputTokens":32,"cacheReadTokens":0,"cacheWriteTokens":32829,"reasoningTokens":0,"cost":1.0,"duration":1500,"copilotUsage":{"totalNanoAiu":181977250}}},"id":"ev-1","timestamp":"2026-11-02T10:01:00.000Z"}
-{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":21363,"outputTokens":179,"cacheReadTokens":20623,"cacheWriteTokens":737,"reasoningTokens":119,"cost":1.0,"duration":2799,"copilotUsage":{"totalNanoAiu":27170850}}},"id":"ev-2","timestamp":"2026-11-02T10:02:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":21363,"outputTokens":179,"cacheReadTokens":20623,"cacheWriteTokens":737,"reasoningTokens":119,"cost":1.0,"duration":2799,"copilotUsage":{"totalNanoAiu":27170850,"tokenDetails":[{"tokenType":"output","tokenCount":179}]}}},"id":"ev-2","timestamp":"2026-11-02T10:02:00.000Z"}
 "#;
         std::fs::write(&events_path, content).unwrap();
 
@@ -491,7 +571,7 @@ mod tests {
         // Record 2: gpt-6-luna
         assert_eq!(msgs[1].model_id, "gpt-6-luna");
         assert_eq!(msgs[1].tokens.input, 3); // 21363 - 20623 - 737
-        assert_eq!(msgs[1].tokens.output, 179);
+        assert_eq!(msgs[1].tokens.output, 60); // 179 - 119
         assert_eq!(msgs[1].tokens.reasoning, 119);
         assert_eq!(msgs[1].tokens.cache_read, 20623);
         assert_eq!(msgs[1].tokens.cache_write, 737);
@@ -514,9 +594,10 @@ mod tests {
         assert_eq!(msgs[0].session_id, "sess-legacy");
         assert_eq!(msgs[0].model_id, "gpt-6.1-sol");
         assert_eq!(msgs[0].tokens.input, 500); // 1000 - 500
-        assert_eq!(msgs[0].tokens.output, 100);
+        assert_eq!(msgs[0].tokens.output, 100); // A legacy shutdown has no inclusion evidence.
         assert_eq!(msgs[0].tokens.cache_read, 500);
         assert_eq!(msgs[0].tokens.reasoning, 10);
+        assert_eq!(msgs[0].tokens.total(), 1_110);
     }
 
     /// A shutdown under an `auto` tracker key that also names the concrete
@@ -539,9 +620,11 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
+                output_includes_reasoning: false,
             },
         )
-        .expect("the shutdown carries usage");
+        .expect("the shutdown carries usage")
+        .message;
 
         assert_eq!(message.model_id, "gpt-5.2");
         assert_eq!(
@@ -563,9 +646,135 @@ mod tests {
 "#;
         std::fs::write(&events_path, content).unwrap();
 
-        let msgs = parse_copilot_session_state_file(&events_path);
+        let (msgs, complete) = parse_copilot_session_state_with_coverage(&events_path);
+        assert!(!complete);
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].tokens.input, 100);
+        assert_eq!(msgs[0].message.tokens.input, 100);
+    }
+
+    #[test]
+    fn producer_fixture_agrees_with_shutdown_and_preserves_request_charge() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let fixture = include_str!("../../tests/fixtures/copilot-native-inclusive.jsonl");
+        let lines: Vec<_> = fixture.lines().collect();
+        std::fs::write(&path, fixture).unwrap();
+        let (requests, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(complete);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|row| row.duplicated_output)
+                .sum::<i64>(),
+            453
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|row| row.message.tokens.total())
+                .sum::<i64>(),
+            52_647
+        );
+        assert!(
+            (requests.iter().map(|row| row.message.cost).sum::<f64>() - 0.002_863_95).abs() < 1e-12
+        );
+
+        // Construct the first cumulative endpoint from the corresponding
+        // producer request. The second shutdown is the fixture's paired sum.
+        let first: Value = serde_json::from_str(lines[1]).unwrap();
+        let mut shutdown: Value = serde_json::from_str(lines[3]).unwrap();
+        let mut prefix = shutdown.clone();
+        prefix["id"] = Value::from("earlier-shutdown");
+        prefix["timestamp"] = first["timestamp"].clone();
+        let metrics = &mut prefix["data"]["modelMetrics"]["gpt-6-luna"];
+        metrics["usage"] = first["data"]["usage"].clone();
+        for key in ["input", "cache_read", "cache_write", "output"] {
+            let details = first["data"]["usage"]["copilotUsage"]["tokenDetails"]
+                .as_array()
+                .unwrap();
+            let count = &details
+                .iter()
+                .find(|detail| detail["tokenType"] == key)
+                .unwrap()["tokenCount"];
+            metrics["tokenDetails"][key]["tokenCount"] = count.clone();
+        }
+        std::fs::write(&path, format!("{}\n{prefix}\n{shutdown}\n", lines[0])).unwrap();
+        let (deltas, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(complete);
+        assert_eq!(deltas.len(), 2);
+        for (request, delta) in requests.iter().zip(&deltas) {
+            assert_eq!(request.message.tokens, delta.message.tokens);
+            assert_eq!(request.duplicated_output, delta.duplicated_output);
+        }
+
+        // A lower, unproven replay cannot clear evidence for the unchanged peak.
+        let replay = r#"{"type":"session.shutdown","id":"reset","timestamp":"2026-12-03T05:01:03Z","data":{"modelMetrics":{"gpt-6-luna":{"usage":{"inputTokens":100,"outputTokens":40,"reasoningTokens":20}}}}}"#;
+        std::fs::write(
+            &path,
+            format!("{}\n{prefix}\n{replay}\n{shutdown}\n", lines[0]),
+        )
+        .unwrap();
+        let (deltas, _) = parse_copilot_session_state_with_coverage(&path);
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[1].duplicated_output, 184);
+
+        // A later endpoint alone cannot prove a delta against a legacy one.
+        prefix["data"]["modelMetrics"]["gpt-6-luna"]["tokenDetails"] = Value::Null;
+        shutdown["id"] = Value::from("final-shutdown");
+        std::fs::write(&path, format!("{}\n{prefix}\n{shutdown}\n", lines[0])).unwrap();
+        let (deltas, _) = parse_copilot_session_state_with_coverage(&path);
+        assert_eq!(deltas.len(), 2);
+        assert!(deltas.iter().all(|delta| delta.duplicated_output == 0));
+    }
+
+    #[test]
+    fn keeps_usage_on_lossy_lines_without_certifying_coverage() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let fixture = include_str!("../../tests/fixtures/copilot-native-inclusive.jsonl");
+        let broken = fixture.replacen(
+            "\"type\":\"session.usage_record\"",
+            "\"note\":\"BAD_UTF8\",\"type\":\"session.usage_record\"",
+            1,
+        );
+        let bad_idx = broken.find("BAD_UTF8").unwrap();
+        let mut bytes = broken.into_bytes();
+        bytes[bad_idx] = 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        let (rows, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(!complete);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.message.tokens.total())
+                .sum::<i64>(),
+            52_647
+        );
+    }
+
+    #[test]
+    fn skips_oversized_records_and_keeps_later_usage_in_an_incomplete_scan() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let usage = br#"{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":100,"outputTokens":20}}}"#;
+        let mut oversized = usage.to_vec();
+        // An oversized but otherwise valid record used to be counted and certify coverage.
+        oversized.resize(MAX_COPILOT_SESSION_STATE_RECORD_BYTES + 1, b' ');
+        oversized.extend_from_slice(b"\n");
+        oversized.extend_from_slice(usage);
+        std::fs::write(&path, oversized).unwrap();
+
+        let (rows, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(!complete);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.tokens.input, 100);
+        assert!(rows[0]
+            .message
+            .dedup_key
+            .as_deref()
+            .unwrap()
+            .ends_with(":line-1"));
     }
 
     #[test]
@@ -584,5 +793,45 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].cost, 0.0);
         assert_eq!(msgs[0].cost_source, crate::CostSource::Unknown);
+    }
+
+    #[test]
+    fn keeps_unproven_reasoning_in_state_events() {
+        let dir = tempdir().unwrap();
+        let session_dir = dir.path().join("sess-clamp");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let events_path = session_dir.join("events.jsonl");
+        let content = r#"{"type":"session.start","data":{"sessionId":"sess-clamp"},"id":"start-1","timestamp":"2026-11-01T10:00:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-5.4","inputTokens":100,"outputTokens":5,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":10}},"id":"ev-1","timestamp":"2026-11-01T10:01:00.000Z"}
+"#;
+        std::fs::write(&events_path, content).unwrap();
+
+        let msgs = parse_copilot_session_state_file(&events_path);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].tokens.output, 5);
+        assert_eq!(msgs[0].tokens.reasoning, 10);
+        assert_eq!(msgs[0].tokens.total(), 115);
+
+        let shutdown_msg = shutdown_to_message(
+            "sess-clamp",
+            None,
+            None,
+            ShutdownUsage {
+                event_id: "shut-clamp".to_string(),
+                timestamp_ms: 1_762_000_000_000,
+                model: "gpt-5.4".to_string(),
+                attributed_model: None,
+                input: 100,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 10,
+                output_includes_reasoning: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(shutdown_msg.duplicated_output, 0);
+        assert_eq!(shutdown_msg.message.tokens.output, 5);
+        assert_eq!(shutdown_msg.message.tokens.reasoning, 10);
     }
 }

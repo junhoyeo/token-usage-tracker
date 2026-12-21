@@ -3,7 +3,8 @@
 //! Copilot CLI writes per-turn usage to `~/.copilot/session-store.db` table
 //! `assistant_usage_events`. This is a different schema from Desktop `data.db`.
 
-use super::utils::{parse_timestamp_str, sqlite_for_each_row};
+use super::copilot_session_state::{inclusive_output_details, CopilotUsage};
+use super::utils::{open_readonly_sqlite_opt, parse_timestamp_str, sqlite_for_each_row_on};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
@@ -13,12 +14,41 @@ use tracing::warn;
 const NANO_AIU_PER_USD: f64 = 1e11;
 
 pub fn parse_copilot_session_store_db(db_path: &Path) -> Vec<UnifiedMessage> {
-    let query = r#"
+    parse_copilot_session_store_with_coverage(db_path)
+        .0
+        .into_iter()
+        .map(|usage| usage.message)
+        .collect()
+}
+
+pub(crate) fn parse_copilot_session_store_with_coverage(
+    db_path: &Path,
+) -> (Vec<CopilotUsage>, bool) {
+    let Some(conn) = open_readonly_sqlite_opt(db_path) else {
+        return (Vec::new(), false);
+    };
+    let Ok((columns, token_details)) = conn.query_row(
+        "SELECT COUNT(*), COUNT(CASE WHEN name = 'token_details_json' THEN 1 END) FROM pragma_table_info('assistant_usage_events')",
+        [],
+        |row| Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?)),
+    ) else {
+        return (Vec::new(), false);
+    };
+    if columns == 0 {
+        return (Vec::new(), true);
+    }
+    let details_expr = if token_details > 0 {
+        "e.token_details_json"
+    } else {
+        "NULL"
+    };
+    let query = format!(
+        r#"
         SELECT
           e.id, e.session_id, e.turn_index, e.model, e.copilot_usage_model,
           e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens,
           e.reasoning_tokens, e.total_nano_aiu, e.duration_ms, e.created_at,
-          s.cwd, s.created_at
+          s.cwd, s.created_at, {details_expr}
         FROM assistant_usage_events e
         LEFT JOIN sessions s ON s.id = e.session_id
         WHERE COALESCE(e.input_tokens,0) > 0
@@ -27,39 +57,52 @@ pub fn parse_copilot_session_store_db(db_path: &Path) -> Vec<UnifiedMessage> {
            OR COALESCE(e.cache_write_tokens,0) > 0
            OR COALESCE(e.reasoning_tokens,0) > 0
            OR COALESCE(e.total_nano_aiu,0) > 0
-        "#;
+        "#
+    );
 
     let mut messages = Vec::new();
-    sqlite_for_each_row(
+    let mut rows_decoded = true;
+    let scan = sqlite_for_each_row_on(
+        &conn,
         db_path,
-        query,
+        &query,
         Some("Copilot CLI session-store usage event"),
         &mut |row| {
-            let event = UsageEvent {
-                event_id: row.get(0)?,
-                session_id: row.get(1)?,
-                model: row.get(3)?,
-                copilot_usage_model: row.get(4)?,
-                input_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                output_tokens: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                cache_read_tokens: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                cache_write_tokens: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                reasoning_tokens: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-                total_nano_aiu: row.get::<_, Option<i64>>(10)?.unwrap_or(0),
-                duration_ms: row.get(11)?,
-                created_at: row.get(12)?,
-                cwd: row.get(13)?,
-                session_created_at: row.get(14)?,
-            };
-
-            if let Some(message) = usage_event_to_message(event) {
+            let event = (|| -> rusqlite::Result<UsageEvent> {
+                Ok(UsageEvent {
+                    event_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    model: row.get(3)?,
+                    copilot_usage_model: row.get(4)?,
+                    input_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    output_tokens: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    cache_read_tokens: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    cache_write_tokens: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                    reasoning_tokens: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                    total_nano_aiu: row.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                    duration_ms: row.get(11)?,
+                    created_at: row.get(12)?,
+                    cwd: row.get(13)?,
+                    session_created_at: row.get(14)?,
+                })
+            })();
+            let event = event.inspect_err(|_| rows_decoded = false)?;
+            // Treat unrecognized optional details as no evidence, not as a
+            // failure to read the existing usage row.
+            let inclusive = row
+                .get_ref(15)
+                .ok()
+                .and_then(|value| value.as_str().ok())
+                .and_then(|value| serde_json::from_str(value).ok())
+                .is_some_and(|details| inclusive_output_details(&details, event.output_tokens));
+            if let Some(message) = usage_event_to_message(event, inclusive) {
                 messages.push(message);
             }
             Ok(())
         },
     );
 
-    messages
+    (messages, scan.completed() && rows_decoded)
 }
 
 struct UsageEvent {
@@ -79,7 +122,7 @@ struct UsageEvent {
     session_created_at: Option<String>,
 }
 
-fn usage_event_to_message(event: UsageEvent) -> Option<UnifiedMessage> {
+fn usage_event_to_message(event: UsageEvent, inclusive: bool) -> Option<CopilotUsage> {
     if event.session_id.trim().is_empty() {
         return None;
     }
@@ -152,7 +195,7 @@ fn usage_event_to_message(event: UsageEvent) -> Option<UnifiedMessage> {
         let workspace_label = workspace_label_from_key(&workspace_key);
         message.set_workspace(Some(workspace_key), workspace_label);
     }
-    Some(message)
+    Some(CopilotUsage::new(message, inclusive))
 }
 
 fn preferred_model(copilot_usage_model: Option<&str>, model: Option<&str>) -> String {
@@ -453,5 +496,87 @@ mod tests {
         let messages = parse_copilot_session_store_db(&db_path);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].timestamp, 1_782_909_296_000);
+    }
+
+    #[test]
+    fn session_store_matches_producer_requests_and_preserves_their_charge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("session-store.db");
+        let conn = create_session_store_db(&db_path);
+        conn.execute_batch(
+            "ALTER TABLE assistant_usage_events ADD COLUMN token_details_json TEXT;",
+        )
+        .unwrap();
+        let fixture = include_str!("../../tests/fixtures/copilot-native-inclusive.jsonl");
+        for (line, time) in fixture
+            .lines()
+            .skip(1)
+            .take(2)
+            .zip(["2026-12-03 05:01:01", "2026-12-03 05:01:02"])
+        {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            let usage = &event["data"]["usage"];
+            let get = |key: &str| usage[key].as_i64().unwrap();
+            insert_usage_event(
+                &conn,
+                "copilot-synthetic",
+                Some("gpt-6-luna"),
+                None,
+                get("inputTokens"),
+                get("outputTokens"),
+                get("cacheReadTokens"),
+                get("cacheWriteTokens"),
+                get("reasoningTokens"),
+                usage["copilotUsage"]["totalNanoAiu"].as_i64().unwrap(),
+                None,
+                time,
+            );
+            conn.execute(
+                "UPDATE assistant_usage_events SET token_details_json = ? WHERE created_at = ?",
+                params![usage["copilotUsage"]["tokenDetails"].to_string(), time],
+            )
+            .unwrap();
+        }
+        let (rows, complete) = parse_copilot_session_store_with_coverage(&db_path);
+        assert!(complete);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter().map(|row| row.duplicated_output).sum::<i64>(),
+            453
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.message.tokens.total())
+                .sum::<i64>(),
+            52_647
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.message.tokens.output)
+                .sum::<i64>(),
+            349
+        );
+        assert!(
+            (rows.iter().map(|row| row.message.cost).sum::<f64>() - 0.002_863_95).abs() < 1e-12
+        );
+
+        // Legacy rows and separately itemized reasoning cannot prove overlap.
+        conn.execute_batch(r#"UPDATE assistant_usage_events SET token_details_json = NULL WHERE id = 1;
+            UPDATE assistant_usage_events SET token_details_json = '[{"tokenType":"output","tokenCount":496},{"tokenType":"reasoning","tokenCount":184}]' WHERE id = 2;"#).unwrap();
+        let (rows, complete) = parse_copilot_session_store_with_coverage(&db_path);
+        assert!(complete);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.message.tokens.total())
+                .sum::<i64>(),
+            53_100
+        );
+        assert!(rows.iter().all(|row| row.duplicated_output == 0));
+
+        conn.execute_batch("UPDATE assistant_usage_events SET model = x'ff' WHERE id = 2;")
+            .unwrap();
+        let (rows, complete) = parse_copilot_session_store_with_coverage(&db_path);
+        assert!(!complete);
+        assert_eq!(rows.len(), 1);
     }
 }

@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(day.tokens.cache_hit_rate(), Some(0.0));
     }
     #[test]
-    fn compact_stats_keeps_filtered_hit_rate_and_footer_total_visible() {
+    fn compact_stats_separates_metric_choice_from_filtered_totals() {
         use crate::tui::{
             app::{App, Tab, TuiConfig},
             i18n::TuiLanguage,
@@ -730,13 +730,54 @@ mod tests {
             .chunks(80)
             .map(|row| row.iter().map(|c| c.symbol()).collect())
             .collect();
-        assert!(lines
+        let controls = lines
             .iter()
-            .any(|row| row.contains("Cache hit rate 95.00%") && row.contains("Harness: Pi")));
+            .find(|row| row.contains("Harness: Pi"))
+            .unwrap();
+        assert!(controls.contains("Cache hit rate"));
+        assert!(!controls.contains('%'));
+        assert!(
+            lines
+                .iter()
+                .any(|row| row.contains("Cache hit rate 95.00%")),
+            "{lines:#?}"
+        );
         assert!(lines
             .iter()
             .any(|row| row.contains("100 tokens") && row.contains("$100.00")));
         assert!(!lines.iter().any(|row| row.contains("undated")));
+    }
+
+    #[test]
+    fn short_stats_panels_keep_the_percent_sign_at_narrow_widths() {
+        use crate::tui::{
+            app::{App, Tab, TuiConfig},
+            i18n::TuiLanguage,
+            ui,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+        let data = UsageData {
+            daily: vec![sample_day(1, &[("pi", "gpt", 0, 100, false)])],
+            stats_window: test_window(),
+            ..Default::default()
+        };
+        let mut app = App::new_with_cached_data(TuiConfig::default(), Some(data)).unwrap();
+        app.current_tab = Tab::Stats;
+        app.settings.tui_language = TuiLanguage::En;
+        app.stats.selection.borrow_mut().metric = GraphMetric::CacheHitRate;
+        for (width, expected) in [(22, "Cache% 100.00%"), (9, "100.00%"), (6, "100%")] {
+            app.handle_resize(width, 24);
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(rendered.contains(expected), "{width}: {rendered}");
+        }
     }
 
     #[test]

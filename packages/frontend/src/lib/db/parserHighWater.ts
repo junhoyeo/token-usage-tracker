@@ -15,8 +15,10 @@ import { createSafeRecord, ownValue } from "../safeRecord";
  * a re-attribution that moves tokens between days pins the days that fall and
  * writes the days that rise, inflating the stored total by exactly what moved.
  *
- * Copilot is pinned at generation 2 because generation 1 counted differently
- * and must not advance the high-water. Droid is registered at generation 1,
+ * Copilot generation 3 removes output already counted as reasoning in native
+ * CLI records. Generation 2 stays admissible until a device switches to 3;
+ * generation 1 counted differently and must not advance the high-water.
+ * Droid is registered at generation 1,
  * the generation every CLI already declares: its shapes differ in *where*
  * tokens land, never in the lifetime total. A full snapshot that still
  * covers the credited lifetime therefore replaces stored days so the web
@@ -43,7 +45,7 @@ import { createSafeRecord, ownValue } from "../safeRecord";
  * RECOUNT_PROOF_CLIENTS.
  */
 export const SUPPORTED_VERSIONED_PARSERS: Readonly<Record<string, number>> = {
-  copilot: 2,
+  copilot: 3,
   cursor: 2,
   droid: 1,
   "devin-cli": 2,
@@ -684,6 +686,71 @@ export function partitionRecountProof(
   return { accepted, rejected };
 }
 
+/** A legacy scalar is attributable only when it names its entire model. */
+function copilotScalarModelId(day: ClientBreakdownData): string | undefined {
+  return Object.keys(day.models ?? {}).length === 0 ? day.modelId : undefined;
+}
+
+/**
+ * Copilot corrects only fully priced days at the v2-to-v3 transition. The
+ * old side must match the durable day and, when v2 established them, the
+ * previous observation and ledger. The new side already matches the snapshot.
+ */
+function copilotRecountMatchesDay(
+  proofDay: Record<string, RecountProofEntry>,
+  submitted: ClientBreakdownData | undefined,
+  previousDays: ReadonlyArray<ClientBreakdownData | undefined>,
+  durableDay: ClientBreakdownData | undefined
+): boolean {
+  if (!submitted || submitted.provenance?.costIsComplete === false) return false;
+  const entries = Object.entries(proofDay);
+  const submittedModels = submittedModelsOf(submitted);
+  let removesOverlap = false;
+  for (const [modelId, { previous, corrected }] of entries) {
+    const overlap = previous.tokens.output - corrected.tokens.output;
+    removesOverlap ||= overlap > 0;
+    if (
+      overlap > corrected.tokens.reasoning ||
+      previous.messages !== corrected.messages ||
+      previous.cost !== corrected.cost ||
+      PROOF_TOKEN_FIELDS.some(
+        (field) => field !== "output" && previous.tokens[field] !== corrected.tokens[field]
+      ) ||
+      ownValue(submittedModels, modelId)?.cost !== quantizeCost(corrected.cost)
+    ) return false;
+  }
+  if (!removesOverlap || !durableDay || !applyCopilotOutputRecountToCell(durableDay, proofDay).changed) {
+    return false;
+  }
+  // A pending v2 baseline never wrote ledger increments. Compare the raw
+  // durable client price, not the rounded day column or high-water price:
+  // there is no v2 observation to distinguish different raw charges that
+  // round to the same amount.
+  if (previousDays.length === 0) {
+    const scalarModelId = copilotScalarModelId(durableDay);
+    for (const [modelId, { previous }] of entries) {
+      const charge = scalarModelId === modelId
+        ? durableDay.cost
+        : ownValue(durableDay.models, modelId)?.cost;
+      if (charge === undefined || !Number.isFinite(charge) ||
+          Math.abs(charge - previous.cost) > Number.EPSILON * Math.max(1, previous.cost)) {
+        return false;
+      }
+    }
+  }
+  return [...previousDays, durableDay].every((day) => {
+    if (!day || day.provenance?.costIsComplete === false) return false;
+    const models = modelsForHighWater(day);
+    return Object.keys(models).length === entries.length &&
+      entries.every(([modelId, { previous }]) => {
+        const model = ownValue(models, modelId);
+        return model !== undefined &&
+          modelCountsEqual(model, previous) &&
+          model.cost === quantizeCost(previous.cost);
+      });
+  });
+}
+
 export interface RecountCorrection {
   cell: ClientBreakdownData;
   /** What the correction removed from the stored cell (negative if it raised a cost). */
@@ -703,6 +770,60 @@ export interface RecountCorrection {
   costDeferred: boolean;
   /** Models whose counts the proof corrected, now in this generation's units. */
   recounted: string[];
+}
+
+/** Write the already-validated Copilot output delta without rebuilding the
+ * durable cell. The original JSONB stores raw prices, while the parser ledger
+ * rounds by model. Rebuilding the former from the latter can change both a
+ * model's price and the day's rounded total during a token-only correction.
+ */
+export function applyCopilotOutputRecountToCell(
+  stored: ClientBreakdownData,
+  proofDay: Record<string, RecountProofEntry>
+): RecountCorrection {
+  const unchanged = {
+    cell: stored,
+    removed: { tokens: 0, cost: 0, messages: 0 },
+    changed: false,
+    costProven: false,
+    costDeferred: false,
+    recounted: [],
+  };
+  const models = createSafeRecord<ModelBreakdownData>();
+  const scalarModelId = copilotScalarModelId(stored);
+  const storedModels = Object.entries(stored.models ?? {});
+  if (scalarModelId) storedModels.push([scalarModelId, stored]);
+  if (storedModels.length !== Object.keys(proofDay).length) return unchanged;
+  let removed = 0;
+  const recounted: string[] = [];
+  for (const [modelId, model] of storedModels) {
+    const entry = ownValue(proofDay, modelId);
+    if (!entry || !modelCountsEqual(model, entry.previous)) return unchanged;
+    const overlap = model.output - entry.corrected.tokens.output;
+    if (overlap < 0 || overlap > model.tokens) return unchanged;
+    if (overlap > 0) recounted.push(modelId);
+    removed += overlap;
+    if (!scalarModelId) {
+      models[modelId] = {
+        ...model,
+        output: model.output - overlap,
+        tokens: model.tokens - overlap,
+      };
+    }
+  }
+  if (removed <= 0 || removed > stored.output || removed > stored.tokens) return unchanged;
+  return {
+    ...unchanged,
+    cell: {
+      ...stored,
+      ...(scalarModelId ? {} : { models }),
+      output: stored.output - removed,
+      tokens: stored.tokens - removed,
+    },
+    removed: { tokens: removed, cost: 0, messages: 0 },
+    changed: true,
+    recounted,
+  };
 }
 
 /** What `applyRecountProofToCell` needs to know about the submit. */
@@ -1554,8 +1675,8 @@ export function planParserHighWaterSubmission(args: {
   persistedVersion?: number;
   /**
    * The client's `scanScope.recountProofs` entry. Honored only for
-   * RECOUNT_PROOF_CLIENTS and only on a full-history snapshot that is not
-   * frozen; see `applyRecountProofToCell`.
+   * RECOUNT_PROOF_CLIENTS and the Copilot v2-to-v3 transition, only on a
+   * full-history snapshot that is not frozen; see `applyRecountProofToCell`.
    */
   recountProof?: ClientRecountProof;
   /**
@@ -1565,11 +1686,19 @@ export function planParserHighWaterSubmission(args: {
    */
   costIncompleteDates?: ReadonlySet<string>;
 }): ParserHighWaterPlan {
-  const supportedVersion = ownValue(SUPPORTED_VERSIONED_PARSERS, args.client);
+  const latestVersion = ownValue(SUPPORTED_VERSIONED_PARSERS, args.client);
+  // The released Copilot v2 CLI must keep counting until this device accepts
+  // a full v3 snapshot. Once v3 has credited data, v2 would re-add the overlap.
+  const supportedVersion = args.client === "copilot" && args.incomingVersion === 2
+    ? 2
+    : latestVersion;
   // A generation marker without its high-water can exist after an interrupted
   // rollout or state corruption. Re-baselining could re-credit old history, so
   // fail closed until an operator repairs the state.
-  if (args.state == null && args.persistedVersion != null) {
+  if (
+    args.persistedVersion != null &&
+    (args.state == null || (args.client === "copilot" && args.state.version !== args.persistedVersion))
+  ) {
     return { mode: "freeze", increments: {} };
   }
   if (args.incomingVersion == null) {
@@ -1605,7 +1734,9 @@ export function planParserHighWaterSubmission(args: {
     args.state != null &&
     args.state.baselineEstablished !== false;
   if (!args.fullHistory && !dayScoped) {
-    if (args.state) return { mode: "freeze", increments: {} };
+    if (args.state || (args.client === "copilot" && supportedVersion === 3)) {
+      return { mode: "freeze", increments: {} };
+    }
     // Identity is trustworthy even though coverage is not. Persist a pending
     // state so every later old/undeclared submit freezes, but do not let this
     // partial snapshot establish or advance any token/cost high-water.
@@ -1624,7 +1755,9 @@ export function planParserHighWaterSubmission(args: {
   }
 
   const incomingAggregate = aggregateSnapshot(args.incomingDays);
-  if (args.state && !validState(args.state, supportedVersion)) {
+  const copilotUpgrade =
+    args.client === "copilot" && supportedVersion === 3 && args.state?.version === 2;
+  if (args.state && !validState(args.state, copilotUpgrade ? 2 : supportedVersion)) {
     return { mode: "freeze", increments: {} };
   }
   // A recount proof is applied to the credited ledger BEFORE growth is
@@ -1634,15 +1767,62 @@ export function planParserHighWaterSubmission(args: {
   // side. After the transition it can only restate a floored cost (see
   // `applyRecountProofToCell`).
   const growth = PER_DAY_GROWTH_CLIENTS.has(args.client) ? "per-day" : "lifetime";
+  const pendingCopilotUpgrade = copilotUpgrade && args.state?.baselineEstablished === false;
+  const copilotRecountState =
+    copilotUpgrade && args.state?.stateVersion === PARSER_HIGH_WATER_STATE_VERSION
+      ? args.state
+      : undefined;
   const proof =
-    RECOUNT_PROOF_CLIENTS.has(args.client) && !dayScoped
+    (RECOUNT_PROOF_CLIENTS.has(args.client) && !dayScoped) || copilotRecountState
       ? args.recountProof
       : undefined;
   const recount = proof
     ? partitionRecountProof(proof, args.incomingDays)
     : { accepted: [], rejected: [] };
   const costIncompleteDates = args.costIncompleteDates ?? new Set<string>();
-  const costUnsafeModels = proof
+  if (copilotRecountState && proof) {
+    recount.accepted = recount.accepted.filter((date) => {
+      const matches = !costIncompleteDates.has(date) && copilotRecountMatchesDay(
+        proof[date],
+        ownValue(args.incomingDays, date),
+        pendingCopilotUpgrade ? [] : [
+          ownValue(copilotRecountState.days, date),
+          ownValue(copilotRecountState.observedDays ?? {}, date),
+        ],
+        ownValue(args.existingLegacyDays, date)
+      );
+      if (!matches) recount.rejected.push(date);
+      return matches;
+    });
+  }
+  // An empty upgrade is not evidence that the corrected parser read history.
+  if (
+    args.client === "copilot" && supportedVersion === 3 &&
+    args.state?.version !== 3 && Object.keys(args.incomingDays).length === 0
+  ) {
+    return { mode: "freeze", increments: {} };
+  }
+  if (pendingCopilotUpgrade) {
+    // A pending v2 state has no observation to match. Use exact durable
+    // evidence for a recount and do not spend the one transition on an
+    // overlapping old day the current snapshot neither proves nor covers.
+    // Fresh devices and disjoint days still take the preserving baseline.
+    const accepted = new Set(recount.accepted);
+    for (const [date, stored] of Object.entries(args.existingLegacyDays)) {
+      const incoming = ownValue(args.incomingDays, date);
+      if (!incoming || accepted.has(date)) continue;
+      const submitted = modelsForHighWater(incoming);
+      const covered = Object.entries(modelsForHighWater(stored)).every(([modelId, model]) => {
+        const next = ownValue(submitted, modelId);
+        return next && next.messages >= model.messages &&
+          PROOF_TOKEN_FIELDS.every((field) => next[field] >= model[field]);
+      });
+      if (!covered) return { mode: "freeze", increments: {},
+        ...(recount.rejected.length ? { rejectedRecountDays: recount.rejected } : {}),
+      };
+    }
+  }
+  const costUnsafeModels = proof && !copilotRecountState
     ? recountCostUnsafeModels(
         proof,
         recount,
@@ -1779,7 +1959,7 @@ export function planParserHighWaterSubmission(args: {
     args.state.stateVersion === PARSER_HIGH_WATER_STATE_VERSION
       ? args.state.days
       : args.existingLegacyDays,
-    false,
+    copilotRecountState !== undefined,
     residueDays
   );
   const previousCreditedDays = corrected.days;
@@ -1846,6 +2026,7 @@ export function planParserHighWaterSubmission(args: {
       ? { residueDays }
       : {}),
     ...recountFields,
+    ...(copilotRecountState && recount.accepted.length > 0 ? { recountTransition: true } : {}),
   };
 }
 

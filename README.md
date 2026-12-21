@@ -231,6 +231,8 @@ npx tokscale@latest --light
 
 That's it! This gives you the full interactive TUI experience with zero setup.
 
+On Bun-only environments (including NixOS without Node.js on `PATH`), use `bunx --bun tokscale@latest`. The `--bun` flag selects Bun's runtime before the package name; ordinary `bunx` respects the launcher's Node.js shebang. The Node.js launcher remains compatible with npm and Windows.
+
 > **Package Structure**: `tokscale` is an alias package (like [`swc`](https://www.npmjs.com/package/swc)) that installs `@tokscale/cli`. Both install the same CLI with the native Rust core (`@tokscale/core`) included.
 
 
@@ -312,9 +314,9 @@ The interactive TUI mode provides:
 - **Keyboard Navigation**:
   - `←/→/Tab/BackTab`: Switch views
   - `↑/↓` or `Home/End`: Navigate lists
-  - `Enter`: Open daily detail (Daily tab) / per-day trend with ms/1K and Cost/1M (Models tab) / select graph cell (Stats tab)
+  - `Enter`: Expand or collapse a day or hour (Daily and Hourly tabs) / per-day trend with ms/1K and Cost/1M (Models tab) / select graph cell (Stats tab)
   - `Esc` or `Backspace`: Close dialog or exit detail view
-  - `c/d/t`: Sort by cost/date/tokens
+  - `c/d/t`: Sort by cost/date/tokens, with the field and direction saved per tab
   - `j`: Jump to today
   - `s`: Open source picker dialog
   - `g`: Open group-by picker dialog (model, client+model, client+provider+model, workspace+model, session+model, client+session+model)
@@ -396,6 +398,8 @@ Press `g` in the TUI or use `--group-by` in `--light`/`--json` mode to control h
 ```
 
 Use `--group-by client,session,model` when you also need the client name on every row (one spawn across all 20+ supported CLIs at once).
+
+Model JSON rows containing Codex usage include `codexOllamaTokens`, the portion of their existing token total explicitly attributed to Ollama. A value of zero means no tokens in that row were attributed to Ollama. Rows without Codex usage omit the field.
 
 #### Per-workspace cost
 
@@ -674,6 +678,10 @@ Devin Cloud and Factory Cloud are excluded from default submissions. A Devin ser
 
 `--client` sets the entire autosubmit list; it does not add to the defaults. `tokscale autosubmit enable --client factory-cloud` schedules only Factory Cloud. To keep other clients, name them as well (for example, `--client codex,factory-cloud`). After upgrading, rerun `tokscale autosubmit enable` with your desired client list and interval to update the scheduler’s copy of the CLI.
 
+For Amp, `submit` and autosubmit allow up to 60 seconds for a refresh. Interactive reports use a 10-second budget. If a refresh is interrupted, the last complete snapshot stays available and the next submit retries unfinished threads. A first sync still needs to finish before Amp can advance your profile. To finish a large backlog manually, run `tokscale amp sync --timeout 600`, then `tokscale submit`.
+
+On macOS, enable autosubmit from a shell that can run `amp`. The LaunchAgent includes that executable’s directory, the standard Homebrew directories, and `~/.local/bin` in its search path. If you move Amp or change Node versions, rerun `tokscale autosubmit enable` with your existing options.
+
 ### Cursor IDE Commands
 
 Cursor IDE support uses Cursor's account usage and billing APIs. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
@@ -763,6 +771,8 @@ A fresh JSON cache also attempts to fetch older legacy history. Sibling `usage*.
 After the first sync, each account fetches new usage plus the hour before the newest cached billing event to pick up recent corrections. History coverage (`cursorBillingV2.history`) is tracked separately from the incremental watermark. Only fully paginated windows advance it, including inspected empty windows. `tokscale cursor sync --billing-since YYYY-MM-DD` walks older windows from that date at UTC midnight. If a later window fails, previously completed windows in the same run remain saved.
 
 Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pendingBackfill`. A healthy sync clears older operational warnings and reports any still-unchecked portion of the stored range. Fully checking that range clears the pending status. Run the explicit sync again to resume unfinished older windows. Background sync keeps its short default budget.
+
+`tokscale cursor sync` exits nonzero on a failed or incomplete sync, including with `--json`. In the JSON result, `synced` means at least one cache was written and `rows` counts events in the updated caches. Check `error` for accounts or date ranges that still need attention.
 
 Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, a V2 request fails, or V2 returns no rows or only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
 
@@ -940,7 +950,7 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 
 | Provider | Auth Method | Metrics | Setup |
 |----------|-------------|---------|-------|
-| **Claude** | OAuth (credentials file or macOS Keychain) | Session (5hr), Weekly, model-scoped quotas | Run `claude` to log in |
+| **Claude** | OAuth (credentials file or macOS Keychain; honors `CLAUDE_CONFIG_DIR`) | Session (5hr), Weekly, model-scoped quotas | Run `claude` to log in (with the same `CLAUDE_CONFIG_DIR` when set; no fallback to the default login) |
 | **Codex** (OpenAI) | OAuth (Codex auth, saved Tokscale accounts, or OpenCode's `$XDG_DATA_HOME/opencode/auth.json`) | Session, Weekly quotas | Use `[Add Codex]`, run `codex`, import with `tokscale codex import --name work`, or connect OpenAI with ChatGPT Plus/Pro in OpenCode |
 | **Z.ai** | API key (env var) | Token limits, Web Searches | Set `ZAI_API_KEY` or `GLM_API_KEY` (set `ZAI_API_REGION=cn` or `GLM_API_REGION=cn` for `open.bigmodel.cn`) |
 | **Amp** | API key (`~/.local/share/amp/secrets.json`) | Free tier balance, Credits | Run `amp` to log in |
@@ -954,6 +964,7 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 | **MiniMax** | API key (env var) | Prompt quotas per model | Set `MINIMAX_API_KEY` or `MINIMAX_API_TOKEN` (set `MINIMAX_API_REGION=cn` for `api.minimaxi.com`) |
 | **MiniMax Token Plan** | API key (env var) | Interval + weekly remaining-percent quotas (per region: CN minimaxi.com + Global minimax.io) | Set `MINIMAX_TOKEN_PLAN_CN_KEY` and/or `MINIMAX_TOKEN_PLAN_GLOBAL_KEY` |
 | **OpenCode Go** | OpenCode v2 session (read-only `$XDG_DATA_HOME/opencode/opencode.db`, default `~/.local/share/opencode/opencode.db`), then `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`) or an environment key | Rolling, Weekly, Monthly quotas | Run `/connect` in OpenCode, or set `OPENCODE_API_KEY` |
+| **OpenRouter** | API key (`OPENROUTER_API_KEY`, or a key saved in OpenCode) | Key spending limit, Credit balance (when the key can read account credits) | Set `OPENROUTER_API_KEY`, or run `/connect` in OpenCode |
 | **Sakana** (Fugu) | Session cookie (env var or file) — billing-console HTML scrape, no public API | 5-hour, Weekly quota windows (plan tier + monthly price as metadata) | Set `SAKANA_SESSION_COOKIE` (see [docs/providers/sakana.md](docs/providers/sakana.md)) |
 
 Providers are auto-detected — only those with valid credentials are shown. If a provider is missing, ensure you've logged in or set the required environment variable.
@@ -1057,7 +1068,7 @@ Tokscale stores settings in `settings.json` in its config directory. By default 
 | `autoRefreshMs` | number | `60000` | Auto-refresh interval (30000-3600000ms) |
 | `nativeTimeoutMs` | number | `300000` | Maximum time for native subprocess processing (5000-3600000ms) |
 | `defaultClients` | string[] | `[]` | Client filter applied when no `--client/-c` flag is passed. Accepts the same ids as `--client` (e.g. `["opencode", "claude", "synthetic"]`). Unknown ids are silently dropped. CLI flags always override this list completely — no merging. |
-| `usage.disabledProviders` | string[] | `[]` | Subscription-usage providers to skip before credential discovery or network access. Valid ids (case-insensitive; surrounding whitespace ignored): `claude`, `codex`, `zai`, `amp`, `antigravity`, `copilot`, `cursor`, `devin`, `factory`, `grok-bot`, `grok`, `kimi`, `minimax`, `minimax-token-plan`, `warp`, `sakana`, and `opencode-go`. Legacy `grok-build`, `grok_build`, and `Grok Build` aliases also select `grok`. Unknown ids are ignored. Disabled providers are also hidden from cached TUI cards and diagnostics. Changes apply to the next `tokscale usage` run or TUI launch/refresh. |
+| `usage.disabledProviders` | string[] | `[]` | Subscription-usage providers to skip before credential discovery or network access. Valid ids (case-insensitive; surrounding whitespace ignored): `claude`, `codex`, `zai`, `amp`, `antigravity`, `copilot`, `cursor`, `devin`, `factory`, `grok-bot`, `grok`, `kimi`, `minimax`, `minimax-token-plan`, `warp`, `sakana`, `opencode-go`, and `openrouter`. Legacy `grok-build`, `grok_build`, and `Grok Build` aliases also select `grok`. Unknown ids are ignored. Disabled providers are also hidden from cached TUI cards and diagnostics. Changes apply to the next `tokscale usage` run or TUI launch/refresh. |
 | `light.writeCache` | boolean | `false` | When true, `tokscale --light` overwrites the TUI cache atomically after rendering. CLI flags `--write-cache` / `--no-write-cache` override per-invocation. |
 | `minutelyTabEnabled` | boolean | `false` | Show the per-minute Minutely tab in the TUI and aggregate per-minute usage during data loading. Default-off because minute-granularity is a niche/diagnostic view for most users and the per-minute bucketing has a non-trivial cost on large datasets. |
 | `autosubmit` | object | disabled | Saved `tokscale autosubmit` state: interval, client/date filters, scheduler backend, last run time, and last error. Prefer `tokscale autosubmit enable/status/disable` over editing this object by hand. |

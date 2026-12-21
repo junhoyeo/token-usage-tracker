@@ -73,7 +73,7 @@ enum AuthEntry {
     Other,
 }
 
-fn auth_path() -> PathBuf {
+pub(super) fn auth_path() -> PathBuf {
     let data_dir = std::env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -130,11 +130,12 @@ struct ConsoleMetadata {
     organization: Option<String>,
 }
 
+const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
 const OVERSIZED_CREDENTIAL: &str = "Oversized OpenCode credential. Run '/connect' in OpenCode.";
 
 /// Usage diagnostics show only the outer message. Keep SQLite's error code
 /// and its static description, never text supplied by the credential database.
-fn credential_db_error(error: rusqlite::Error) -> anyhow::Error {
+pub(super) fn credential_db_error(error: rusqlite::Error) -> anyhow::Error {
     let rusqlite::Error::SqliteFailure(cause, _) = error else {
         return anyhow::anyhow!("Cannot read OpenCode credentials from opencode.db. Check the database schema and credential format.");
     };
@@ -146,7 +147,9 @@ fn credential_db_error(error: rusqlite::Error) -> anyhow::Error {
     anyhow::Error::new(rusqlite::Error::SqliteFailure(cause, None)).context(message)
 }
 
-fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>> {
+/// Opens OpenCode's credential store read-only. Returns `None` when the database
+/// or its `credential` table does not exist.
+pub(super) fn open_credential_db(path: &Path) -> Result<Option<Connection>> {
     if !path.try_exists()? {
         return Ok(None);
     }
@@ -154,7 +157,6 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
         .map_err(credential_db_error)?;
     // Bound SQLite's own allocations before reading a value. The row
     // record includes its ID, integration and timestamps in addition to JSON.
-    const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
     db.set_limit(
         Limit::SQLITE_LIMIT_LENGTH,
         (2 * MAX_CREDENTIAL_BYTES) as i32,
@@ -170,9 +172,13 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
             |row| row.get(0),
         )
         .map_err(credential_db_error)?;
-    if !has_table {
+    Ok(has_table.then_some(db))
+}
+
+fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>> {
+    let Some(db) = open_credential_db(path)? else {
         return Ok(None);
-    }
+    };
 
     // OpenCode v2 signs in through the shared Console integration. A
     // migrated opencode-go key can coexist with that live session. Resolve

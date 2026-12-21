@@ -8,6 +8,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tokscale_core::ClientId;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::commands::usage::{UsageAccount, UsageFetchReport, UsageOutput};
 use crate::ClientFilter;
@@ -64,7 +65,10 @@ fn test_usage_fetcher() -> UsageFetchReport {
     UsageFetchReport::default()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
 pub enum Tab {
     Overview,
     Usage,
@@ -180,7 +184,8 @@ pub enum ChartGranularity {
     Hourly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SortField {
     Cost,
     Tokens,
@@ -194,10 +199,35 @@ pub enum HourlyViewMode {
     Profile,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SortDirection {
     Ascending,
     Descending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DailySelection {
+    date: NaiveDate,
+    model: Option<(String, String)>,
+}
+
+impl DailySelection {
+    pub(crate) fn new(date: NaiveDate, detail: Option<DailyDetailRow<'_>>) -> Self {
+        Self {
+            date,
+            model: detail.map(|row| (row.source.to_owned(), row.model_key.to_owned())),
+        }
+    }
+
+    fn matches(&self, date: NaiveDate, detail: Option<DailyDetailRow<'_>>) -> bool {
+        self.date == date
+            && self
+                .model
+                .as_ref()
+                .map(|(source, model)| (source.as_str(), model.as_str()))
+                == detail.map(|row| (row.source, row.model_key))
+    }
 }
 
 pub struct ClickArea {
@@ -207,6 +237,7 @@ pub struct ClickArea {
 
 #[derive(Debug, Clone, Copy)]
 pub struct DailyDetailRow<'a> {
+    pub model_key: &'a str,
     pub source: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
@@ -223,6 +254,7 @@ pub enum ClickAction {
     Sort(SortField),
     GraphCell { week: usize, day: usize },
     HourlyRow(HourlyRowKey),
+    DailyRow(DailySelection),
     StatsPicker { picker: StatsPicker, anchor: Rect },
     UsageRefresh,
     CodexStartLogin,
@@ -321,6 +353,15 @@ struct MinutelySortCache {
     indices: Vec<usize>,
 }
 
+struct ProjectFilterCache {
+    sort_field: SortField,
+    sort_direction: SortDirection,
+    data_version: u64,
+    data_len: usize,
+    query: String,
+    entries: Vec<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HourlyRowKey {
     hour: NaiveDateTime,
@@ -352,7 +393,7 @@ struct HourlyViewport {
     visible_rows: usize,
 }
 
-const HOURLY_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 
 pub struct App {
     pub should_quit: bool,
@@ -377,15 +418,16 @@ pub struct App {
     pub worktree_rollup: tokscale_core::WorktreeRollup,
     pub sort_field: SortField,
     pub sort_direction: SortDirection,
-    tab_sort_state: HashMap<Tab, (SortField, SortDirection)>,
+    pending_sort: Option<Tab>,
     pub chart_granularity: ChartGranularity,
 
     pub scroll_offset: usize,
     pub selected_index: usize,
     pub max_visible_items: usize,
-    pub selected_daily_detail_date: Option<NaiveDate>,
-    daily_list_selected_index: usize,
-    daily_list_scroll_offset: usize,
+    pub project_search_query: String,
+    pub project_search_active: bool,
+    pub expanded_day: Option<NaiveDate>,
+    last_day_click: Option<(NaiveDate, Instant)>,
 
     pub selected_monthly_detail_month: Option<String>,
     monthly_list_selected_index: usize,
@@ -422,8 +464,7 @@ pub struct App {
     pub source_cache_persisting: bool,
 
     pub needs_reload: bool,
-    /// When set, the event loop clears the terminal buffer before the next
-    /// draw so diff-based rendering repaints every cell cleanly.
+    /// Invalidate the previous frame without clearing the physical display.
     pub needs_redraw: bool,
 
     pub dialog_stack: DialogStack,
@@ -475,6 +516,7 @@ pub struct App {
 
     data_version: u64,
     minutely_sort_cache: RefCell<Option<MinutelySortCache>>,
+    project_filter_cache: RefCell<Option<ProjectFilterCache>>,
 }
 
 impl App {
@@ -560,7 +602,11 @@ impl App {
         } else {
             Tab::Overview
         };
-        let (sort_field, sort_direction) = Self::default_sort_for_tab(current_tab);
+        let (sort_field, sort_direction) = settings
+            .tui_sort
+            .get(&current_tab)
+            .copied()
+            .unwrap_or_else(|| Self::default_sort_for_tab(current_tab));
 
         let mut app = Self {
             should_quit: false,
@@ -575,14 +621,15 @@ impl App {
             worktree_rollup: config.worktree_rollup,
             sort_field,
             sort_direction,
-            tab_sort_state: HashMap::new(),
+            pending_sort: None,
             chart_granularity: ChartGranularity::default(),
             scroll_offset: 0,
             selected_index: 0,
             max_visible_items: 20,
-            selected_daily_detail_date: None,
-            daily_list_selected_index: 0,
-            daily_list_scroll_offset: 0,
+            project_search_query: String::new(),
+            project_search_active: false,
+            expanded_day: None,
+            last_day_click: None,
             selected_monthly_detail_month: None,
             monthly_list_selected_index: 0,
             monthly_list_scroll_offset: 0,
@@ -659,6 +706,7 @@ impl App {
             remote_stats_last_attempt: None,
             data_version: 0,
             minutely_sort_cache: RefCell::new(None),
+            project_filter_cache: RefCell::new(None),
         };
         app.build_model_shade_map();
         app.maybe_fetch_usage_on_entry();
@@ -667,10 +715,15 @@ impl App {
 
     pub fn set_background_loading(&mut self, loading: bool) {
         self.background_loading = loading;
+        if self.waiting_for_first_report() {
+            // A new attempt supersedes the previous cold-load error.
+            self.data.error = None;
+        }
         // Don't set data.loading - let cached data remain visible during background refresh
     }
 
     pub fn update_data(&mut self, data: UsageData) {
+        let daily_selection = self.expanded_day.and_then(|_| self.daily_selection());
         let hourly_viewport = self.is_hourly_table().then(|| self.hourly_viewport());
         self.data = data;
         if self.expanded_hour.is_some_and(|expanded| {
@@ -691,16 +744,13 @@ impl App {
         self.needs_redraw = true;
         self.build_model_shade_map();
         self.minutely_sort_cache.borrow_mut().take();
+        self.project_filter_cache.borrow_mut().take();
 
-        // Exit Daily-detail mode if the refresh dropped the day we were
-        // viewing; otherwise `get_sorted_daily_detail_rows()` would return
-        // empty while the user is still nominally in detail mode.
-        if let Some(date) = self.selected_daily_detail_date {
-            if !self.data.daily.iter().any(|day| day.date == date) {
-                self.selected_daily_detail_date = None;
-                self.selected_index = self.daily_list_selected_index;
-                self.scroll_offset = self.daily_list_scroll_offset;
-            }
+        if self.expanded_day.is_some() && self.daily_child_count() == 0 {
+            self.expanded_day = None;
+        }
+        if let Some(key) = daily_selection {
+            self.restore_daily_selection(key);
         }
 
         // Same for the model trend: exit if its Models row disappeared, e.g.
@@ -753,6 +803,10 @@ impl App {
             .copied()
             .unwrap_or_else(|| get_model_color(model));
         self.theme.color(color)
+    }
+
+    pub fn waiting_for_first_report(&self) -> bool {
+        self.background_loading && self.data_version == 0 && !self.has_visible_data()
     }
 
     pub fn has_visible_data(&self) -> bool {
@@ -957,22 +1011,24 @@ impl App {
 
     pub fn handle_key_event(&mut self, key: KeyEvent) -> bool {
         self.last_hour_click = None;
+        self.last_day_click = None;
         // Remap the produced character to its US-QWERTY physical position so
         // single-letter hotkeys keep working under non-Latin layouts (Russian,
         // Greek, …). Modifiers and non-char keys are unaffected. Dialogs still
         // receive the raw `key.code` and normalize per-field, since some of
         // them (e.g. the picker filter) accept literal text input.
         let code = crate::tui::keymap::normalize_hotkey(key.code);
+        let searching_projects = self.current_tab == Tab::Projects && self.project_search_active;
+        let control_shortcut = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !(searching_projects && key.modifiers.contains(KeyModifiers::ALT));
 
-        if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if code == KeyCode::Char('c') && control_shortcut {
             self.apply_pending_language_change();
             self.should_quit = true;
             return true;
         }
 
-        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L'))
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
+        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L')) && control_shortcut {
             self.needs_redraw = true;
             return false;
         }
@@ -983,6 +1039,46 @@ impl App {
             }
             self.consume_confirmed_codex_account_action();
             self.apply_pending_language_change();
+            return false;
+        }
+
+        if searching_projects {
+            match key.code {
+                KeyCode::Esc => {
+                    self.project_search_active = false;
+                    self.clear_project_search();
+                }
+                KeyCode::Enter => {
+                    self.project_search_active = false;
+                }
+                KeyCode::Backspace => {
+                    if let Some((idx, _)) =
+                        self.project_search_query.grapheme_indices(true).next_back()
+                    {
+                        self.project_search_query.truncate(idx);
+                    }
+                    self.selected_index = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Up => self.move_selection_up(),
+                KeyCode::Down => self.move_selection_down(),
+                KeyCode::PageUp => self.move_page_up(),
+                KeyCode::PageDown => self.move_page_down(),
+                KeyCode::Tab => {
+                    let next = self.next_visible_tab();
+                    self.navigate_to_tab(next);
+                }
+                KeyCode::BackTab => {
+                    let prev = self.prev_visible_tab();
+                    self.navigate_to_tab(prev);
+                }
+                KeyCode::Char(c) if !control_shortcut => {
+                    self.project_search_query.push(c);
+                    self.selected_index = 0;
+                    self.scroll_offset = 0;
+                }
+                _ => {}
+            }
             return false;
         }
 
@@ -1166,7 +1262,7 @@ impl App {
                 self.confirm_selected_codex_rate_limit_reset();
             }
             KeyCode::Enter if self.current_tab == Tab::Daily => {
-                self.open_selected_daily_detail();
+                self.toggle_selected_day();
             }
             KeyCode::Enter if self.current_tab == Tab::Monthly => {
                 self.open_selected_monthly_detail();
@@ -1190,9 +1286,9 @@ impl App {
                 self.handle_graph_selection();
             }
             KeyCode::Esc | KeyCode::Backspace
-                if self.current_tab == Tab::Daily && self.is_daily_detail_active() =>
+                if self.current_tab == Tab::Daily && self.expanded_day.is_some() =>
             {
-                self.close_daily_detail();
+                self.set_expanded_day(None);
             }
             KeyCode::Esc | KeyCode::Backspace
                 if self.current_tab == Tab::Monthly && self.is_monthly_detail_active() =>
@@ -1203,6 +1299,14 @@ impl App {
                 if self.current_tab == Tab::Models && self.is_model_trend_active() =>
             {
                 self.close_model_trend();
+            }
+            KeyCode::Char('/') if self.current_tab == Tab::Projects => {
+                self.project_search_active = true;
+            }
+            KeyCode::Esc
+                if self.current_tab == Tab::Projects && self.is_project_search_filtered() =>
+            {
+                self.clear_project_search();
             }
             KeyCode::Esc if self.selected_graph_cell.is_some() => {
                 self.selected_graph_cell = None;
@@ -1400,6 +1504,7 @@ impl App {
     fn handle_click_action(&mut self, action: ClickAction) {
         match action {
             ClickAction::Tab(tab) => self.navigate_to_tab(tab),
+            ClickAction::DailyRow(key) => self.click_daily_row(&key, Instant::now()),
             ClickAction::HourlyRow(key) => self.click_hourly_row(&key, Instant::now()),
             ClickAction::Sort(field) => {
                 self.set_sort(field);
@@ -1826,16 +1931,21 @@ impl App {
                 if !matches!(&action, Some(ClickAction::HourlyRow(_))) {
                     self.last_hour_click = None;
                 }
+                if !matches!(&action, Some(ClickAction::DailyRow(_))) {
+                    self.last_day_click = None;
+                }
                 if let Some(action) = action {
                     self.handle_click_action(action);
                 }
             }
             MouseEventKind::ScrollUp => {
                 self.last_hour_click = None;
+                self.last_day_click = None;
                 self.move_selection_up();
             }
             MouseEventKind::ScrollDown => {
                 self.last_hour_click = None;
+                self.last_day_click = None;
                 self.move_selection_down();
             }
             _ => {}
@@ -1892,9 +2002,8 @@ impl App {
         }
         self.scroll_offset = 0;
         self.selected_index = 0;
-        self.selected_daily_detail_date = None;
-        self.daily_list_selected_index = 0;
-        self.daily_list_scroll_offset = 0;
+        self.expanded_day = None;
+        self.last_day_click = None;
         self.selected_monthly_detail_month = None;
         self.monthly_list_selected_index = 0;
         self.monthly_list_scroll_offset = 0;
@@ -1906,6 +2015,9 @@ impl App {
     }
 
     fn navigate_to_tab(&mut self, target: Tab) {
+        if self.current_tab == Tab::Projects && target != Tab::Projects {
+            self.project_search_active = false;
+        }
         if self.is_hourly_table() {
             self.saved_hourly_viewport = self.hourly_viewport();
         }
@@ -1987,7 +2099,7 @@ impl App {
         let previous = self.last_hour_click.take();
         if key.source.is_none() {
             if previous.is_some_and(|(hour, first)| {
-                hour == key.hour && now.duration_since(first) <= HOURLY_DOUBLE_CLICK_INTERVAL
+                hour == key.hour && now.duration_since(first) <= DOUBLE_CLICK_INTERVAL
             }) {
                 self.toggle_selected_hour();
             } else {
@@ -2001,14 +2113,15 @@ impl App {
         // Models list's own sort instead so returning to the tab restores it.
         if self.current_tab == Tab::Models && self.is_model_trend_active() && target != Tab::Models
         {
-            self.tab_sort_state
+            self.settings
+                .tui_sort
                 .insert(Tab::Models, self.models_list_sort);
         }
         self.persist_current_sort();
 
         self.current_tab = target;
         if target != Tab::Daily {
-            self.selected_daily_detail_date = None;
+            self.expanded_day = None;
         }
         if target != Tab::Monthly {
             self.selected_monthly_detail_month = None;
@@ -2018,7 +2131,8 @@ impl App {
         }
 
         let (field, dir) = self
-            .tab_sort_state
+            .settings
+            .tui_sort
             .get(&target)
             .copied()
             .unwrap_or_else(|| Self::default_sort_for_tab(target));
@@ -2072,7 +2186,8 @@ impl App {
         if self.current_tab == Tab::Models && self.is_model_trend_active() {
             return;
         }
-        self.tab_sort_state
+        self.settings
+            .tui_sort
             .insert(self.current_tab, (self.sort_field, self.sort_direction));
     }
 
@@ -2188,10 +2303,7 @@ impl App {
             Tab::Models if self.is_model_trend_active() => self.get_sorted_model_trend_rows().len(),
             Tab::Overview | Tab::Models => self.data.models.len(),
             Tab::Agents => self.data.agents.len(),
-            Tab::Daily if self.is_daily_detail_active() => {
-                self.get_sorted_daily_detail_rows().len()
-            }
-            Tab::Daily => self.data.daily.len(),
+            Tab::Daily => self.data.daily.len() + self.daily_child_count(),
             Tab::Hourly => {
                 let child_count = if self.is_hourly_table() {
                     self.expanded_hour
@@ -2213,7 +2325,7 @@ impl App {
             }
             Tab::Monthly => self.data.monthly.len(),
             Tab::Sessions => self.active_sessions().len(),
-            Tab::Projects => self.data.projects.len(),
+            Tab::Projects => self.get_filtered_projects().len(),
             Tab::Stats => {
                 if self.selected_graph_cell.is_some() {
                     self.stats_breakdown_total_lines
@@ -2229,7 +2341,16 @@ impl App {
         }
     }
 
+    pub(super) fn save_pending_sort(&mut self) {
+        if let Some(tab) = self.pending_sort.take() {
+            if let Err(error) = Settings::save_tab_sort(tab, self.settings.tui_sort[&tab]) {
+                self.set_status(&format!("Failed to save sort: {error}"));
+            }
+        }
+    }
+
     fn set_sort(&mut self, field: SortField) {
+        let daily_selection = self.expanded_day.and_then(|_| self.daily_selection());
         let hourly_viewport = self.is_hourly_table().then(|| self.hourly_viewport());
         if self.sort_field == field {
             self.sort_direction = match self.sort_direction {
@@ -2241,10 +2362,14 @@ impl App {
             self.sort_direction = SortDirection::Descending;
         }
         self.persist_current_sort();
+        if !self.is_model_trend_active() {
+            self.pending_sort = Some(self.current_tab);
+        }
         if let Some(viewport) = hourly_viewport {
             self.restore_hourly_viewport(&viewport);
-        } else if (self.current_tab == Tab::Daily && self.is_daily_detail_active())
-            || (self.current_tab == Tab::Monthly && self.is_monthly_detail_active())
+        } else if let Some(key) = daily_selection {
+            self.restore_daily_selection(key);
+        } else if (self.current_tab == Tab::Monthly && self.is_monthly_detail_active())
             || (self.current_tab == Tab::Models && self.is_model_trend_active())
         {
             self.selected_index = 0;
@@ -2262,7 +2387,7 @@ impl App {
         if self.current_tab != Tab::Daily {
             return;
         }
-        self.selected_daily_detail_date = None;
+        self.expanded_day = None;
 
         let today = chrono::Local::now().date_naive();
         let (today_index, total_len) = {
@@ -2424,55 +2549,110 @@ impl App {
         self.dialog_stack.show(Box::new(dialog));
     }
 
-    fn open_selected_daily_detail(&mut self) {
-        if self.is_daily_detail_active() {
-            return;
+    fn daily_child_count(&self) -> usize {
+        self.expanded_day
+            .and_then(|date| self.data.daily.iter().find(|day| day.date == date))
+            .map_or(0, |day| {
+                day.source_breakdown
+                    .values()
+                    .map(|source| source.models.len())
+                    .sum()
+            })
+    }
+
+    pub(crate) fn daily_rows(&self) -> Vec<(&DailyUsage, Option<DailyDetailRow<'_>>)> {
+        let mut rows = Vec::with_capacity(self.data.daily.len() + self.daily_child_count());
+        for day in self.get_sorted_daily() {
+            rows.push((day, None));
+            if Some(day.date) == self.expanded_day {
+                rows.extend(
+                    self.get_sorted_daily_detail_rows()
+                        .into_iter()
+                        .map(|detail| (day, Some(detail))),
+                );
+            }
         }
+        rows
+    }
 
-        let selected_date = {
-            let daily = self.get_sorted_daily();
-            daily.get(self.selected_index).map(|day| day.date)
-        };
+    fn daily_selection(&self) -> Option<DailySelection> {
+        if self.current_tab != Tab::Daily {
+            return None;
+        }
+        self.daily_rows()
+            .get(self.selected_index)
+            .map(|(day, detail)| DailySelection::new(day.date, *detail))
+    }
 
-        if let Some(date) = selected_date {
-            self.daily_list_selected_index = self.selected_index;
-            self.daily_list_scroll_offset = self.scroll_offset;
-            self.selected_daily_detail_date = Some(date);
-            self.selected_index = 0;
-            self.scroll_offset = 0;
-            self.set_status(&format!("Viewing daily details for {}", date));
+    fn restore_daily_selection(&mut self, key: DailySelection) {
+        let rows = self.daily_rows();
+        let Some(parent) = rows.iter().position(|(day, _)| day.date == key.date) else {
             self.clamp_selection();
+            return;
+        };
+        let index = rows[parent..]
+            .iter()
+            .take_while(|(day, _)| day.date == key.date)
+            .position(|(day, detail)| key.matches(day.date, *detail))
+            .map_or(parent, |index| parent + index);
+        let offset = self.selected_index.saturating_sub(self.scroll_offset);
+        self.selected_index = index;
+        if index < self.scroll_offset || index >= self.scroll_offset + self.max_visible_items.max(1)
+        {
+            self.scroll_offset = index.saturating_sub(offset);
+        }
+        self.clamp_selection();
+    }
+
+    fn set_expanded_day(&mut self, date: Option<NaiveDate>) {
+        let selected = self.daily_selection();
+        self.expanded_day = date;
+        if let Some(key) = selected {
+            self.restore_daily_selection(key);
         }
     }
 
-    fn close_daily_detail(&mut self) {
-        let Some(detail_date) = self.selected_daily_detail_date else {
+    fn toggle_selected_day(&mut self) {
+        let rows = self.daily_rows();
+        let Some((day, _)) = rows.get(self.selected_index) else {
             return;
         };
+        if day
+            .source_breakdown
+            .values()
+            .any(|source| !source.models.is_empty())
+        {
+            self.set_expanded_day((self.expanded_day != Some(day.date)).then_some(day.date));
+            if self.expanded_day.is_some() {
+                // Show the first child alongside its parent, including at the bottom edge.
+                self.scroll_offset = self.scroll_offset.max(
+                    self.selected_index
+                        .saturating_sub(self.max_visible_items.saturating_sub(3)),
+                );
+            }
+        }
+    }
 
-        self.selected_daily_detail_date = None;
-
-        // Re-anchor by date so a sort change inside detail mode still
-        // restores the same day rather than the stale list index.
-        let restored_index = self
-            .get_sorted_daily()
+    fn click_daily_row(&mut self, key: &DailySelection, now: Instant) {
+        let previous = self.last_day_click.take();
+        let Some(index) = self
+            .daily_rows()
             .iter()
-            .position(|day| day.date == detail_date)
-            .unwrap_or(self.daily_list_selected_index);
-
-        self.selected_index = restored_index;
-
-        let max_visible = self.max_visible_items.max(1);
-        let viewport_still_holds = restored_index >= self.daily_list_scroll_offset
-            && restored_index < self.daily_list_scroll_offset + max_visible;
-        self.scroll_offset = if viewport_still_holds {
-            self.daily_list_scroll_offset
-        } else {
-            restored_index.saturating_sub(max_visible / 2)
+            .position(|(day, detail)| key.matches(day.date, *detail))
+        else {
+            return;
         };
-
-        self.set_status("Returned to daily usage");
-        self.clamp_selection();
+        let date = key.date;
+        self.selected_index = index;
+        if key.model.is_none() {
+            if previous.is_some_and(|(first, time)| {
+                date == first && now.duration_since(time) <= DOUBLE_CLICK_INTERVAL
+            }) {
+                self.toggle_selected_day();
+            } else {
+                self.last_day_click = Some((date, now));
+            }
+        }
     }
 
     fn open_selected_monthly_detail(&mut self) {
@@ -2655,8 +2835,8 @@ impl App {
         }
     }
 
-    fn copy_selected_to_clipboard(&mut self) {
-        let text = match self.current_tab {
+    fn selected_copy_text(&self) -> Option<String> {
+        match self.current_tab {
             Tab::Models if self.is_model_trend_active() => self
                 .get_sorted_model_trend_rows()
                 .get(self.selected_index)
@@ -2669,22 +2849,25 @@ impl App {
                 .get_sorted_agents()
                 .get(self.selected_index)
                 .map(|a| format!("{}: {} tokens, ${:.4}", a.agent, a.tokens.total(), a.cost)),
-            Tab::Daily if self.is_daily_detail_active() => self
-                .get_sorted_daily_detail_rows()
+            Tab::Daily => self
+                .daily_rows()
                 .get(self.selected_index)
-                .map(|row| {
-                    format!(
-                        "{} / {}: {} tokens, ${:.4}",
+                .map(|(day, detail)| match detail {
+                    Some(row) => format!(
+                        "{} / {} / {}: {} tokens, ${:.4}",
+                        day.date,
                         row.source,
                         row.model,
                         row.tokens.total(),
                         row.cost
-                    )
+                    ),
+                    None => format!(
+                        "{}: {} tokens, ${:.4}",
+                        day.date,
+                        day.tokens.total(),
+                        day.cost
+                    ),
                 }),
-            Tab::Daily => self
-                .get_sorted_daily()
-                .get(self.selected_index)
-                .map(|d| format!("{}: {} tokens, ${:.4}", d.date, d.tokens.total(), d.cost)),
             Tab::Hourly if self.is_hourly_table() => {
                 self.get_hourly_rows().get(self.selected_index).map(|row| {
                     let (label, tokens, cost) = row.source.map_or_else(
@@ -2744,12 +2927,14 @@ impl App {
                 }),
             Tab::Stats | Tab::Usage => None,
             Tab::Projects => self
-                .get_sorted_projects()
+                .get_filtered_projects()
                 .get(self.selected_index)
-                .map(|p| format!("{}: {} tokens, ${:.4}", p.label, p.tokens.total(), p.cost)),
-        };
+                .map(|(_, p)| format!("{}: {} tokens, ${:.4}", p.label, p.tokens.total(), p.cost)),
+        }
+    }
 
-        if let Some(text) = text {
+    fn copy_selected_to_clipboard(&mut self) {
+        if let Some(text) = self.selected_copy_text() {
             #[cfg(not(target_os = "android"))]
             match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text)) {
                 Ok(_) => self.set_status("Copied to clipboard"),
@@ -2894,14 +3079,6 @@ impl App {
         daily
     }
 
-    pub fn is_daily_detail_active(&self) -> bool {
-        self.selected_daily_detail_date.is_some()
-    }
-
-    pub fn daily_detail_date(&self) -> Option<NaiveDate> {
-        self.selected_daily_detail_date
-    }
-
     pub fn is_model_trend_active(&self) -> bool {
         self.selected_model_trend.is_some()
     }
@@ -2972,7 +3149,7 @@ impl App {
     }
 
     pub fn get_sorted_daily_detail_rows(&self) -> Vec<DailyDetailRow<'_>> {
-        let Some(date) = self.selected_daily_detail_date else {
+        let Some(date) = self.expanded_day else {
             return Vec::new();
         };
         let Some(day) = self.data.daily.iter().find(|day| day.date == date) else {
@@ -2985,8 +3162,9 @@ impl App {
             .flat_map(|(source, source_info)| {
                 source_info
                     .models
-                    .values()
-                    .map(move |model_info| DailyDetailRow {
+                    .iter()
+                    .map(move |(model_key, model_info)| DailyDetailRow {
+                        model_key,
                         source,
                         provider: &model_info.provider,
                         model: &model_info.display_name,
@@ -3231,20 +3409,109 @@ impl App {
         sessions
     }
 
-    pub fn get_sorted_projects(&self) -> Vec<&ProjectUsage> {
-        let mut projects: Vec<&ProjectUsage> = self.data.projects.iter().collect();
-        sort_usage_rows(
-            &mut projects,
-            self.sort_field,
-            self.sort_direction,
-            |a, b| {
-                a.label
-                    .cmp(&b.label)
-                    .then_with(|| a.workspace_key.cmp(&b.workspace_key))
-                    .then_with(|| a.group_key.cmp(&b.group_key))
-            },
-        );
-        projects
+    fn clear_project_search(&mut self) {
+        self.project_search_query.clear();
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn is_project_search_filtered(&self) -> bool {
+        !self.project_search_query.trim().is_empty()
+    }
+
+    pub fn get_filtered_projects(&self) -> Vec<(usize, &ProjectUsage)> {
+        let sort_field = self.sort_field;
+        let sort_direction = self.sort_direction;
+        let data_version = self.data_version;
+        let data_len = self.data.projects.len();
+
+        let cached_entries = {
+            let cache = self.project_filter_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.sort_field == sort_field
+                        && cache.sort_direction == sort_direction
+                        && cache.data_version == data_version
+                        && cache.data_len == data_len
+                        && cache.query == self.project_search_query
+                })
+                .map(|cache| cache.entries.clone())
+        };
+
+        let entries = if let Some(entries) = cached_entries {
+            entries
+        } else {
+            struct IndexedProject<'a>(usize, &'a ProjectUsage);
+            impl SortableUsage for IndexedProject<'_> {
+                fn cost(&self) -> f64 {
+                    self.1.cost
+                }
+                fn token_total(&self) -> u64 {
+                    self.1.tokens.total()
+                }
+                fn last_active_ms(&self) -> i64 {
+                    self.1.last_active_ms
+                }
+            }
+
+            let indexed: Vec<IndexedProject<'_>> = self
+                .data
+                .projects
+                .iter()
+                .enumerate()
+                .map(|(idx, project)| IndexedProject(idx, project))
+                .collect();
+            let mut sorted: Vec<&IndexedProject<'_>> = indexed.iter().collect();
+            sort_usage_rows(&mut sorted, sort_field, sort_direction, |a, b| {
+                a.1.label
+                    .cmp(&b.1.label)
+                    .then_with(|| a.1.workspace_key.cmp(&b.1.workspace_key))
+                    .then_with(|| a.1.group_key.cmp(&b.1.group_key))
+            });
+
+            let tokens = crate::tui::fuzzy::prepare_tokens(&self.project_search_query);
+            let entries: Vec<(usize, usize)> = if tokens.is_empty() {
+                sorted
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, item)| (idx + 1, item.0))
+                    .collect()
+            } else {
+                sorted
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| {
+                        let matched = match item.1.path.as_deref() {
+                            Some(path) => crate::tui::fuzzy::fuzzy_match_prepared(
+                                &tokens,
+                                &[item.1.label.as_str(), path],
+                            ),
+                            None => crate::tui::fuzzy::fuzzy_match_prepared(
+                                &tokens,
+                                &[item.1.label.as_str()],
+                            ),
+                        };
+                        matched.then_some((idx + 1, item.0))
+                    })
+                    .collect()
+            };
+
+            *self.project_filter_cache.borrow_mut() = Some(ProjectFilterCache {
+                sort_field,
+                sort_direction,
+                data_version,
+                data_len,
+                query: self.project_search_query.clone(),
+                entries: entries.clone(),
+            });
+            entries
+        };
+
+        entries
+            .into_iter()
+            .map(|(rank, idx)| (rank, &self.data.projects[idx]))
+            .collect()
     }
 }
 
@@ -4557,7 +4824,52 @@ mod tests {
         app.handle_key_event(key(KeyCode::Down));
         app.handle_key_event(key(KeyCode::Enter));
 
-        assert_eq!(app.get_current_list_len(), 2);
+        assert_eq!(app.get_current_list_len(), 5);
+        assert_eq!(app.selected_index, 1);
+        assert_eq!(app.daily_rows()[2].1.unwrap().model, "target-a");
+        app.handle_key_event(key(KeyCode::Enter));
+        assert_eq!(app.get_current_list_len(), 3);
+    }
+
+    #[test]
+    fn daily_double_click_and_refresh_track_model_identity() {
+        let mut app = make_app();
+        app.current_tab = Tab::Daily;
+        app.data.daily = vec![daily_usage(
+            "2026-05-10",
+            3.0,
+            vec![("alpha", "openai", 2.0), ("beta", "openai", 1.0)],
+        )];
+        let now = Instant::now();
+        let day = app.daily_selection().unwrap();
+        app.click_daily_row(&day, now);
+        assert!(app.expanded_day.is_none());
+        app.click_daily_row(&day, now + Duration::from_millis(100));
+        let (day, detail) = app.daily_rows()[1];
+        app.click_daily_row(&DailySelection::new(day.date, detail), now);
+        assert_eq!(app.daily_rows()[1].1.unwrap().model, "alpha");
+        app.update_data(UsageData {
+            daily: vec![daily_usage(
+                "2026-05-10",
+                4.0,
+                vec![("alpha", "openai", 1.0), ("beta", "openai", 3.0)],
+            )],
+            ..Default::default()
+        });
+        assert_eq!(app.selected_index, 2);
+        app.update_data(UsageData {
+            daily: vec![daily_usage(
+                "2026-05-10",
+                3.0,
+                vec![("beta", "openai", 3.0)],
+            )],
+            ..Default::default()
+        });
+        assert_eq!(app.selected_index, 0);
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Enter));
+        assert_eq!(app.selected_index, 0);
+        assert!(app.expanded_day.is_none());
     }
 
     #[test]
@@ -4581,7 +4893,8 @@ mod tests {
         app.scroll_offset = 1;
         app.handle_key_event(key(KeyCode::Enter));
         app.handle_key_event(key(KeyCode::Down));
-        assert_eq!(app.selected_index, 1);
+        assert_eq!(app.selected_index, 2);
+        assert_eq!(app.get_current_list_len(), 5);
 
         app.handle_key_event(key(KeyCode::Esc));
 
@@ -4762,15 +5075,15 @@ mod tests {
         let target_date = app.get_sorted_daily()[app.selected_index].date;
 
         app.handle_key_event(key(KeyCode::Enter));
-        assert!(app.is_daily_detail_active());
-        assert_eq!(app.daily_detail_date(), Some(target_date));
+        assert!(app.expanded_day.is_some());
+        assert_eq!(app.expanded_day, Some(target_date));
 
         app.handle_key_event(key(KeyCode::Char('c')));
         assert_eq!(app.sort_field, SortField::Cost);
 
         app.handle_key_event(key(KeyCode::Esc));
 
-        assert!(!app.is_daily_detail_active());
+        assert!(app.expanded_day.is_none());
         let restored_index = app.selected_index;
         let restored_date = app.get_sorted_daily()[restored_index].date;
         assert_eq!(
@@ -4797,7 +5110,7 @@ mod tests {
 
         app.selected_index = 1;
         app.handle_key_event(key(KeyCode::Enter));
-        assert!(app.is_daily_detail_active());
+        assert!(app.expanded_day.is_some());
 
         let refreshed = UsageData {
             daily: vec![
@@ -4809,10 +5122,10 @@ mod tests {
         app.update_data(refreshed);
 
         assert!(
-            !app.is_daily_detail_active(),
+            app.expanded_day.is_none(),
             "update_data should drop detail mode when the selected date is gone"
         );
-        assert_eq!(app.daily_detail_date(), None);
+        assert_eq!(app.expanded_day, None);
         assert!(app.get_sorted_daily_detail_rows().is_empty());
     }
 
@@ -4834,7 +5147,7 @@ mod tests {
         app.selected_index = 1;
         let target_date = app.get_sorted_daily()[app.selected_index].date;
         app.handle_key_event(key(KeyCode::Enter));
-        assert!(app.is_daily_detail_active());
+        assert!(app.expanded_day.is_some());
 
         let refreshed = UsageData {
             daily: vec![
@@ -4849,8 +5162,8 @@ mod tests {
         };
         app.update_data(refreshed);
 
-        assert!(app.is_daily_detail_active());
-        assert_eq!(app.daily_detail_date(), Some(target_date));
+        assert!(app.expanded_day.is_some());
+        assert_eq!(app.expanded_day, Some(target_date));
     }
 
     // ── handle_key_event: sort ──────────────────────────────────────
@@ -5308,6 +5621,62 @@ mod tests {
                 .unwrap()
                 .contains("save failed"));
         }
+    }
+
+    #[test]
+    fn daily_sort_survives_restart_per_tab() {
+        if !settings_test_runs_in_child("daily_sort_survives_restart_per_tab") {
+            return;
+        }
+        let path = crate::paths::get_config_dir().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"tuiSort":{"daily":["bad","ascending"],"models":["tokens","ascending"],"unknown":["date","descending"]},"other":42}"#,
+        )
+        .unwrap();
+        let mut app = make_app();
+        assert_eq!(
+            app.settings.tui_sort.get(&Tab::Models),
+            Some(&(SortField::Tokens, SortDirection::Ascending))
+        );
+        app.switch_tab(Tab::Daily);
+        assert_eq!(app.sort_field, SortField::Cost);
+        app.handle_key_event(key(KeyCode::Char('d')));
+        app.save_pending_sort();
+        app.handle_key_event(key(KeyCode::Char('d')));
+        app.save_pending_sort();
+        app.switch_tab(Tab::Hourly);
+        app.handle_click_action(ClickAction::Sort(SortField::Tokens));
+        app.save_pending_sort();
+        let config = TuiConfig {
+            initial_tab: Some(Tab::Daily),
+            ..Default::default()
+        };
+        let mut restored = App::new_with_cached_data(config, None).unwrap();
+        assert_eq!(
+            (restored.sort_field, restored.sort_direction),
+            (SortField::Date, SortDirection::Ascending)
+        );
+        restored.switch_tab(Tab::Hourly);
+        assert_eq!(
+            (restored.sort_field, restored.sort_direction),
+            (SortField::Tokens, SortDirection::Descending)
+        );
+        restored.switch_tab(Tab::Models);
+        assert_eq!(
+            (restored.sort_field, restored.sort_direction),
+            (SortField::Tokens, SortDirection::Ascending)
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["other"], 42);
+        fs::write(&path, "{").unwrap();
+        restored.set_sort(SortField::Cost);
+        restored.save_pending_sort();
+        assert!(restored
+            .status_message
+            .unwrap()
+            .contains("Failed to save sort"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
     }
 
     #[test]
@@ -6762,7 +7131,20 @@ mod tests {
     }
 
     #[test]
-    fn test_update_data_and_manual_refresh_request_full_redraw() {
+    fn cold_load_waits_for_a_report_but_refresh_keeps_the_previous_result() {
+        let mut app = make_app();
+        app.set_background_loading(true);
+        assert!(app.waiting_for_first_report());
+        app.data.total_tokens = 1;
+        assert!(!app.waiting_for_first_report());
+        app.set_background_loading(false);
+        app.update_data(UsageData::default());
+        app.set_background_loading(true);
+        assert!(!app.waiting_for_first_report());
+    }
+
+    #[test]
+    fn test_background_and_manual_refresh_request_repaint() {
         let mut app = make_app();
         assert!(!app.needs_redraw);
 
@@ -6775,7 +7157,7 @@ mod tests {
     }
 
     #[test]
-    fn test_usage_background_fetch_completion_requests_full_redraw() {
+    fn test_usage_background_fetch_requests_repaint() {
         let mut app = make_app();
         app.needs_redraw = false;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6786,5 +7168,200 @@ mod tests {
         app.on_tick();
         assert!(app.needs_redraw);
         assert!(app.usage_rx.is_none());
+    }
+
+    fn make_project_usage(label: &str, path: Option<&str>, cost: f64) -> ProjectUsage {
+        ProjectUsage {
+            group_key: label.to_string(),
+            workspace_key: Some(label.to_string()),
+            label: label.to_string(),
+            path: path.map(str::to_string),
+            clients: vec!["opencode".to_string()],
+            models: Vec::new(),
+            tokens: TokenBreakdown {
+                input: 100,
+                output: 50,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                cache_hit_rate_incomplete: false,
+            },
+            cost,
+            message_count: 1,
+            session_count: 1,
+            first_active_ms: 1_000,
+            last_active_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn test_projects_search_filters_and_preserves_global_rank() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.sort_field = SortField::Cost;
+        app.sort_direction = SortDirection::Descending;
+        app.data.projects = vec![
+            make_project_usage("a-threejs", Some("/work/a-threejs"), 30.0),
+            make_project_usage("b-other", Some("/work/b-other"), 20.0),
+            make_project_usage("c-threejs", Some("/work/c-threejs"), 10.0),
+        ];
+
+        app.project_search_query = "threejs".to_string();
+        let filtered = app.get_filtered_projects();
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].0, 1);
+        assert_eq!(filtered[0].1.label, "a-threejs");
+        assert_eq!(filtered[1].0, 3);
+        assert_eq!(filtered[1].1.label, "c-threejs");
+    }
+
+    #[test]
+    fn test_projects_search_key_handling_and_non_latin_input() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.data.projects = vec![
+            make_project_usage("alpha", None, 10.0),
+            make_project_usage("beta", None, 5.0),
+        ];
+
+        app.handle_key_event(key(KeyCode::Char('/')));
+        assert!(app.project_search_active);
+
+        // Cyrillic 'й' maps to QWERTY 'q' in normalize_hotkey; must append 'й' and not quit.
+        app.handle_key_event(key(KeyCode::Char('й')));
+        assert_eq!(app.project_search_query, "й");
+        assert!(!app.should_quit);
+
+        app.handle_key_event(key(KeyCode::Backspace));
+        assert_eq!(app.project_search_query, "");
+
+        app.handle_key_event(key(KeyCode::Char('a')));
+        app.handle_key_event(key(KeyCode::Enter));
+        assert!(!app.project_search_active);
+        assert_eq!(app.project_search_query, "a");
+
+        app.selected_index = 1;
+        app.scroll_offset = 1;
+        app.handle_key_event(key(KeyCode::Esc));
+        assert_eq!(app.project_search_query, "");
+        assert_eq!(app.selected_index, 0);
+        assert_eq!(app.scroll_offset, 0);
+    }
+
+    #[test]
+    fn test_projects_search_esc_while_active_clears_and_exits() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+
+        app.handle_key_event(key(KeyCode::Char('/')));
+        app.handle_key_event(key(KeyCode::Char('t')));
+        assert!(app.project_search_active);
+        assert_eq!(app.project_search_query, "t");
+
+        app.handle_key_event(key(KeyCode::Esc));
+        assert!(!app.project_search_active);
+        assert!(app.project_search_query.is_empty());
+    }
+
+    #[test]
+    fn test_projects_search_tab_switch_exits_input_and_preserves_query() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+
+        app.handle_key_event(key(KeyCode::Char('/')));
+        app.handle_key_event(key(KeyCode::Char('t')));
+        app.handle_key_event(key(KeyCode::Tab));
+
+        assert_ne!(app.current_tab, Tab::Projects);
+        assert!(!app.project_search_active);
+        assert_eq!(app.project_search_query, "t");
+    }
+
+    #[test]
+    fn test_projects_search_zero_matches_safe_navigation_and_refresh_clamp() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.sort_field = SortField::Cost;
+        app.sort_direction = SortDirection::Descending;
+        app.data.projects = vec![
+            make_project_usage("threejs-1", None, 30.0),
+            make_project_usage("threejs-2", None, 20.0),
+            make_project_usage("other", None, 10.0),
+        ];
+
+        app.project_search_query = "zzz-nomatch".to_string();
+        assert_eq!(app.get_current_list_len(), 0);
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Up));
+        assert_eq!(app.selected_index, 0);
+
+        app.project_search_query = "threejs".to_string();
+        app.selected_index = 1;
+        app.update_data(UsageData {
+            projects: vec![make_project_usage("threejs-1", None, 30.0)],
+            ..Default::default()
+        });
+
+        assert_eq!(app.project_search_query, "threejs");
+        assert_eq!(app.get_current_list_len(), 1);
+        assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn test_projects_search_ctrl_c_quits_even_while_active() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.handle_key_event(key(KeyCode::Char('/')));
+        assert!(app.project_search_active);
+
+        let quit = app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(quit);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_projects_search_copy_text_uses_filtered_row() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.sort_field = SortField::Cost;
+        app.sort_direction = SortDirection::Descending;
+        app.data.projects = vec![
+            make_project_usage("a-threejs", None, 30.0),
+            make_project_usage("b-other", None, 20.0),
+            make_project_usage("c-threejs", None, 10.0),
+        ];
+        app.project_search_query = "threejs".to_string();
+        app.selected_index = 1;
+
+        assert_eq!(
+            app.selected_copy_text().as_deref(),
+            Some("c-threejs: 150 tokens, $10.0000")
+        );
+    }
+
+    #[test]
+    fn test_projects_search_accepts_altgr_and_removes_full_grapheme() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.handle_key_event(key(KeyCode::Char('/')));
+
+        // Windows AltGr (CONTROL | ALT) should insert characters, while plain CONTROL is ignored.
+        app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.project_search_query, "\\");
+        app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(app.project_search_query, "\\c");
+        assert!(!app.should_quit);
+
+        // Backspace should remove a decomposed grapheme cluster (e + combining acute) as one unit.
+        app.project_search_query = "cafe\u{301}".to_string();
+        app.handle_key_event(key(KeyCode::Backspace));
+        assert_eq!(app.project_search_query, "caf");
     }
 }

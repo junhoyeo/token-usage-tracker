@@ -1003,6 +1003,34 @@ fn render_launchd_spec(exe: &Path, settings: &AutosubmitSettings) -> Result<Sche
     render_launchd_spec_for_home(exe, settings, &home)
 }
 
+// launchd does not read the user's shell profile. Include the Amp executable
+// directory selected at install time (for version managers) and common macOS
+// package locations, but never copy the full interactive PATH into a plist.
+fn launchd_path(home: &Path, amp: Option<&Path>) -> String {
+    let mut path = String::from("/usr/bin:/bin:/usr/sbin:/sbin");
+    let local_bin = home.join(".local/bin");
+    for dir in [
+        amp.and_then(Path::parent),
+        Some(Path::new("/opt/homebrew/bin")),
+        Some(Path::new("/usr/local/bin")),
+        Some(&local_bin),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(dir) = dir
+            .to_str()
+            .filter(|dir| dir.starts_with('/') && !dir.contains([':', '\r', '\n']))
+        {
+            if !path.split(':').any(|part| part == dir) {
+                path.push(':');
+                path.push_str(dir);
+            }
+        }
+    }
+    path
+}
+
 fn render_launchd_spec_for_home(
     exe: &Path,
     settings: &AutosubmitSettings,
@@ -1026,6 +1054,10 @@ fn render_launchd_spec_for_home(
     <string>autosubmit</string>
     <string>run</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>{path}</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>StartInterval</key><integer>{interval}</integer>
   <key>StandardOutPath</key><string>{log}</string>
@@ -1035,6 +1067,10 @@ fn render_launchd_spec_for_home(
 "#,
         job = xml_escape(JOB_ID),
         exe = xml_escape(&exe.to_string_lossy()),
+        path = xml_escape(&launchd_path(
+            home,
+            crate::amp::find_amp_binary().as_deref()
+        )),
         interval = interval_seconds,
         log = xml_escape(&log_path.to_string_lossy())
     );
@@ -1886,11 +1922,29 @@ mod tests {
         assert!(content.contains(&format!("<string>{}</string>", managed.display())));
         assert!(content.contains("<string>autosubmit</string>"));
         assert!(content.contains("<string>run</string>"));
+        assert!(content.contains("<key>EnvironmentVariables</key>"));
+        assert!(content.contains("<key>PATH</key>"));
+        assert!(content.contains("/usr/bin:/bin:/usr/sbin:/sbin"));
+        assert!(content.contains("/opt/homebrew/bin"));
+        assert!(content.contains("/usr/local/bin"));
+        #[cfg(unix)]
+        assert!(content.contains(&format!("{}/.local/bin", temp.path().display())));
         assert!(content.contains("<key>RunAtLoad</key><true/>"));
         assert!(content.contains("<key>StartInterval</key><integer>3600</integer>"));
         assert!(!content.contains("/bin/sh"));
         assert!(!content.contains("launchctl load"));
         assert!(!content.contains("launchctl unload"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn launchd_path_preserves_an_absolute_amp_location_without_copying_the_shell_path() {
+        let home = Path::new("/Users/test");
+        let path = launchd_path(home, Some(Path::new("/Users/test/runtime/bin/amp")));
+        assert!(path
+            .split(':')
+            .any(|part| part == "/Users/test/runtime/bin"));
+        assert!(!launchd_path(home, Some(Path::new("./tools/amp"))).contains("./tools"));
     }
 
     #[test]
