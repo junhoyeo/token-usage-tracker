@@ -8,6 +8,7 @@ on:
       - "packages/frontend/**"
       - "!packages/frontend/**/*.md"
       - "crates/tokscale-core/src/clients.rs"
+      - "scripts/*generate-client-registry.py"
       - ".github/assets/**"
       - ".npmrc"
       - "package.json"
@@ -34,6 +35,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Verify generated client registry
+        run: |
+          python3 scripts/generate-client-registry.py --check
+          python3 scripts/test-generate-client-registry.py
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
