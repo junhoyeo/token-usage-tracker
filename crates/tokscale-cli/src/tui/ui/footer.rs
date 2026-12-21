@@ -159,11 +159,15 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
         .then(|| {
             let filtered = app.get_filtered_projects();
             let count = filtered.len();
-            let (tokens, cost) = filtered
-                .into_iter()
-                .fold((0u64, 0.0f64), |(tokens, cost), (_, project)| {
-                    (tokens.saturating_add(project.tokens.total()), cost + project.cost)
-                });
+            let (tokens, cost) =
+                filtered
+                    .into_iter()
+                    .fold((0u64, 0.0f64), |(tokens, cost), (_, project)| {
+                        (
+                            tokens.saturating_add(project.tokens.total()),
+                            cost + project.cost,
+                        )
+                    });
             (count, tokens, cost)
         });
     let (total_tokens, total_cost) = if let Some(scope) = stats.as_ref() {
@@ -209,7 +213,8 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
 
-    if stats.is_none() && project_scope.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
+    if stats.is_none() && project_scope.is_none() && !is_very_narrow && app.data.undated_tokens > 0
+    {
         let annotation = Span::styled(
             format!(
                 " ({} {})",
@@ -265,12 +270,14 @@ fn current_count_label_with_project_count(
         ),
         Tab::Monthly => format_count(lang, app.data.monthly.len(), MessageKey::CountMonths),
         Tab::Sessions => format_count(lang, app.active_sessions().len(), MessageKey::CountSessions),
-        Tab::Projects if app.is_project_search_filtered() => crate::tui::i18n::format_filtered_count(
-            lang,
-            filtered_projects_count.unwrap_or_else(|| app.get_filtered_projects().len()),
-            app.data.projects.len(),
-            MessageKey::CountProjects,
-        ),
+        Tab::Projects if app.is_project_search_filtered() => {
+            crate::tui::i18n::format_filtered_count(
+                lang,
+                filtered_projects_count.unwrap_or_else(|| app.get_filtered_projects().len()),
+                app.data.projects.len(),
+                MessageKey::CountProjects,
+            )
+        }
         Tab::Projects => format_count(lang, app.data.projects.len(), MessageKey::CountProjects),
         Tab::Stats | Tab::Usage => String::new(),
     }

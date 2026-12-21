@@ -980,16 +980,17 @@ impl App {
         // receive the raw `key.code` and normalize per-field, since some of
         // them (e.g. the picker filter) accept literal text input.
         let code = crate::tui::keymap::normalize_hotkey(key.code);
+        let searching_projects = self.current_tab == Tab::Projects && self.project_search_active;
+        let control_shortcut = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !(searching_projects && key.modifiers.contains(KeyModifiers::ALT));
 
-        if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if code == KeyCode::Char('c') && control_shortcut {
             self.apply_pending_language_change();
             self.should_quit = true;
             return true;
         }
 
-        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L'))
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
+        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L')) && control_shortcut {
             self.needs_redraw = true;
             return false;
         }
@@ -1003,7 +1004,7 @@ impl App {
             return false;
         }
 
-        if self.current_tab == Tab::Projects && self.project_search_active {
+        if searching_projects {
             match key.code {
                 KeyCode::Esc => {
                     self.project_search_active = false;
@@ -1033,10 +1034,7 @@ impl App {
                     let prev = self.prev_visible_tab();
                     self.navigate_to_tab(prev);
                 }
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        || key.modifiers.contains(KeyModifiers::ALT) =>
-                {
+                KeyCode::Char(c) if !control_shortcut => {
                     self.project_search_query.push(c);
                     self.selected_index = 0;
                     self.scroll_offset = 0;
@@ -1268,7 +1266,7 @@ impl App {
                 self.project_search_active = true;
             }
             KeyCode::Esc
-                if self.current_tab == Tab::Projects && !self.project_search_query.is_empty() =>
+                if self.current_tab == Tab::Projects && self.is_project_search_filtered() =>
             {
                 self.clear_project_search();
             }
@@ -7077,9 +7075,10 @@ mod tests {
 
         app.project_search_query = "threejs".to_string();
         app.selected_index = 1;
-        let mut refreshed = UsageData::default();
-        refreshed.projects = vec![make_project_usage("threejs-1", None, 30.0)];
-        app.update_data(refreshed);
+        app.update_data(UsageData {
+            projects: vec![make_project_usage("threejs-1", None, 30.0)],
+            ..Default::default()
+        });
 
         assert_eq!(app.project_search_query, "threejs");
         assert_eq!(app.get_current_list_len(), 1);
@@ -7093,10 +7092,7 @@ mod tests {
         app.handle_key_event(key(KeyCode::Char('/')));
         assert!(app.project_search_active);
 
-        let quit = app.handle_key_event(KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-        ));
+        let quit = app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(quit);
         assert!(app.should_quit);
     }
@@ -7134,6 +7130,12 @@ mod tests {
         ));
         app.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert_eq!(app.project_search_query, "\\");
+        app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(app.project_search_query, "\\c");
+        assert!(!app.should_quit);
 
         // Backspace should remove a decomposed grapheme cluster (e + combining acute) as one unit.
         app.project_search_query = "cafe\u{301}".to_string();

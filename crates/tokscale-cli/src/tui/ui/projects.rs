@@ -533,7 +533,8 @@ fn render_search_bar(
     let fixed_left_width = display_width(prefix) + display_width(cursor);
     let min_gap = usize::from(!right_text.is_empty());
     let query_budget = total_width.saturating_sub(fixed_left_width + right_width + min_gap);
-    let fitted_query = tail_fit_to_width(&app.project_search_query, query_budget, app.glyphs.ellipsis);
+    let fitted_query =
+        tail_fit_to_width(&app.project_search_query, query_budget, app.glyphs.ellipsis);
 
     let left_width = fixed_left_width + display_width(&fitted_query);
     let gap = total_width.saturating_sub(left_width + right_width);
