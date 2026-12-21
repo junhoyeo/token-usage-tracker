@@ -771,27 +771,19 @@ mod tests {
     #[serial]
     fn test_get_credentials_path() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let path = get_credentials_path().unwrap();
         let expected = temp_dir.path().join(".config/tokscale/credentials.json");
 
         assert_eq!(path, expected);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_save_credentials() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let creds = Credentials {
             token: "save_test_token".to_string(),
@@ -817,10 +809,6 @@ mod tests {
         let loaded: Credentials = serde_json::from_str(&content).unwrap();
         assert_eq!(loaded.token, creds.token);
         assert_eq!(loaded.username, creds.username);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
@@ -867,9 +855,7 @@ mod tests {
     #[serial]
     fn test_load_credentials() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let creds = Credentials {
             token: "load_test_token".to_string(),
@@ -886,35 +872,23 @@ mod tests {
         assert_eq!(loaded.username, creds.username);
         assert_eq!(loaded.avatar_url, creds.avatar_url);
         assert_eq!(loaded.created_at, creds.created_at);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_load_credentials_nonexistent() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let loaded = load_credentials();
         assert!(loaded.is_none());
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_clear_credentials() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let creds = Credentials {
             token: "clear_test_token".to_string(),
@@ -930,35 +904,23 @@ mod tests {
         let cleared = clear_credentials().unwrap();
         assert!(cleared);
         assert!(!path.exists());
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_clear_credentials_nonexistent() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let cleared = clear_credentials().unwrap();
         assert!(!cleared);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_ensure_config_dir() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let config_dir = temp_dir.path().join(".config/tokscale");
         assert!(!config_dir.exists());
@@ -974,19 +936,13 @@ mod tests {
             let permissions = metadata.permissions();
             assert_eq!(permissions.mode() & 0o777, 0o700);
         }
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_save_and_load_roundtrip() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let original = Credentials {
             token: "roundtrip_token".to_string(),
@@ -1002,10 +958,6 @@ mod tests {
         assert_eq!(loaded.username, original.username);
         assert_eq!(loaded.avatar_url, original.avatar_url);
         assert_eq!(loaded.created_at, original.created_at);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
