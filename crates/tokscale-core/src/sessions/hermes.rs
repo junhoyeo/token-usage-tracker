@@ -49,6 +49,7 @@ const UNKNOWN_LOG_PROVIDER_KEY: &str = "unknown";
 const LOGGED_DAY_KEY_MARKER: &str = ":__hermes_logged_day_v1__:";
 const RESIDUAL_DAY_KEY_MARKER: &str = ":__hermes_residual_day_v1__:";
 const COST_SOURCE_KEY_MARKER: &str = ":__hermes_cost_source_v1__:";
+const AMBIGUOUS_COST_DAY_KEY_MARKER: &str = ":__hermes_ambiguous_cost_day_v1__:";
 
 /// Marker of a main-loop per-call log line. The usage-unavailable variant
 /// (`in=? out=? usage=unavailable`) carries no figures and is skipped.
@@ -412,7 +413,6 @@ struct DayShare {
     cache_read: i64,
     cache_write: i64,
     reasoning: i64,
-    cost: f64,
 }
 
 impl DayShare {
@@ -519,7 +519,6 @@ fn allocate_row_by_days(
             cache_read: 0,
             cache_write: 0,
             reasoning: 0,
-            cost: 0.0,
         });
         day.timestamp_ms = day.timestamp_ms.min(call.timestamp_ms);
         day.input += call.input;
@@ -563,7 +562,6 @@ fn allocate_row_by_days(
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
-                cost: 0.0,
             });
         start_day.input += residual_input;
         start_day.output += residual_output;
@@ -586,49 +584,7 @@ fn allocate_row_by_days(
         share.reasoning = reasoning;
     }
 
-    // Cost rides the emitted tokens, so a day pays for what it is shown to
-    // have spent; the last day absorbs the float residual. The weights are
-    // i128 for the same reason `split_proportionally` uses it: a cache-heavy
-    // session can hold buckets large enough to overflow an i64 sum.
-    let token_weights: Vec<i128> = shares
-        .values()
-        .map(|share| {
-            share.input.max(0) as i128
-                + share.output.max(0) as i128
-                + share.cache_read.max(0) as i128
-                + share.cache_write.max(0) as i128
-        })
-        .collect();
-    let total_tokens: i128 = token_weights.iter().sum();
-    let row_cost = row.cost.max(0.0);
-    let share_count = shares.len();
-    if total_tokens > 0 {
-        let mut cost_left = row_cost;
-        for (i, share) in shares.values_mut().enumerate() {
-            share.cost = if i + 1 == share_count {
-                cost_left
-            } else {
-                let part = row_cost * (token_weights[i] as f64) / (total_tokens as f64);
-                cost_left -= part;
-                part
-            };
-        }
-    } else if let Some(share) = shares.get_mut(&start_day_key) {
-        // Degenerate row with cost but no tokens to weigh it by: keep the
-        // cost with the start day rather than dropping it.
-        share.cost = row_cost;
-    }
-
-    // Largest-remainder rounding can leave a positive-weight day with every
-    // bucket rounded to zero; emitting it anyway would create an empty date
-    // in daily aggregation. A share that carries nothing is dropped — the
-    // row's totals are unaffected because it held none of them.
-    Some(
-        shares
-            .into_values()
-            .filter(|share| share.tokens().total() > 0 || share.cost != 0.0)
-            .collect(),
-    )
+    Some(shares.into_values().collect())
 }
 
 fn message_split_day_for_marker<'a>(message: &'a UnifiedMessage, marker: &str) -> Option<&'a str> {
@@ -651,6 +607,13 @@ pub fn message_logged_day(message: &UnifiedMessage) -> Option<&str> {
 pub fn message_is_day_split(message: &UnifiedMessage) -> bool {
     message_logged_day(message).is_some()
         || message_split_day_for_marker(message, RESIDUAL_DAY_KEY_MARKER).is_some()
+}
+
+pub(crate) fn message_cost_day_is_ambiguous(message: &UnifiedMessage) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .is_some_and(|key| key.contains(AMBIGUOUS_COST_DAY_KEY_MARKER))
 }
 
 fn message_from_parts(
@@ -708,20 +671,61 @@ struct UsageDay {
     key_suffix: String,
     timestamp_ms: i64,
     remaining: TokenBreakdown,
-    cost: f64,
+    ambiguous_cost: bool,
+}
+
+type TokenBucket = fn(&mut TokenBreakdown) -> &mut i64;
+const COST_BUCKETS: [TokenBucket; 5] = [
+    |tokens| &mut tokens.input,
+    |tokens| &mut tokens.output,
+    |tokens| &mut tokens.cache_read,
+    |tokens| &mut tokens.cache_write,
+    |tokens| &mut tokens.reasoning,
+];
+
+fn mark_ambiguous_cost_days(days: &mut [UsageDay], rows: &[HermesUsageRow]) {
+    if rows.len() < 2 || days.len() < 2 {
+        return;
+    }
+    // Logs only provide inclusive output, not the reasoning sub-bucket.
+    let bucket_presence = |tokens: &TokenBreakdown| {
+        [
+            tokens.input > 0,
+            tokens.output > 0 || tokens.reasoning > 0,
+            tokens.cache_read > 0,
+            tokens.cache_write > 0,
+        ]
+    };
+    let source_buckets: Vec<_> = rows
+        .iter()
+        .map(|row| bucket_presence(&row.tokens()))
+        .collect();
+    for bucket in 0..4 {
+        let multi_source = source_buckets
+            .iter()
+            .filter(|fields| fields[bucket])
+            .take(2)
+            .count()
+            > 1;
+        let multi_day = days
+            .iter()
+            .filter(|day| bucket_presence(&day.remaining)[bucket])
+            .take(2)
+            .count()
+            > 1;
+        if multi_source && multi_day {
+            for day in days.iter_mut() {
+                day.ambiguous_cost |= bucket_presence(&day.remaining)[bucket];
+            }
+        }
+    }
 }
 
 fn take_day_tokens(days: &mut [UsageDay], tokens: &TokenBreakdown) -> Vec<TokenBreakdown> {
-    type Bucket = fn(&mut TokenBreakdown) -> &mut i64;
-    let fields: [(Bucket, i64); 5] = [
-        (|tokens| &mut tokens.input, tokens.input),
-        (|tokens| &mut tokens.output, tokens.output),
-        (|tokens| &mut tokens.cache_read, tokens.cache_read),
-        (|tokens| &mut tokens.cache_write, tokens.cache_write),
-        (|tokens| &mut tokens.reasoning, tokens.reasoning),
-    ];
     let mut parts = vec![TokenBreakdown::default(); days.len()];
-    for (field, count) in fields {
+    let mut tokens = tokens.clone();
+    for field in COST_BUCKETS {
+        let count = *field(&mut tokens);
         if count == 0 {
             continue;
         }
@@ -753,14 +757,12 @@ fn push_group_messages(
     out: &mut Vec<UnifiedMessage>,
 ) {
     let mut total = rows[0].clone();
-    total.cost = total.cost.max(0.0);
     for row in &rows[1..] {
         total.input = total.input.saturating_add(row.input);
         total.output = total.output.saturating_add(row.output);
         total.cache_read = total.cache_read.saturating_add(row.cache_read);
         total.cache_write = total.cache_write.saturating_add(row.cache_write);
         total.reasoning = total.reasoning.saturating_add(row.reasoning);
-        total.cost += row.cost.max(0.0);
     }
     let base_key = escape_hermes_dedup_base_key(base_key);
     let mut days: Vec<UsageDay> = if let Some(shares) =
@@ -778,7 +780,7 @@ fn push_group_messages(
                     key_suffix: format!("{marker}{}", share.day_key),
                     timestamp_ms: share.timestamp_ms,
                     remaining: share.tokens(),
-                    cost: share.cost,
+                    ambiguous_cost: false,
                 }
             })
             .collect()
@@ -787,9 +789,10 @@ fn push_group_messages(
             key_suffix: String::new(),
             timestamp_ms: timestamp_secs_to_ms(total.started_at),
             remaining: total.tokens(),
-            cost: total.cost,
+            ambiguous_cost: false,
         }]
     };
+    mark_ambiguous_cost_days(&mut days, rows);
     let start = out.len();
     for (i, row) in rows.iter().enumerate() {
         let parts: Vec<_> = if i + 1 == rows.len() {
@@ -799,36 +802,54 @@ fn push_group_messages(
         } else {
             take_day_tokens(&mut days, &row.tokens())
         };
-        let positive_cost = row.cost.max(0.0);
-        let portion = if total.cost > 0.0 {
-            positive_cost / total.cost
+        let key = if rows.len() == 1 {
+            base_key.clone()
         } else {
-            0.0
+            let source = match row.cost_source {
+                CostSource::Unknown => "unknown",
+                CostSource::ProviderReported => "reported",
+                CostSource::Estimated => "estimated",
+            };
+            format!("{base_key}{COST_SOURCE_KEY_MARKER}{source}")
         };
+        let positive_cost = row.cost.max(0.0);
+        let total_tokens: i128 = parts.iter().map(|tokens| i128::from(tokens.total())).sum();
+        if total_tokens == 0 && positive_cost > 0.0 {
+            // With no tokens from this source there is no log evidence for
+            // its cost. Keep it on the session's recorded start day.
+            let mut message = message_from_parts(
+                row,
+                key,
+                timestamp_secs_to_ms(total.started_at),
+                TokenBreakdown::default(),
+                positive_cost,
+            );
+            message.message_count = 0;
+            out.push(message);
+            continue;
+        }
+        let mut tokens_left = total_tokens;
         let mut cost_left = positive_cost;
-        for (index, (day, tokens)) in days.iter().zip(parts).enumerate() {
-            let cost = if index + 1 == days.len() {
+        for (day, tokens) in days.iter().zip(parts) {
+            let weight = i128::from(tokens.total());
+            if weight == 0 {
+                continue;
+            }
+            tokens_left -= weight;
+            let cost = if tokens_left == 0 {
                 cost_left
             } else {
-                let cost = (day.cost * portion).clamp(0.0, cost_left);
+                let cost = (positive_cost * (weight as f64 / total_tokens as f64)).min(cost_left);
                 cost_left -= cost;
                 cost
             };
-            if tokens.total() == 0 && cost == 0.0 {
-                continue;
-            }
-            let suffix = &day.key_suffix;
-            let key = if rows.len() == 1 {
-                format!("{base_key}{suffix}")
+            let marker = if day.ambiguous_cost {
+                AMBIGUOUS_COST_DAY_KEY_MARKER
             } else {
-                let source = match row.cost_source {
-                    CostSource::Unknown => "unknown",
-                    CostSource::ProviderReported => "reported",
-                    CostSource::Estimated => "estimated",
-                };
-                format!("{base_key}{COST_SOURCE_KEY_MARKER}{source}{suffix}")
+                ""
             };
-            let mut msg = message_from_parts(row, key, day.timestamp_ms, tokens, cost);
+            let dedup_key = format!("{key}{marker}{}", day.key_suffix);
+            let mut msg = message_from_parts(row, dedup_key, day.timestamp_ms, tokens, cost);
             msg.message_count = 0;
             out.push(msg);
         }
