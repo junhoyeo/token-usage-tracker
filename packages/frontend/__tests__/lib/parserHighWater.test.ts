@@ -250,6 +250,29 @@ describe("Copilot inclusive-output parser transition", () => {
     expect(disjoint.increments["2026-12-04"].tokens).toBe(6_900);
   });
 
+  it("recounts a pending v2 device with a scalar legacy model without changing its price", () => {
+    const pending = planParserHighWaterSubmission({
+      client: "copilot", incomingVersion: 2, fullHistory: false,
+      existingLegacyDays: oldDays, incomingDays: {},
+    }).nextState!;
+    const durable = foldIncomingClientContributions(
+      bucketContribution(date, previous, cost, 2, modelId).clients
+    ).copilot;
+    const scalar = { ...durable, models: {}, modelId };
+    const plan = upgrade({ state: pending, existingLegacyDays: { [date]: scalar } });
+    expect(plan.recountDays).toEqual([date]);
+    expect(plan.nextState?.aggregate.tokens).toBe(52_647);
+    const { cell, removed } = applyCopilotOutputRecountToCell(scalar, proof[date]);
+    expect(removed).toEqual({ tokens: 453, cost: 0, messages: 0 });
+    expect(cell).toEqual({ ...scalar, tokens: 52_647, output: 349 });
+    expect(upgrade({ state: pending, existingLegacyDays: {
+      [date]: { ...scalar, modelId: "other-model" },
+    } }).mode).toBe("freeze");
+    expect(upgrade({ state: pending, existingLegacyDays: {
+      [date]: { ...scalar, cost: 0.00288 },
+    } }).mode).toBe("freeze");
+  });
+
   it("keeps old credit on mismatched, differently priced, absent, or inadmissible proof", () => {
     const options = [
       { recountProof: undefined },

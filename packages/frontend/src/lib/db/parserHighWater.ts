@@ -686,6 +686,11 @@ export function partitionRecountProof(
   return { accepted, rejected };
 }
 
+/** A legacy scalar is attributable only when it names its entire model. */
+function copilotScalarModelId(day: ClientBreakdownData): string | undefined {
+  return Object.keys(day.models ?? {}).length === 0 ? day.modelId : undefined;
+}
+
 /**
  * Copilot corrects only fully priced days at the v2-to-v3 transition. The
  * old side must match the durable day and, when v2 established them, the
@@ -717,11 +722,16 @@ function copilotRecountMatchesDay(
   if (!removesOverlap || !durableDay || !applyCopilotOutputRecountToCell(durableDay, proofDay).changed) {
     return false;
   }
-  // With a pending baseline, no v2 observation can corroborate the charge.
-  // Compare the unrounded durable prices before modelsForHighWater rounds them.
+  // A pending v2 baseline never wrote ledger increments. Compare the raw
+  // durable client price, not the rounded day column or high-water price:
+  // there is no v2 observation to distinguish different raw charges that
+  // round to the same amount.
   if (previousDays.length === 0) {
+    const scalarModelId = copilotScalarModelId(durableDay);
     for (const [modelId, { previous }] of entries) {
-      const charge = ownValue(durableDay.models, modelId)?.cost;
+      const charge = scalarModelId === modelId
+        ? durableDay.cost
+        : ownValue(durableDay.models, modelId)?.cost;
       if (charge === undefined || !Number.isFinite(charge) ||
           Math.abs(charge - previous.cost) > Number.EPSILON * Math.max(1, previous.cost)) {
         return false;
@@ -780,7 +790,9 @@ export function applyCopilotOutputRecountToCell(
     recounted: [],
   };
   const models = createSafeRecord<ModelBreakdownData>();
+  const scalarModelId = copilotScalarModelId(stored);
   const storedModels = Object.entries(stored.models ?? {});
+  if (scalarModelId) storedModels.push([scalarModelId, stored]);
   if (storedModels.length !== Object.keys(proofDay).length) return unchanged;
   let removed = 0;
   const recounted: string[] = [];
@@ -791,16 +803,23 @@ export function applyCopilotOutputRecountToCell(
     if (overlap < 0 || overlap > model.tokens) return unchanged;
     if (overlap > 0) recounted.push(modelId);
     removed += overlap;
-    models[modelId] = {
-      ...model,
-      output: model.output - overlap,
-      tokens: model.tokens - overlap,
-    };
+    if (!scalarModelId) {
+      models[modelId] = {
+        ...model,
+        output: model.output - overlap,
+        tokens: model.tokens - overlap,
+      };
+    }
   }
   if (removed <= 0 || removed > stored.output || removed > stored.tokens) return unchanged;
   return {
     ...unchanged,
-    cell: { ...stored, models, output: stored.output - removed, tokens: stored.tokens - removed },
+    cell: {
+      ...stored,
+      ...(scalarModelId ? {} : { models }),
+      output: stored.output - removed,
+      tokens: stored.tokens - removed,
+    },
     removed: { tokens: removed, cost: 0, messages: 0 },
     changed: true,
     recounted,
