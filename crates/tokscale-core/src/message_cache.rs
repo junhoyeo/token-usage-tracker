@@ -8749,7 +8749,7 @@ mod tests {
             }
             let cache = SourceMessageCache::load();
             let rebuilt = cache.get(current, &source).unwrap();
-            assert_eq!(rebuilt.parser_version, 5);
+            assert_eq!(rebuilt.parser_version, current.parser_version);
             assert_eq!(rebuilt.messages[0].dedup_key, parsed[0].dedup_key);
         }
     }
