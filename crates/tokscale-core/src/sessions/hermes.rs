@@ -665,6 +665,10 @@ fn escape_hermes_dedup_base_key(key: &str) -> String {
             COST_SOURCE_KEY_MARKER,
             ":__hermes_escaped_cost_source_v1__:",
         )
+        .replace(
+            AMBIGUOUS_COST_DAY_KEY_MARKER,
+            ":__hermes_escaped_ambiguous_cost_day_v1__:",
+        )
 }
 
 struct UsageDay {

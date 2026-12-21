@@ -14578,7 +14578,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
         let conn = create_hermes_sqlite_db(&db);
-        let session = "cross-day-cost";
+        // A user-supplied ID containing the marker must not mark a clear day uncertain.
+        let session = "cross-day-cost:__hermes_ambiguous_cost_day_v1__:custom-id";
         let model = "audit-hermes-unknown-model";
         insert_hermes_session(&conn, session, model, 2, 0, 100, 2.0);
         conn.execute(
