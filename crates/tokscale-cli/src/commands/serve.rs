@@ -1,0 +1,775 @@
+//! `tokscale serve`: share the local graph report with a paired device.
+//!
+//! The server is read-only and answers three `GET` routes. `/v1/graph` returns
+//! the same JSON as `tokscale graph`, so a paired device never needs a second
+//! accounting path. See `docs/serve.md` for the wire contract.
+//!
+//! The access token is unrelated to the `tt_` account token: that one can
+//! submit and delete usage, which a device that only displays it must not hold.
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use futures::StreamExt;
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame};
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+
+pub const DEFAULT_BIND: &str = "127.0.0.1:17425";
+pub const DEFAULT_INTERVAL_SECS: u64 = 30;
+/// Every check rescans the session sources, so a shorter interval mostly costs
+/// CPU on the machine that is doing the work being measured.
+pub const MIN_INTERVAL_SECS: u64 = 5;
+pub const MAX_INTERVAL_SECS: u64 = 3600;
+
+const SCHEMA_VERSION: u32 = 1;
+const TOKEN_FILE: &str = "serve-token.json";
+const MAX_CONNECTIONS: usize = 32;
+const MAX_STREAMS: usize = 8;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE: Duration = Duration::from_secs(20);
+
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+/// One finished report. `revision` identifies the usage it contains and must
+/// stay the same when only the generation time differs.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub revision: String,
+    pub body: Vec<u8>,
+}
+
+pub struct ServeOptions {
+    pub bind: Vec<SocketAddr>,
+    pub interval: Duration,
+    pub qr: bool,
+    pub reset_token: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    revision: String,
+    checked_at: String,
+    /// The last check failed, so `revision` is older than `checked_at`.
+    stale: bool,
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    status: Status,
+    body: Bytes,
+    checked: Instant,
+}
+
+type Build = dyn Fn() -> Result<Report> + Send + Sync;
+
+struct Server {
+    build: Arc<Build>,
+    interval: Duration,
+    token: String,
+    latest: watch::Sender<Option<Snapshot>>,
+    refreshing: Mutex<()>,
+    streams: Arc<Semaphore>,
+}
+
+impl Server {
+    fn new(
+        build: impl Fn() -> Result<Report> + Send + Sync + 'static,
+        interval: Duration,
+        token: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            build: Arc::new(build),
+            interval,
+            token,
+            latest: watch::Sender::new(None),
+            refreshing: Mutex::new(()),
+            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+        })
+    }
+
+    /// Return the newest snapshot, scanning first when it is older than the
+    /// interval. Concurrent callers wait for one scan instead of starting more.
+    async fn current(&self) -> Option<Snapshot> {
+        let _scan = self.refreshing.lock().await;
+        let previous = self.latest.borrow().clone();
+        if previous
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.checked.elapsed() < self.interval)
+        {
+            return previous;
+        }
+
+        let build = Arc::clone(&self.build);
+        let built = tokio::task::spawn_blocking(move || build())
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|report| report);
+        let checked_at = chrono::Utc::now().to_rfc3339();
+        let snapshot = match (built, previous) {
+            (Ok(report), _) => Snapshot {
+                status: Status {
+                    revision: report.revision,
+                    checked_at,
+                    stale: false,
+                },
+                body: report.body.into(),
+                checked: Instant::now(),
+            },
+            (Err(error), Some(mut previous)) => {
+                eprintln!("  Usage scan failed; sharing the last result: {error}");
+                previous.status.checked_at = checked_at;
+                previous.status.stale = true;
+                previous.checked = Instant::now();
+                previous
+            }
+            (Err(error), None) => {
+                eprintln!("  Usage scan failed: {error}");
+                return None;
+            }
+        };
+        self.latest.send_replace(Some(snapshot.clone()));
+        Some(snapshot)
+    }
+
+    /// Rescan on the interval, but only while a device is listening.
+    async fn keep_fresh(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(self.interval).await;
+            if self.latest.receiver_count() > 0 {
+                self.current().await;
+            }
+        }
+    }
+
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all(header::AUTHORIZATION).iter();
+        let (Some(value), None) = (values.next(), values.next()) else {
+            return false;
+        };
+        value
+            .to_str()
+            .ok()
+            .and_then(|value| value.split_once(' '))
+            .is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("bearer")
+                    && bool::from(token.as_bytes().ct_eq(self.token.as_bytes()))
+            })
+    }
+
+    async fn respond<B>(self: Arc<Self>, request: Request<B>) -> Response<Body> {
+        let path = request.uri().path();
+        if !matches!(path, "/v1/health" | "/v1/graph" | "/v1/events") {
+            return error(StatusCode::NOT_FOUND, "not_found");
+        }
+        if request.method() != Method::GET {
+            let mut response = error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET"));
+            return response;
+        }
+        if path == "/v1/health" {
+            return json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "name": "tokscale",
+                    "schemaVersion": SCHEMA_VERSION,
+                    "version": env!("CARGO_PKG_VERSION"),
+                }),
+            );
+        }
+        if !self.authorized(request.headers()) {
+            let mut response = error(StatusCode::UNAUTHORIZED, "unauthorized");
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            return response;
+        }
+        if path == "/v1/graph" {
+            self.graph(request.headers()).await
+        } else {
+            self.events().await
+        }
+    }
+
+    async fn graph(&self, headers: &HeaderMap) -> Response<Body> {
+        let Some(snapshot) = self.current().await else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
+        };
+        let etag = format!("\"{}\"", snapshot.status.revision);
+        let unchanged = headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|value| value.as_bytes() == etag.as_bytes());
+        let mut response = if unchanged {
+            reply(StatusCode::NOT_MODIFIED, Bytes::new())
+        } else {
+            reply(StatusCode::OK, snapshot.body)
+        };
+        if let Ok(etag) = HeaderValue::from_str(&etag) {
+            response.headers_mut().insert(header::ETAG, etag);
+        }
+        response
+    }
+
+    async fn events(self: Arc<Self>) -> Response<Body> {
+        let Ok(permit) = Arc::clone(&self.streams).try_acquire_owned() else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "too_many_streams");
+        };
+        if self.current().await.is_none() {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
+        }
+        let mut receiver = self.latest.subscribe();
+        // Deliver the current status first instead of waiting for a change.
+        receiver.mark_changed();
+        let mut response = Response::new(event_stream(receiver, permit));
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
+}
+
+fn event_stream(receiver: watch::Receiver<Option<Snapshot>>, permit: OwnedSemaphorePermit) -> Body {
+    let events = futures::stream::unfold((receiver, permit), |(mut receiver, permit)| async move {
+        let text = match tokio::time::timeout(KEEP_ALIVE, receiver.changed()).await {
+            Err(_) => ": keep-alive\n\n".to_owned(),
+            Ok(Err(_)) => return None,
+            Ok(Ok(())) => {
+                let status = receiver.borrow_and_update().as_ref()?.status.clone();
+                let data = serde_json::to_string(&status).ok()?;
+                format!("event: status\ndata: {data}\n\n")
+            }
+        };
+        Some((Frame::data(Bytes::from(text)), (receiver, permit)))
+    });
+    StreamBody::new(events.map(Ok::<_, Infallible>)).boxed_unsync()
+}
+
+fn reply(status: StatusCode, body: Bytes) -> Response<Body> {
+    let mut response = Response::new(Full::new(body).boxed_unsync());
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn json(status: StatusCode, value: &serde_json::Value) -> Response<Body> {
+    reply(status, value.to_string().into())
+}
+
+fn error(status: StatusCode, code: &str) -> Response<Body> {
+    json(status, &serde_json::json!({ "error": code }))
+}
+
+/// Usage is served over plain HTTP, so only accept addresses that stay on this
+/// machine, a private network, or a tailnet. `0.0.0.0` would also expose the
+/// port on whatever network the machine joins next.
+fn is_private_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback() || ip.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+pub fn parse_bind(value: &str) -> Result<SocketAddr, String> {
+    let address: SocketAddr = value
+        .parse()
+        .map_err(|_| "expected an IP address and port, such as 127.0.0.1:17425".to_owned())?;
+    if !is_private_address(address.ip()) {
+        return Err("use a loopback, private network, or Tailscale address".to_owned());
+    }
+    Ok(address)
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredToken {
+    token: String,
+}
+
+fn token_path() -> PathBuf {
+    crate::paths::get_config_dir().join(TOKEN_FILE)
+}
+
+fn load_or_create_token(path: &Path, reset: bool) -> Result<String> {
+    if !reset {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let stored: StoredToken = serde_json::from_slice(&bytes)
+                    .ok()
+                    .filter(|stored: &StoredToken| {
+                        stored.token.len() >= 32
+                            && stored.token.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                    .with_context(|| {
+                        format!(
+                            "{} is not a valid serve token. Pass --reset-token to replace it",
+                            path.display()
+                        )
+                    })?;
+                return Ok(stored.token);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to read {}", path.display()))
+            }
+        }
+    }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let stored = serde_json::to_vec_pretty(&StoredToken {
+        token: token.clone(),
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::commands::usage::helpers::atomic_write_secret(path, &stored)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(token)
+}
+
+fn pairing_payload(addresses: &[SocketAddr], token: &str) -> String {
+    let urls: Vec<_> = addresses
+        .iter()
+        .map(|address| format!("http://{address}"))
+        .collect();
+    serde_json::json!({
+        "type": "tokscale-serve",
+        "schemaVersion": SCHEMA_VERSION,
+        "urls": urls,
+        "token": token,
+    })
+    .to_string()
+}
+
+fn print_pairing(addresses: &[SocketAddr], token: &str, qr: bool) -> Result<()> {
+    use colored::Colorize;
+    use qrcode::render::unicode::Dense1x2;
+
+    println!("\n  {}\n", "Tokscale - Serve".cyan());
+    for address in addresses {
+        println!("  Sharing usage at {}", format!("http://{address}").bold());
+    }
+    println!(
+        "  {}",
+        format!("Access token: {}", token_path().display()).bright_black()
+    );
+    if addresses.iter().all(|address| address.ip().is_loopback()) {
+        println!(
+            "  {}",
+            "Only this computer can connect. To pair a phone, pass --bind with this computer's Tailscale or private network address."
+                .bright_black()
+        );
+    }
+    if qr {
+        let code = qrcode::QrCode::new(pairing_payload(addresses, token))
+            .context("Failed to generate QR code")?;
+        let image = code
+            .render::<Dense1x2>()
+            .dark_color(Dense1x2::Light)
+            .light_color(Dense1x2::Dark)
+            .quiet_zone(true)
+            .build();
+        println!(
+            "\n  {}\n",
+            "Anyone who scans this code can read your usage until you pass --reset-token.".yellow()
+        );
+        for line in image.lines() {
+            println!("  {line}");
+        }
+    }
+    println!("\n  {}\n", "Press Ctrl+C to stop.".bright_black());
+    Ok(())
+}
+
+async fn accept(listener: TcpListener, server: Arc<Server>, connections: Arc<Semaphore>) {
+    loop {
+        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
+            return;
+        };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                // Running out of file descriptors clears up on its own; a tight
+                // loop would only make it worse.
+                eprintln!("  Could not accept a connection: {error}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let service = hyper::service::service_fn(move |request| {
+                let server = Arc::clone(&server);
+                async move { Ok::<_, Infallible>(server.respond(request).await) }
+            });
+            // A device leaving mid-response is routine, not a server error.
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+pub fn run(
+    options: ServeOptions,
+    build: impl Fn() -> Result<Report> + Send + Sync + 'static,
+) -> Result<()> {
+    let token = load_or_create_token(&token_path(), options.reset_token)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let mut listeners = Vec::with_capacity(options.bind.len());
+        for address in &options.bind {
+            listeners.push(
+                TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("Failed to listen on {address}"))?,
+            );
+        }
+        let addresses = listeners
+            .iter()
+            .map(TcpListener::local_addr)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        print_pairing(&addresses, &token, options.qr)?;
+        let server = Server::new(build, options.interval, token);
+        tokio::spawn(Arc::clone(&server).keep_fresh());
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        futures::future::join_all(
+            listeners
+                .into_iter()
+                .map(|listener| accept(listener, Arc::clone(&server), Arc::clone(&connections))),
+        )
+        .await;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn report(revision: &str) -> Report {
+        Report {
+            revision: revision.to_owned(),
+            body: format!(r#"{{"revision":"{revision}"}}"#).into_bytes(),
+        }
+    }
+
+    fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request<()> {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.body(()).unwrap()
+    }
+
+    fn bearer() -> (&'static str, &'static str) {
+        ("authorization", "Bearer 0123456789abcdef0123456789abcdef")
+    }
+
+    async fn text(response: Response<Body>) -> String {
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    async fn next_status(body: &mut Body) -> serde_json::Value {
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let text = std::str::from_utf8(&frame).unwrap();
+        let data = text.strip_prefix("event: status\ndata: ").unwrap();
+        serde_json::from_str(data).unwrap()
+    }
+
+    #[test]
+    fn bind_accepts_only_private_addresses() {
+        for address in [
+            "127.0.0.1:1",
+            "10.0.0.2:1",
+            "172.16.4.1:1",
+            "192.168.1.9:1",
+            "100.64.0.1:1",
+            "100.127.255.254:1",
+            "[::1]:1",
+            "[fd7a:115c:a1e0::1]:1",
+        ] {
+            assert!(parse_bind(address).is_ok(), "{address}");
+        }
+        for address in [
+            "0.0.0.0:1",
+            "8.8.8.8:1",
+            "100.63.0.1:1",
+            "100.128.0.1:1",
+            "172.32.0.1:1",
+            "[::]:1",
+            "[2001:db8::1]:1",
+            "localhost:1",
+            "127.0.0.1",
+        ] {
+            assert!(parse_bind(address).is_err(), "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_requires_the_exact_token() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&scans);
+        let server = Server::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(report("a"))
+            },
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        let wrong = ("authorization", "Bearer 0123456789abcdef0123456789abcdeg");
+        let basic = ("authorization", "Basic 0123456789abcdef0123456789abcdef");
+        for path in ["/v1/graph", "/v1/events"] {
+            for headers in [&[][..], &[wrong], &[basic], &[bearer(), bearer()]] {
+                let response = Arc::clone(&server)
+                    .respond(request("GET", path, headers))
+                    .await;
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(text(response).await, r#"{"error":"unauthorized"}"#);
+            }
+        }
+        assert_eq!(scans.load(Ordering::SeqCst), 0);
+
+        let response = server
+            .respond(request("GET", "/v1/graph", &[bearer()]))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(text(response).await, r#"{"revision":"a"}"#);
+    }
+
+    #[tokio::test]
+    async fn health_is_public_and_every_route_is_read_only() {
+        let server = Server::new(
+            || panic!("health must not scan"),
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        let health = Arc::clone(&server)
+            .respond(request("GET", "/v1/health", &[]))
+            .await;
+        let health: serde_json::Value = serde_json::from_str(&text(health).await).unwrap();
+        assert_eq!(health["name"], "tokscale");
+        assert_eq!(health["schemaVersion"], SCHEMA_VERSION);
+
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            for path in ["/v1/health", "/v1/graph", "/v1/events"] {
+                let response = Arc::clone(&server)
+                    .respond(request(method, path, &[bearer()]))
+                    .await;
+                assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            }
+        }
+        let missing = server
+            .respond(request("GET", "/v1/sessions", &[bearer()]))
+            .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn unchanged_usage_is_not_sent_again() {
+        let server = Server::new(
+            || Ok(report("a")),
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        let first = Arc::clone(&server)
+            .respond(request("GET", "/v1/graph", &[bearer()]))
+            .await;
+        let etag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let again = server
+            .respond(request(
+                "GET",
+                "/v1/graph",
+                &[bearer(), ("if-none-match", &etag)],
+            ))
+            .await;
+        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(text(again).await, "");
+    }
+
+    #[tokio::test]
+    async fn simultaneous_requests_share_one_scan() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&scans);
+        let server = Server::new(
+            move || {
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(report(&counter.fetch_add(1, Ordering::SeqCst).to_string()))
+            },
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        let (first, second) = tokio::join!(server.current(), server.current());
+        assert_eq!(first.unwrap().status.revision, "0");
+        assert_eq!(second.unwrap().status.revision, "0");
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_scan_keeps_the_last_usage_and_marks_it_stale() {
+        let scans = AtomicUsize::new(0);
+        let server = Server::new(
+            move || match scans.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(report("a")),
+                1 => anyhow::bail!("unreadable"),
+                2 => panic!("parser bug"),
+                _ => Ok(report("b")),
+            },
+            Duration::ZERO,
+            TOKEN.to_owned(),
+        );
+        assert!(!server.current().await.unwrap().status.stale);
+        for _ in 0..2 {
+            let kept = server.current().await.unwrap();
+            assert!(kept.status.stale);
+            assert_eq!(kept.status.revision, "a");
+        }
+        let recovered = server.current().await.unwrap();
+        assert!(!recovered.status.stale);
+        assert_eq!(recovered.status.revision, "b");
+    }
+
+    #[tokio::test]
+    async fn a_first_scan_failure_is_not_reported_as_empty_usage() {
+        let server = Server::new(
+            || anyhow::bail!("unreadable"),
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        for path in ["/v1/graph", "/v1/events"] {
+            let response = Arc::clone(&server)
+                .respond(request("GET", path, &[bearer()]))
+                .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn events_report_each_check_and_stop_scanning_when_nobody_listens() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&scans);
+        let server = Server::new(
+            move || Ok(report(&counter.fetch_add(1, Ordering::SeqCst).to_string())),
+            Duration::from_millis(20),
+            TOKEN.to_owned(),
+        );
+        let worker = tokio::spawn(Arc::clone(&server).keep_fresh());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(scans.load(Ordering::SeqCst), 0);
+
+        let response = Arc::clone(&server)
+            .respond(request("GET", "/v1/events", &[bearer()]))
+            .await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let mut body = response.into_body();
+        let first = next_status(&mut body).await;
+        assert_eq!(first["revision"], "0");
+        assert_eq!(first["stale"], false);
+        assert_ne!(next_status(&mut body).await["revision"], "0");
+
+        drop(body);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let settled = scans.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(scans.load(Ordering::SeqCst), settled);
+        assert_eq!(server.streams.available_permits(), MAX_STREAMS);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn event_streams_are_limited() {
+        let server = Server::new(
+            || Ok(report("a")),
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        let mut open = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            open.push(
+                Arc::clone(&server)
+                    .respond(request("GET", "/v1/events", &[bearer()]))
+                    .await,
+            );
+        }
+        let refused = Arc::clone(&server)
+            .respond(request("GET", "/v1/events", &[bearer()]))
+            .await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        open.pop();
+        let accepted = server
+            .respond(request("GET", "/v1/events", &[bearer()]))
+            .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn token_is_reused_until_reset_and_never_silently_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join(TOKEN_FILE);
+        let first = load_or_create_token(&path, false).unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(load_or_create_token(&path, false).unwrap(), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        std::fs::write(&path, "{}").unwrap();
+        assert!(load_or_create_token(&path, false).is_err());
+        let replaced = load_or_create_token(&path, true).unwrap();
+        assert_ne!(replaced, first);
+        assert_eq!(load_or_create_token(&path, false).unwrap(), replaced);
+    }
+
+    #[test]
+    fn pairing_code_carries_every_address_and_the_serve_token() {
+        let addresses = ["100.64.0.1:17425", "192.168.1.9:17425"].map(|a| a.parse().unwrap());
+        let payload = pairing_payload(&addresses, TOKEN);
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["type"], "tokscale-serve");
+        assert_eq!(
+            payload["urls"],
+            serde_json::json!(["http://100.64.0.1:17425", "http://192.168.1.9:17425"])
+        );
+        assert_eq!(payload["token"], TOKEN);
+    }
+}

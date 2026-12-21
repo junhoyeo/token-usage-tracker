@@ -278,6 +278,32 @@ enum Commands {
         #[arg(long, help = "Disable spinner")]
         no_spinner: bool,
     },
+    #[command(about = "Share the graph report with a paired device on a private network")]
+    Serve {
+        #[arg(
+            long,
+            value_name = "IP:PORT",
+            default_value = commands::serve::DEFAULT_BIND,
+            value_parser = commands::serve::parse_bind,
+            help = "Loopback, private network, or Tailscale address to listen on. Repeat to add another"
+        )]
+        bind: Vec<std::net::SocketAddr>,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = commands::serve::DEFAULT_INTERVAL_SECS,
+            value_parser = clap::value_parser!(u64)
+                .range(commands::serve::MIN_INTERVAL_SECS..=commands::serve::MAX_INTERVAL_SECS),
+            help = "Seconds between usage checks while a device is connected"
+        )]
+        interval: u64,
+        #[command(flatten)]
+        clients: ClientFlags,
+        #[arg(long, help = "Display the address and access token as a QR code")]
+        qr: bool,
+        #[arg(long, help = "Replace the access token and unpair existing devices")]
+        reset_token: bool,
+    },
     #[command(
         about = "Import historical usage from an aggregate export (clawdboard, ccusage) into tokscale JSON"
     )]
@@ -825,6 +851,7 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     match command {
         None | Some(Commands::Models { .. } | Commands::Monthly { .. }
             | Commands::Hourly { .. } | Commands::Clients { .. } | Commands::Graph { .. }
+            | Commands::Serve { .. }
             | Commands::Tui { .. } | Commands::TimeMetrics { .. } | Commands::Sessions { .. }
             | Commands::WarmTuiCache
             | Commands::Wrapped { .. } | Commands::Config { .. }) => Ok(()),
@@ -1063,6 +1090,25 @@ fn main() -> Result<()> {
                 &date,
                 benchmark,
                 no_spinner,
+            )
+        }
+        Some(Commands::Serve {
+            bind,
+            interval,
+            clients,
+            qr,
+            reset_token,
+        }) => {
+            let clients = build_client_filter(clients, &cli.home);
+            run_serve_command(
+                commands::serve::ServeOptions {
+                    bind,
+                    interval: std::time::Duration::from_secs(interval),
+                    qr,
+                    reset_token,
+                },
+                cli.home.clone(),
+                clients,
             )
         }
         Some(Commands::Import {
@@ -6872,6 +6918,45 @@ fn run_graph_command(
     Ok(())
 }
 
+fn run_serve_command(
+    options: commands::serve::ServeOptions,
+    home_dir: Option<String>,
+    clients: Option<Vec<String>>,
+) -> Result<()> {
+    commands::serve::run(options, move || {
+        let context = LocalReportContext::new(
+            home_dir.clone(),
+            clients.clone(),
+            &DateRangeFlags::default(),
+            None,
+        );
+        let graph = tokio::runtime::Runtime::new()?
+            .block_on(context.report().graph())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        serve_report(to_ts_token_contribution_data(&graph, None, None))
+    })
+}
+
+/// Hash the report without its generation time, and with each day's rows in a
+/// fixed order, so an unchanged rescan keeps its revision and paired devices do
+/// not download it again. The aggregator collects those rows from a `HashMap`.
+fn serve_report(mut data: TsTokenContributionData) -> Result<commands::serve::Report> {
+    use sha2::{Digest, Sha256};
+
+    for day in &mut data.contributions {
+        day.clients.sort_by(|a, b| {
+            (&a.client, &a.model_id, &a.provider_id).cmp(&(&b.client, &b.model_id, &b.provider_id))
+        });
+    }
+    let generated_at = std::mem::take(&mut data.meta.generated_at);
+    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&data)?));
+    data.meta.generated_at = generated_at;
+    Ok(commands::serve::Report {
+        revision,
+        body: serde_json::to_vec(&data)?,
+    })
+}
+
 /// Import an aggregate export (clawdboard, or ccusage's own `daily --json`)
 /// and emit it as standard tokscale JSON — the same shape `tokscale graph`
 /// produces.
@@ -9762,6 +9847,37 @@ mod tests {
             recount_proofs: std::collections::BTreeMap::new(),
             source_reads: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn serve_revision_ignores_row_order_and_generation_time() {
+        let mut day = daily_contribution("2026-03-23", 100, 1.0, "claude", "claude-opus-5-5");
+        let mut other = day.clients[0].clone();
+        other.client = "codex".to_string();
+        day.clients.push(other);
+        let first = graph_result_with_contributions(vec![day.clone()]);
+
+        day.clients.reverse();
+        let mut reordered = graph_result_with_contributions(vec![day.clone()]);
+        reordered.meta.generated_at = "2026-03-24T00:01:00Z".to_string();
+
+        day.totals.tokens += 1;
+        let changed = graph_result_with_contributions(vec![day]);
+
+        let revision = |graph: &GraphResultV2| {
+            serve_report(to_ts_token_contribution_data(graph, None, None))
+                .unwrap()
+                .revision
+        };
+        assert_eq!(revision(&first), revision(&reordered));
+        assert_ne!(revision(&first), revision(&changed));
+
+        let body = serve_report(to_ts_token_contribution_data(&reordered, None, None))
+            .unwrap()
+            .body;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["meta"]["generatedAt"], "2026-03-24T00:01:00Z");
+        assert_eq!(body["contributions"][0]["clients"][0]["client"], "claude");
     }
 
     // Tests below call `build_client_filter_with_defaults` directly with

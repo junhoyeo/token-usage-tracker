@@ -158,6 +158,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Pricing Lookup](#pricing-lookup)
   - [Social](#social)
   - [Autosubmit](#autosubmit)
+  - [Serve](#serve)
   - [Cursor IDE Commands](#cursor-ide-commands)
   - [Antigravity Commands](#antigravity-commands)
   - [Trae Commands](#trae-commands)
@@ -681,6 +682,17 @@ Devin Cloud and Factory Cloud are excluded from default submissions. A Devin ser
 For Amp, `submit` and autosubmit allow up to 60 seconds for a refresh. Interactive reports use a 10-second budget. If a refresh is interrupted, the last complete snapshot stays available and the next submit retries unfinished threads. A first sync still needs to finish before Amp can advance your profile. To finish a large backlog manually, run `tokscale amp sync --timeout 600`, then `tokscale submit`.
 
 On macOS, enable autosubmit from a shell that can run `amp`. The LaunchAgent includes that executable’s directory, the standard Homebrew directories, and `~/.local/bin` in its search path. If you move Amp or change Node versions, rerun `tokscale autosubmit enable` with your existing options.
+
+### Serve
+
+Share your usage with a phone or another device you pair, directly from your computer. Nothing is uploaded, and no Tokscale account is needed.
+
+```bash
+# Pair over Tailscale and show a QR code. Use this computer's own address.
+tokscale serve --bind 100.64.0.1:17425 --qr
+```
+
+The server is read-only, needs its own access token, and accepts only loopback, private network, and Tailscale addresses. See [Serve](docs/serve.md) for options, HTTPS, and the routes a client can use.
 
 ### Cursor IDE Commands
 

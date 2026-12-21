@@ -27,7 +27,7 @@ tokscale-core = { workspace = true }
 clap = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["io-util", "net", "process"] }
 anyhow = { workspace = true }
 comfy-table = { workspace = true }
 colored = { workspace = true }
@@ -44,6 +44,11 @@ dirs = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true }
 fs2 = { workspace = true }
+# `tokscale serve`. reqwest already links these; the server feature adds only `httpdate`.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+subtle = "2.6"
 # Bounded-concurrency fan-out for the one-POST-per-day Factory subscription fetch.
 futures = { workspace = true }
 # Only the codecs `wrapped` actually touches: it saves PNG and decodes the
