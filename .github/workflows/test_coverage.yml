@@ -51,6 +51,11 @@ jobs:
       - name: Exercise real TUI startup and blocked Keychain navigation
         run: cargo test --locked -p tokscale-cli --test tui_startup -- --nocapture
 
+      - name: Exercise concurrent mixed-source offline scans
+        run: |
+          cargo build --locked -p tokscale-cli
+          python3 -I crates/tokscale-cli/tests/helpers/concurrent_scan_probe.py --binary target/debug/tokscale
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

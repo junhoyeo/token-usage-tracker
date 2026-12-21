@@ -307,9 +307,9 @@ tokscale models --json > report.json   # 保存到文件
 - **键盘导航**：
   - `←/→/Tab/BackTab`：切换视图
   - `↑/↓` 或 `Home/End`：导航列表
-  - `Enter`：打开每日详情（Daily 标签）/ 含 ms/1K 与 Cost/1M 的每日趋势（Models 标签）/ 选择图表单元格（Stats 标签）
+  - `Enter`：展开或收起每日、每小时明细（Daily 和 Hourly 标签）/ 含 ms/1K 与 Cost/1M 的每日趋势（Models 标签）/ 选择图表单元格（Stats 标签）
   - `Esc` 或 `Backspace`：关闭对话框 / 退出详情视图
-  - `c/d/t`：按成本/日期/Token 排序
+  - `c/d/t`：按成本/日期/Token 排序，各标签页分别记住排序字段和方向
   - `j`：跳转到今天
   - `s`：打开来源选择对话框
   - `g`：打开分组方式选择对话框（模型、客户端+模型、客户端+提供商+模型、工作区+模型、会话+模型、客户端+会话+模型）
@@ -912,7 +912,7 @@ tokscale usage --light
 
 | 提供商 | 认证方式 | 指标 | 设置 |
 |----------|-------------|---------|-------|
-| **Claude** | OAuth（凭据文件或 macOS 钥匙串） | Session（5 小时）、Weekly、模型专属配额 | 运行 `claude` 登录 |
+| **Claude** | OAuth（凭据文件或 macOS 钥匙串，遵循 `CLAUDE_CONFIG_DIR`） | Session（5 小时）、Weekly、模型专属配额 | 运行 `claude` 登录（如设置了 `CLAUDE_CONFIG_DIR`，需使用相同的值登录；不会回退到默认登录） |
 | **Codex**（OpenAI） | OAuth（Codex 认证、已保存的 Tokscale 账号，或 OpenCode 的 `$XDG_DATA_HOME/opencode/auth.json`） | Session、Weekly 配额 | 使用 `[Add Codex]`、运行 `codex`、通过 `tokscale codex import --name work` 导入，或在 OpenCode 中连接 OpenAI ChatGPT Plus/Pro |
 | **Z.ai** | API key（环境变量） | Token 限额、Web Searches | 设置 `ZAI_API_KEY` 或 `GLM_API_KEY`（设置 `ZAI_API_REGION=cn` 或 `GLM_API_REGION=cn` 以使用 `open.bigmodel.cn`） |
 | **Amp** | API key（`~/.local/share/amp/secrets.json`） | 免费额度余额、Credits | 运行 `amp` 登录 |

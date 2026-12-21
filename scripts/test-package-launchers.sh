@@ -257,6 +257,16 @@ INSTALLED_VERSION_BUN="$(env PATH="${BUN_ONLY_PATH}" bun "${INSTALLED_BIN}" --ve
   exit 1
 }
 
+echo "Checking bunx forced Bun runtime without Node on PATH..."
+(
+  cd "${INSTALL_DIR}"
+  INSTALLED_VERSION_BUNX="$(env PATH="${BUN_ONLY_PATH}" bun x --bun --no-install tokscale --version)"
+  [[ "${INSTALLED_VERSION_BUNX}" == tokscale* ]] || {
+    echo "Unexpected bunx --bun launcher output: ${INSTALLED_VERSION_BUNX}" >&2
+    exit 1
+  }
+)
+
 echo "Checking installed launcher with Node-only PATH..."
 INSTALLED_VERSION_NODE="$(env PATH="${NODE_ONLY_PATH}" "${INSTALLED_BIN}" --version)"
 [[ "${INSTALLED_VERSION_NODE}" == tokscale* ]] || {

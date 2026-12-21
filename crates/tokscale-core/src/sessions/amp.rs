@@ -277,9 +277,30 @@ fn merge_amp_records(
     }
 }
 
+fn read_amp_thread(path: &Path) -> Option<AmpThread> {
+    let mut content = read_file_or_none(path)?;
+    simd_json::from_slice(&mut content).ok()
+}
+
+fn amp_thread_id<'a>(id: Option<&'a str>, path: &'a Path) -> &'a str {
+    id.or_else(|| path.file_stem().and_then(|stem| stem.to_str()))
+        .unwrap_or("unknown")
+}
+
+pub(crate) fn usable_snapshot_id(path: &Path) -> Option<String> {
+    let thread = read_amp_thread(path)?;
+    let has_ledger = thread
+        .usage_ledger
+        .as_ref()
+        .is_some_and(|ledger| ledger.events.is_some());
+    // An explicit empty list is valid; a metadata-only object is not a snapshot.
+    (thread.messages.is_some() || has_ledger)
+        .then(|| amp_thread_id(thread.id.as_deref(), path).to_owned())
+}
+
 /// Parse an Amp thread JSON file
 pub fn parse_amp_file(path: &Path) -> Vec<UnifiedMessage> {
-    let Some(content) = read_file_or_none(path) else {
+    let Some(thread) = read_amp_thread(path) else {
         return Vec::new();
     };
 
@@ -291,19 +312,7 @@ pub fn parse_amp_file(path: &Path) -> Vec<UnifiedMessage> {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    let mut bytes = content;
-    let thread: AmpThread = match simd_json::from_slice(&mut bytes) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-
-    let thread_id = thread.id.clone().unwrap_or_else(|| {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string()
-    });
-
+    let thread_id = amp_thread_id(thread.id.as_deref(), path);
     let thread_created_ms = thread.created.unwrap_or(0);
     let mut ledger_records =
         parse_amp_ledger_records(thread.usage_ledger, thread_created_ms, file_mtime_ms);
@@ -315,7 +324,7 @@ pub fn parse_amp_file(path: &Path) -> Vec<UnifiedMessage> {
         message_records.sort_by_key(|record| record.timestamp);
         return message_records
             .into_iter()
-            .map(|record| record.into_unified(&thread_id))
+            .map(|record| record.into_unified(thread_id))
             .collect();
     }
 
@@ -340,7 +349,7 @@ pub fn parse_amp_file(path: &Path) -> Vec<UnifiedMessage> {
     ledger_records.sort_by_key(|record| record.timestamp);
     ledger_records
         .into_iter()
-        .map(|record| record.into_unified(&thread_id))
+        .map(|record| record.into_unified(thread_id))
         .collect()
 }
 

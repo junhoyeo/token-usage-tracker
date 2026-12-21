@@ -310,9 +310,9 @@ tokscale models --json > report.json   # ファイルに保存
 - **キーボードナビゲーション**:
   - `←/→/Tab/BackTab`: ビュー切り替え
   - `↑/↓` または `Home/End`: リスト操作
-  - `Enter`: 日別詳細を開く（Daily タブ）/ ms/1K と Cost/1M の日別推移（Models タブ）/ グラフセル選択（Stats タブ）
+  - `Enter`: 日別・時間別の明細を展開または折りたたむ（Daily・Hourly タブ）/ ms/1K と Cost/1M の日別推移（Models タブ）/ グラフセル選択（Stats タブ）
   - `Esc` または `Backspace`: ダイアログを閉じる / 詳細表示を抜ける
-  - `c/d/t`: コスト/日付/トークンでソート
+  - `c/d/t`: コスト/日付/トークンでソート（項目と順序をタブごとに保存）
   - `j`: 今日にジャンプ
   - `s`: ソース選択ダイアログを開く
   - `g`: グループ基準選択ダイアログを開く（モデル、クライアント+モデル、クライアント+プロバイダー+モデル、ワークスペース+モデル、セッション+モデル、クライアント+セッション+モデル）
@@ -913,7 +913,7 @@ TUI では **Usage** タブに移動するとサブスクリプションデー�
 
 | プロバイダー | 認証方法 | メトリクス | セットアップ |
 |----------|-------------|---------|-------|
-| **Claude** | OAuth（資格情報ファイルまたは macOS Keychain） | Session（5時間）、Weekly、モデル別クォータ | `claude` を実行してログイン |
+| **Claude** | OAuth（資格情報ファイルまたは macOS Keychain、`CLAUDE_CONFIG_DIR` に対応） | Session（5時間）、Weekly、モデル別クォータ | `claude` を実行してログイン（`CLAUDE_CONFIG_DIR` を設定している場合は同じ値でログイン、デフォルトのログインにはフォールバックしない） |
 | **Codex**（OpenAI） | OAuth（Codex 認証、保存済み Tokscale アカウント、または OpenCode の `$XDG_DATA_HOME/opencode/auth.json`） | Session、Weekly クォータ | `[Add Codex]`、`codex`、`tokscale codex import --name work`、または OpenCode で OpenAI の ChatGPT Plus/Pro に接続 |
 | **Z.ai** | API キー（環境変数） | トークン上限、Web 検索 | `ZAI_API_KEY` または `GLM_API_KEY` を設定（`ZAI_API_REGION=cn` または `GLM_API_REGION=cn` で `open.bigmodel.cn` を使用） |
 | **Amp** | API キー（`~/.local/share/amp/secrets.json`） | 無料枠残高、クレジット | `amp` を実行してログイン |

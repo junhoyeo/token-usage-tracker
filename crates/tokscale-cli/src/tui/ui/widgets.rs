@@ -495,9 +495,9 @@ fn split_label_parts(label: &str) -> (Vec<&str>, Vec<&str>) {
 /// cap keeps all of itself and leaves its surplus to the long ones. That is what
 /// makes a label only a few cells too wide lose those cells from its longest
 /// segment alone, instead of sprinkling an ellipsis through every segment.
-fn allocate_segment_cells(widths: &[usize], budget: usize) -> Vec<usize> {
-    let mut cap = MIN_SEGMENT_CELLS;
-    let (mut low, mut high) = (MIN_SEGMENT_CELLS, widths.iter().copied().max().unwrap_or(0));
+pub(super) fn allocate_segment_cells(widths: &[usize], budget: usize) -> Vec<usize> {
+    let mut cap = 0;
+    let (mut low, mut high) = (1, widths.iter().copied().max().unwrap_or(0));
     while low <= high {
         let candidate = low + (high - low) / 2;
         let used: usize = widths.iter().map(|w| (*w).min(candidate)).sum();

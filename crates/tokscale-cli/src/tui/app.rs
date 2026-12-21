@@ -65,7 +65,10 @@ fn test_usage_fetcher() -> UsageFetchReport {
     UsageFetchReport::default()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
 pub enum Tab {
     Overview,
     Usage,
@@ -181,7 +184,8 @@ pub enum ChartGranularity {
     Hourly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SortField {
     Cost,
     Tokens,
@@ -195,10 +199,35 @@ pub enum HourlyViewMode {
     Profile,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SortDirection {
     Ascending,
     Descending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DailySelection {
+    date: NaiveDate,
+    model: Option<(String, String)>,
+}
+
+impl DailySelection {
+    pub(crate) fn new(date: NaiveDate, detail: Option<DailyDetailRow<'_>>) -> Self {
+        Self {
+            date,
+            model: detail.map(|row| (row.source.to_owned(), row.model_key.to_owned())),
+        }
+    }
+
+    fn matches(&self, date: NaiveDate, detail: Option<DailyDetailRow<'_>>) -> bool {
+        self.date == date
+            && self
+                .model
+                .as_ref()
+                .map(|(source, model)| (source.as_str(), model.as_str()))
+                == detail.map(|row| (row.source, row.model_key))
+    }
 }
 
 pub struct ClickArea {
@@ -208,6 +237,7 @@ pub struct ClickArea {
 
 #[derive(Debug, Clone, Copy)]
 pub struct DailyDetailRow<'a> {
+    pub model_key: &'a str,
     pub source: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
@@ -224,6 +254,7 @@ pub enum ClickAction {
     Sort(SortField),
     GraphCell { week: usize, day: usize },
     HourlyRow(HourlyRowKey),
+    DailyRow(DailySelection),
     StatsPicker { picker: StatsPicker, anchor: Rect },
     UsageRefresh,
     CodexStartLogin,
@@ -362,7 +393,7 @@ struct HourlyViewport {
     visible_rows: usize,
 }
 
-const HOURLY_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 
 pub struct App {
     pub should_quit: bool,
@@ -387,7 +418,7 @@ pub struct App {
     pub worktree_rollup: tokscale_core::WorktreeRollup,
     pub sort_field: SortField,
     pub sort_direction: SortDirection,
-    tab_sort_state: HashMap<Tab, (SortField, SortDirection)>,
+    pending_sort: Option<Tab>,
     pub chart_granularity: ChartGranularity,
 
     pub scroll_offset: usize,
@@ -395,9 +426,8 @@ pub struct App {
     pub max_visible_items: usize,
     pub project_search_query: String,
     pub project_search_active: bool,
-    pub selected_daily_detail_date: Option<NaiveDate>,
-    daily_list_selected_index: usize,
-    daily_list_scroll_offset: usize,
+    pub expanded_day: Option<NaiveDate>,
+    last_day_click: Option<(NaiveDate, Instant)>,
 
     pub selected_monthly_detail_month: Option<String>,
     monthly_list_selected_index: usize,
@@ -573,7 +603,11 @@ impl App {
         } else {
             Tab::Overview
         };
-        let (sort_field, sort_direction) = Self::default_sort_for_tab(current_tab);
+        let (sort_field, sort_direction) = settings
+            .tui_sort
+            .get(&current_tab)
+            .copied()
+            .unwrap_or_else(|| Self::default_sort_for_tab(current_tab));
 
         let mut app = Self {
             should_quit: false,
@@ -588,16 +622,15 @@ impl App {
             worktree_rollup: config.worktree_rollup,
             sort_field,
             sort_direction,
-            tab_sort_state: HashMap::new(),
+            pending_sort: None,
             chart_granularity: ChartGranularity::default(),
             scroll_offset: 0,
             selected_index: 0,
             max_visible_items: 20,
             project_search_query: String::new(),
             project_search_active: false,
-            selected_daily_detail_date: None,
-            daily_list_selected_index: 0,
-            daily_list_scroll_offset: 0,
+            expanded_day: None,
+            last_day_click: None,
             selected_monthly_detail_month: None,
             monthly_list_selected_index: 0,
             monthly_list_scroll_offset: 0,
@@ -687,6 +720,7 @@ impl App {
     }
 
     pub fn update_data(&mut self, data: UsageData) {
+        let daily_selection = self.expanded_day.and_then(|_| self.daily_selection());
         let hourly_viewport = self.is_hourly_table().then(|| self.hourly_viewport());
         self.data = data;
         if self.expanded_hour.is_some_and(|expanded| {
@@ -709,15 +743,11 @@ impl App {
         self.minutely_sort_cache.borrow_mut().take();
         self.project_filter_cache.borrow_mut().take();
 
-        // Exit Daily-detail mode if the refresh dropped the day we were
-        // viewing; otherwise `get_sorted_daily_detail_rows()` would return
-        // empty while the user is still nominally in detail mode.
-        if let Some(date) = self.selected_daily_detail_date {
-            if !self.data.daily.iter().any(|day| day.date == date) {
-                self.selected_daily_detail_date = None;
-                self.selected_index = self.daily_list_selected_index;
-                self.scroll_offset = self.daily_list_scroll_offset;
-            }
+        if self.expanded_day.is_some() && self.daily_child_count() == 0 {
+            self.expanded_day = None;
+        }
+        if let Some(key) = daily_selection {
+            self.restore_daily_selection(key);
         }
 
         // Same for the model trend: exit if its Models row disappeared, e.g.
@@ -974,6 +1004,7 @@ impl App {
 
     pub fn handle_key_event(&mut self, key: KeyEvent) -> bool {
         self.last_hour_click = None;
+        self.last_day_click = None;
         // Remap the produced character to its US-QWERTY physical position so
         // single-letter hotkeys keep working under non-Latin layouts (Russian,
         // Greek, …). Modifiers and non-char keys are unaffected. Dialogs still
@@ -1224,7 +1255,7 @@ impl App {
                 self.confirm_selected_codex_rate_limit_reset();
             }
             KeyCode::Enter if self.current_tab == Tab::Daily => {
-                self.open_selected_daily_detail();
+                self.toggle_selected_day();
             }
             KeyCode::Enter if self.current_tab == Tab::Monthly => {
                 self.open_selected_monthly_detail();
@@ -1248,9 +1279,9 @@ impl App {
                 self.handle_graph_selection();
             }
             KeyCode::Esc | KeyCode::Backspace
-                if self.current_tab == Tab::Daily && self.is_daily_detail_active() =>
+                if self.current_tab == Tab::Daily && self.expanded_day.is_some() =>
             {
-                self.close_daily_detail();
+                self.set_expanded_day(None);
             }
             KeyCode::Esc | KeyCode::Backspace
                 if self.current_tab == Tab::Monthly && self.is_monthly_detail_active() =>
@@ -1466,6 +1497,7 @@ impl App {
     fn handle_click_action(&mut self, action: ClickAction) {
         match action {
             ClickAction::Tab(tab) => self.navigate_to_tab(tab),
+            ClickAction::DailyRow(key) => self.click_daily_row(&key, Instant::now()),
             ClickAction::HourlyRow(key) => self.click_hourly_row(&key, Instant::now()),
             ClickAction::Sort(field) => {
                 self.set_sort(field);
@@ -1892,16 +1924,21 @@ impl App {
                 if !matches!(&action, Some(ClickAction::HourlyRow(_))) {
                     self.last_hour_click = None;
                 }
+                if !matches!(&action, Some(ClickAction::DailyRow(_))) {
+                    self.last_day_click = None;
+                }
                 if let Some(action) = action {
                     self.handle_click_action(action);
                 }
             }
             MouseEventKind::ScrollUp => {
                 self.last_hour_click = None;
+                self.last_day_click = None;
                 self.move_selection_up();
             }
             MouseEventKind::ScrollDown => {
                 self.last_hour_click = None;
+                self.last_day_click = None;
                 self.move_selection_down();
             }
             _ => {}
@@ -1958,9 +1995,8 @@ impl App {
         }
         self.scroll_offset = 0;
         self.selected_index = 0;
-        self.selected_daily_detail_date = None;
-        self.daily_list_selected_index = 0;
-        self.daily_list_scroll_offset = 0;
+        self.expanded_day = None;
+        self.last_day_click = None;
         self.selected_monthly_detail_month = None;
         self.monthly_list_selected_index = 0;
         self.monthly_list_scroll_offset = 0;
@@ -2056,7 +2092,7 @@ impl App {
         let previous = self.last_hour_click.take();
         if key.source.is_none() {
             if previous.is_some_and(|(hour, first)| {
-                hour == key.hour && now.duration_since(first) <= HOURLY_DOUBLE_CLICK_INTERVAL
+                hour == key.hour && now.duration_since(first) <= DOUBLE_CLICK_INTERVAL
             }) {
                 self.toggle_selected_hour();
             } else {
@@ -2070,14 +2106,15 @@ impl App {
         // Models list's own sort instead so returning to the tab restores it.
         if self.current_tab == Tab::Models && self.is_model_trend_active() && target != Tab::Models
         {
-            self.tab_sort_state
+            self.settings
+                .tui_sort
                 .insert(Tab::Models, self.models_list_sort);
         }
         self.persist_current_sort();
 
         self.current_tab = target;
         if target != Tab::Daily {
-            self.selected_daily_detail_date = None;
+            self.expanded_day = None;
         }
         if target != Tab::Monthly {
             self.selected_monthly_detail_month = None;
@@ -2087,7 +2124,8 @@ impl App {
         }
 
         let (field, dir) = self
-            .tab_sort_state
+            .settings
+            .tui_sort
             .get(&target)
             .copied()
             .unwrap_or_else(|| Self::default_sort_for_tab(target));
@@ -2141,7 +2179,8 @@ impl App {
         if self.current_tab == Tab::Models && self.is_model_trend_active() {
             return;
         }
-        self.tab_sort_state
+        self.settings
+            .tui_sort
             .insert(self.current_tab, (self.sort_field, self.sort_direction));
     }
 
@@ -2257,10 +2296,7 @@ impl App {
             Tab::Models if self.is_model_trend_active() => self.get_sorted_model_trend_rows().len(),
             Tab::Overview | Tab::Models => self.data.models.len(),
             Tab::Agents => self.data.agents.len(),
-            Tab::Daily if self.is_daily_detail_active() => {
-                self.get_sorted_daily_detail_rows().len()
-            }
-            Tab::Daily => self.data.daily.len(),
+            Tab::Daily => self.data.daily.len() + self.daily_child_count(),
             Tab::Hourly => {
                 let child_count = if self.is_hourly_table() {
                     self.expanded_hour
@@ -2298,7 +2334,16 @@ impl App {
         }
     }
 
+    pub(super) fn save_pending_sort(&mut self) {
+        if let Some(tab) = self.pending_sort.take() {
+            if let Err(error) = Settings::save_tab_sort(tab, self.settings.tui_sort[&tab]) {
+                self.set_status(&format!("Failed to save sort: {error}"));
+            }
+        }
+    }
+
     fn set_sort(&mut self, field: SortField) {
+        let daily_selection = self.expanded_day.and_then(|_| self.daily_selection());
         let hourly_viewport = self.is_hourly_table().then(|| self.hourly_viewport());
         if self.sort_field == field {
             self.sort_direction = match self.sort_direction {
@@ -2310,10 +2355,14 @@ impl App {
             self.sort_direction = SortDirection::Descending;
         }
         self.persist_current_sort();
+        if !self.is_model_trend_active() {
+            self.pending_sort = Some(self.current_tab);
+        }
         if let Some(viewport) = hourly_viewport {
             self.restore_hourly_viewport(&viewport);
-        } else if (self.current_tab == Tab::Daily && self.is_daily_detail_active())
-            || (self.current_tab == Tab::Monthly && self.is_monthly_detail_active())
+        } else if let Some(key) = daily_selection {
+            self.restore_daily_selection(key);
+        } else if (self.current_tab == Tab::Monthly && self.is_monthly_detail_active())
             || (self.current_tab == Tab::Models && self.is_model_trend_active())
         {
             self.selected_index = 0;
@@ -2331,7 +2380,7 @@ impl App {
         if self.current_tab != Tab::Daily {
             return;
         }
-        self.selected_daily_detail_date = None;
+        self.expanded_day = None;
 
         let today = chrono::Local::now().date_naive();
         let (today_index, total_len) = {
@@ -2493,55 +2542,110 @@ impl App {
         self.dialog_stack.show(Box::new(dialog));
     }
 
-    fn open_selected_daily_detail(&mut self) {
-        if self.is_daily_detail_active() {
-            return;
+    fn daily_child_count(&self) -> usize {
+        self.expanded_day
+            .and_then(|date| self.data.daily.iter().find(|day| day.date == date))
+            .map_or(0, |day| {
+                day.source_breakdown
+                    .values()
+                    .map(|source| source.models.len())
+                    .sum()
+            })
+    }
+
+    pub(crate) fn daily_rows(&self) -> Vec<(&DailyUsage, Option<DailyDetailRow<'_>>)> {
+        let mut rows = Vec::with_capacity(self.data.daily.len() + self.daily_child_count());
+        for day in self.get_sorted_daily() {
+            rows.push((day, None));
+            if Some(day.date) == self.expanded_day {
+                rows.extend(
+                    self.get_sorted_daily_detail_rows()
+                        .into_iter()
+                        .map(|detail| (day, Some(detail))),
+                );
+            }
         }
+        rows
+    }
 
-        let selected_date = {
-            let daily = self.get_sorted_daily();
-            daily.get(self.selected_index).map(|day| day.date)
-        };
+    fn daily_selection(&self) -> Option<DailySelection> {
+        if self.current_tab != Tab::Daily {
+            return None;
+        }
+        self.daily_rows()
+            .get(self.selected_index)
+            .map(|(day, detail)| DailySelection::new(day.date, *detail))
+    }
 
-        if let Some(date) = selected_date {
-            self.daily_list_selected_index = self.selected_index;
-            self.daily_list_scroll_offset = self.scroll_offset;
-            self.selected_daily_detail_date = Some(date);
-            self.selected_index = 0;
-            self.scroll_offset = 0;
-            self.set_status(&format!("Viewing daily details for {}", date));
+    fn restore_daily_selection(&mut self, key: DailySelection) {
+        let rows = self.daily_rows();
+        let Some(parent) = rows.iter().position(|(day, _)| day.date == key.date) else {
             self.clamp_selection();
+            return;
+        };
+        let index = rows[parent..]
+            .iter()
+            .take_while(|(day, _)| day.date == key.date)
+            .position(|(day, detail)| key.matches(day.date, *detail))
+            .map_or(parent, |index| parent + index);
+        let offset = self.selected_index.saturating_sub(self.scroll_offset);
+        self.selected_index = index;
+        if index < self.scroll_offset || index >= self.scroll_offset + self.max_visible_items.max(1)
+        {
+            self.scroll_offset = index.saturating_sub(offset);
+        }
+        self.clamp_selection();
+    }
+
+    fn set_expanded_day(&mut self, date: Option<NaiveDate>) {
+        let selected = self.daily_selection();
+        self.expanded_day = date;
+        if let Some(key) = selected {
+            self.restore_daily_selection(key);
         }
     }
 
-    fn close_daily_detail(&mut self) {
-        let Some(detail_date) = self.selected_daily_detail_date else {
+    fn toggle_selected_day(&mut self) {
+        let rows = self.daily_rows();
+        let Some((day, _)) = rows.get(self.selected_index) else {
             return;
         };
+        if day
+            .source_breakdown
+            .values()
+            .any(|source| !source.models.is_empty())
+        {
+            self.set_expanded_day((self.expanded_day != Some(day.date)).then_some(day.date));
+            if self.expanded_day.is_some() {
+                // Show the first child alongside its parent, including at the bottom edge.
+                self.scroll_offset = self.scroll_offset.max(
+                    self.selected_index
+                        .saturating_sub(self.max_visible_items.saturating_sub(3)),
+                );
+            }
+        }
+    }
 
-        self.selected_daily_detail_date = None;
-
-        // Re-anchor by date so a sort change inside detail mode still
-        // restores the same day rather than the stale list index.
-        let restored_index = self
-            .get_sorted_daily()
+    fn click_daily_row(&mut self, key: &DailySelection, now: Instant) {
+        let previous = self.last_day_click.take();
+        let Some(index) = self
+            .daily_rows()
             .iter()
-            .position(|day| day.date == detail_date)
-            .unwrap_or(self.daily_list_selected_index);
-
-        self.selected_index = restored_index;
-
-        let max_visible = self.max_visible_items.max(1);
-        let viewport_still_holds = restored_index >= self.daily_list_scroll_offset
-            && restored_index < self.daily_list_scroll_offset + max_visible;
-        self.scroll_offset = if viewport_still_holds {
-            self.daily_list_scroll_offset
-        } else {
-            restored_index.saturating_sub(max_visible / 2)
+            .position(|(day, detail)| key.matches(day.date, *detail))
+        else {
+            return;
         };
-
-        self.set_status("Returned to daily usage");
-        self.clamp_selection();
+        let date = key.date;
+        self.selected_index = index;
+        if key.model.is_none() {
+            if previous.is_some_and(|(first, time)| {
+                date == first && now.duration_since(time) <= DOUBLE_CLICK_INTERVAL
+            }) {
+                self.toggle_selected_day();
+            } else {
+                self.last_day_click = Some((date, now));
+            }
+        }
     }
 
     fn open_selected_monthly_detail(&mut self) {
@@ -2738,22 +2842,25 @@ impl App {
                 .get_sorted_agents()
                 .get(self.selected_index)
                 .map(|a| format!("{}: {} tokens, ${:.4}", a.agent, a.tokens.total(), a.cost)),
-            Tab::Daily if self.is_daily_detail_active() => self
-                .get_sorted_daily_detail_rows()
+            Tab::Daily => self
+                .daily_rows()
                 .get(self.selected_index)
-                .map(|row| {
-                    format!(
-                        "{} / {}: {} tokens, ${:.4}",
+                .map(|(day, detail)| match detail {
+                    Some(row) => format!(
+                        "{} / {} / {}: {} tokens, ${:.4}",
+                        day.date,
                         row.source,
                         row.model,
                         row.tokens.total(),
                         row.cost
-                    )
+                    ),
+                    None => format!(
+                        "{}: {} tokens, ${:.4}",
+                        day.date,
+                        day.tokens.total(),
+                        day.cost
+                    ),
                 }),
-            Tab::Daily => self
-                .get_sorted_daily()
-                .get(self.selected_index)
-                .map(|d| format!("{}: {} tokens, ${:.4}", d.date, d.tokens.total(), d.cost)),
             Tab::Hourly if self.is_hourly_table() => {
                 self.get_hourly_rows().get(self.selected_index).map(|row| {
                     let (label, tokens, cost) = row.source.map_or_else(
@@ -2965,14 +3072,6 @@ impl App {
         daily
     }
 
-    pub fn is_daily_detail_active(&self) -> bool {
-        self.selected_daily_detail_date.is_some()
-    }
-
-    pub fn daily_detail_date(&self) -> Option<NaiveDate> {
-        self.selected_daily_detail_date
-    }
-
     pub fn is_model_trend_active(&self) -> bool {
         self.selected_model_trend.is_some()
     }
@@ -3043,7 +3142,7 @@ impl App {
     }
 
     pub fn get_sorted_daily_detail_rows(&self) -> Vec<DailyDetailRow<'_>> {
-        let Some(date) = self.selected_daily_detail_date else {
+        let Some(date) = self.expanded_day else {
             return Vec::new();
         };
         let Some(day) = self.data.daily.iter().find(|day| day.date == date) else {
@@ -3056,8 +3155,9 @@ impl App {
             .flat_map(|(source, source_info)| {
                 source_info
                     .models
-                    .values()
-                    .map(move |model_info| DailyDetailRow {
+                    .iter()
+                    .map(move |(model_key, model_info)| DailyDetailRow {
+                        model_key,
                         source,
                         provider: &model_info.provider,
                         model: &model_info.display_name,
@@ -4717,7 +4817,52 @@ mod tests {
         app.handle_key_event(key(KeyCode::Down));
         app.handle_key_event(key(KeyCode::Enter));
 
-        assert_eq!(app.get_current_list_len(), 2);
+        assert_eq!(app.get_current_list_len(), 5);
+        assert_eq!(app.selected_index, 1);
+        assert_eq!(app.daily_rows()[2].1.unwrap().model, "target-a");
+        app.handle_key_event(key(KeyCode::Enter));
+        assert_eq!(app.get_current_list_len(), 3);
+    }
+
+    #[test]
+    fn daily_double_click_and_refresh_track_model_identity() {
+        let mut app = make_app();
+        app.current_tab = Tab::Daily;
+        app.data.daily = vec![daily_usage(
+            "2026-05-10",
+            3.0,
+            vec![("alpha", "openai", 2.0), ("beta", "openai", 1.0)],
+        )];
+        let now = Instant::now();
+        let day = app.daily_selection().unwrap();
+        app.click_daily_row(&day, now);
+        assert!(app.expanded_day.is_none());
+        app.click_daily_row(&day, now + Duration::from_millis(100));
+        let (day, detail) = app.daily_rows()[1];
+        app.click_daily_row(&DailySelection::new(day.date, detail), now);
+        assert_eq!(app.daily_rows()[1].1.unwrap().model, "alpha");
+        app.update_data(UsageData {
+            daily: vec![daily_usage(
+                "2026-05-10",
+                4.0,
+                vec![("alpha", "openai", 1.0), ("beta", "openai", 3.0)],
+            )],
+            ..Default::default()
+        });
+        assert_eq!(app.selected_index, 2);
+        app.update_data(UsageData {
+            daily: vec![daily_usage(
+                "2026-05-10",
+                3.0,
+                vec![("beta", "openai", 3.0)],
+            )],
+            ..Default::default()
+        });
+        assert_eq!(app.selected_index, 0);
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Enter));
+        assert_eq!(app.selected_index, 0);
+        assert!(app.expanded_day.is_none());
     }
 
     #[test]
@@ -4741,7 +4886,8 @@ mod tests {
         app.scroll_offset = 1;
         app.handle_key_event(key(KeyCode::Enter));
         app.handle_key_event(key(KeyCode::Down));
-        assert_eq!(app.selected_index, 1);
+        assert_eq!(app.selected_index, 2);
+        assert_eq!(app.get_current_list_len(), 5);
 
         app.handle_key_event(key(KeyCode::Esc));
 
@@ -4922,15 +5068,15 @@ mod tests {
         let target_date = app.get_sorted_daily()[app.selected_index].date;
 
         app.handle_key_event(key(KeyCode::Enter));
-        assert!(app.is_daily_detail_active());
-        assert_eq!(app.daily_detail_date(), Some(target_date));
+        assert!(app.expanded_day.is_some());
+        assert_eq!(app.expanded_day, Some(target_date));
 
         app.handle_key_event(key(KeyCode::Char('c')));
         assert_eq!(app.sort_field, SortField::Cost);
 
         app.handle_key_event(key(KeyCode::Esc));
 
-        assert!(!app.is_daily_detail_active());
+        assert!(app.expanded_day.is_none());
         let restored_index = app.selected_index;
         let restored_date = app.get_sorted_daily()[restored_index].date;
         assert_eq!(
@@ -4957,7 +5103,7 @@ mod tests {
 
         app.selected_index = 1;
         app.handle_key_event(key(KeyCode::Enter));
-        assert!(app.is_daily_detail_active());
+        assert!(app.expanded_day.is_some());
 
         let refreshed = UsageData {
             daily: vec![
@@ -4969,10 +5115,10 @@ mod tests {
         app.update_data(refreshed);
 
         assert!(
-            !app.is_daily_detail_active(),
+            app.expanded_day.is_none(),
             "update_data should drop detail mode when the selected date is gone"
         );
-        assert_eq!(app.daily_detail_date(), None);
+        assert_eq!(app.expanded_day, None);
         assert!(app.get_sorted_daily_detail_rows().is_empty());
     }
 
@@ -4994,7 +5140,7 @@ mod tests {
         app.selected_index = 1;
         let target_date = app.get_sorted_daily()[app.selected_index].date;
         app.handle_key_event(key(KeyCode::Enter));
-        assert!(app.is_daily_detail_active());
+        assert!(app.expanded_day.is_some());
 
         let refreshed = UsageData {
             daily: vec![
@@ -5009,8 +5155,8 @@ mod tests {
         };
         app.update_data(refreshed);
 
-        assert!(app.is_daily_detail_active());
-        assert_eq!(app.daily_detail_date(), Some(target_date));
+        assert!(app.expanded_day.is_some());
+        assert_eq!(app.expanded_day, Some(target_date));
     }
 
     // ── handle_key_event: sort ──────────────────────────────────────
@@ -5468,6 +5614,62 @@ mod tests {
                 .unwrap()
                 .contains("save failed"));
         }
+    }
+
+    #[test]
+    fn daily_sort_survives_restart_per_tab() {
+        if !settings_test_runs_in_child("daily_sort_survives_restart_per_tab") {
+            return;
+        }
+        let path = crate::paths::get_config_dir().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"tuiSort":{"daily":["bad","ascending"],"models":["tokens","ascending"],"unknown":["date","descending"]},"other":42}"#,
+        )
+        .unwrap();
+        let mut app = make_app();
+        assert_eq!(
+            app.settings.tui_sort.get(&Tab::Models),
+            Some(&(SortField::Tokens, SortDirection::Ascending))
+        );
+        app.switch_tab(Tab::Daily);
+        assert_eq!(app.sort_field, SortField::Cost);
+        app.handle_key_event(key(KeyCode::Char('d')));
+        app.save_pending_sort();
+        app.handle_key_event(key(KeyCode::Char('d')));
+        app.save_pending_sort();
+        app.switch_tab(Tab::Hourly);
+        app.handle_click_action(ClickAction::Sort(SortField::Tokens));
+        app.save_pending_sort();
+        let config = TuiConfig {
+            initial_tab: Some(Tab::Daily),
+            ..Default::default()
+        };
+        let mut restored = App::new_with_cached_data(config, None).unwrap();
+        assert_eq!(
+            (restored.sort_field, restored.sort_direction),
+            (SortField::Date, SortDirection::Ascending)
+        );
+        restored.switch_tab(Tab::Hourly);
+        assert_eq!(
+            (restored.sort_field, restored.sort_direction),
+            (SortField::Tokens, SortDirection::Descending)
+        );
+        restored.switch_tab(Tab::Models);
+        assert_eq!(
+            (restored.sort_field, restored.sort_direction),
+            (SortField::Tokens, SortDirection::Ascending)
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["other"], 42);
+        fs::write(&path, "{").unwrap();
+        restored.set_sort(SortField::Cost);
+        restored.save_pending_sort();
+        assert!(restored
+            .status_message
+            .unwrap()
+            .contains("Failed to save sort"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
     }
 
     #[test]

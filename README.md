@@ -230,6 +230,8 @@ npx tokscale@latest --light
 
 That's it! This gives you the full interactive TUI experience with zero setup.
 
+On Bun-only environments (including NixOS without Node.js on `PATH`), use `bunx --bun tokscale@latest`. The `--bun` flag selects Bun's runtime before the package name; ordinary `bunx` respects the launcher's Node.js shebang. The Node.js launcher remains compatible with npm and Windows.
+
 > **Package Structure**: `tokscale` is an alias package (like [`swc`](https://www.npmjs.com/package/swc)) that installs `@tokscale/cli`. Both install the same CLI with the native Rust core (`@tokscale/core`) included.
 
 
@@ -311,9 +313,9 @@ The interactive TUI mode provides:
 - **Keyboard Navigation**:
   - `←/→/Tab/BackTab`: Switch views
   - `↑/↓` or `Home/End`: Navigate lists
-  - `Enter`: Open daily detail (Daily tab) / per-day trend with ms/1K and Cost/1M (Models tab) / select graph cell (Stats tab)
+  - `Enter`: Expand or collapse a day or hour (Daily and Hourly tabs) / per-day trend with ms/1K and Cost/1M (Models tab) / select graph cell (Stats tab)
   - `Esc` or `Backspace`: Close dialog or exit detail view
-  - `c/d/t`: Sort by cost/date/tokens
+  - `c/d/t`: Sort by cost/date/tokens, with the field and direction saved per tab
   - `j`: Jump to today
   - `s`: Open source picker dialog
   - `g`: Open group-by picker dialog (model, client+model, client+provider+model, workspace+model, session+model, client+session+model)
@@ -395,6 +397,8 @@ Press `g` in the TUI or use `--group-by` in `--light`/`--json` mode to control h
 ```
 
 Use `--group-by client,session,model` when you also need the client name on every row (one spawn across all 20+ supported CLIs at once).
+
+Model JSON rows containing Codex usage include `codexOllamaTokens`, the portion of their existing token total explicitly attributed to Ollama. A value of zero means no tokens in that row were attributed to Ollama. Rows without Codex usage omit the field.
 
 #### Per-workspace cost
 
@@ -763,6 +767,8 @@ After the first sync, each account fetches new usage plus the hour before the ne
 
 Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pendingBackfill`. A healthy sync clears older operational warnings and reports any still-unchecked portion of the stored range. Fully checking that range clears the pending status. Run the explicit sync again to resume unfinished older windows. Background sync keeps its short default budget.
 
+`tokscale cursor sync` exits nonzero on a failed or incomplete sync, including with `--json`. In the JSON result, `synced` means at least one cache was written and `rows` counts events in the updated caches. Check `error` for accounts or date ranges that still need attention.
+
 Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, a V2 request fails, or V2 returns no rows or only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
 
 ### Antigravity Commands
@@ -939,7 +945,7 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 
 | Provider | Auth Method | Metrics | Setup |
 |----------|-------------|---------|-------|
-| **Claude** | OAuth (credentials file or macOS Keychain) | Session (5hr), Weekly, model-scoped quotas | Run `claude` to log in |
+| **Claude** | OAuth (credentials file or macOS Keychain; honors `CLAUDE_CONFIG_DIR`) | Session (5hr), Weekly, model-scoped quotas | Run `claude` to log in (with the same `CLAUDE_CONFIG_DIR` when set; no fallback to the default login) |
 | **Codex** (OpenAI) | OAuth (Codex auth, saved Tokscale accounts, or OpenCode's `$XDG_DATA_HOME/opencode/auth.json`) | Session, Weekly quotas | Use `[Add Codex]`, run `codex`, import with `tokscale codex import --name work`, or connect OpenAI with ChatGPT Plus/Pro in OpenCode |
 | **Z.ai** | API key (env var) | Token limits, Web Searches | Set `ZAI_API_KEY` or `GLM_API_KEY` (set `ZAI_API_REGION=cn` or `GLM_API_REGION=cn` for `open.bigmodel.cn`) |
 | **Amp** | API key (`~/.local/share/amp/secrets.json`) | Free tier balance, Credits | Run `amp` to log in |

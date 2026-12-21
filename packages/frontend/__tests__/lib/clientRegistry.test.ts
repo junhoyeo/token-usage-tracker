@@ -7,6 +7,7 @@ import {
   SOURCE_DISPLAY_NAMES,
   SOURCE_LOGOS,
 } from "../../src/lib/constants";
+import { SUPPORTED_CLIENT_TYPES } from "../../src/lib/types";
 import { validateSubmission } from "../../src/lib/validation/submission";
 
 const coreClientsPath = fileURLToPath(
@@ -105,6 +106,17 @@ describe("frontend client registry", () => {
 
     expect(result.valid).toBe(true);
     expect(result.errors).toEqual([]);
+  });
+
+  it("keeps the static submission registry in exact parity with the core and bridge IDs", () => {
+    expect([...SUPPORTED_CLIENT_TYPES].sort()).toEqual(
+      [...coreClientIds(), "synthetic", "9router"].sort()
+    );
+  });
+
+  it("does not accept an unregistered client", () => {
+    const result = validateSubmission(payloadForClient("not-a-registered-client"));
+    expect(result.valid).toBe(false);
   });
 
   it("accepts every core client id in submission validation", () => {

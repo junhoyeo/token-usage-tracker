@@ -3714,11 +3714,17 @@ fn test_cursor_logout_blocks_implicit_desktop_reimport_until_explicit_login() {
     }
 
     // Only an explicit Cursor command restores discovery.
-    cmd_with_home(tmp.path())
+    // The explicit command still restores discovery, but the fixture has no
+    // reachable API. Keep stdout parseable without signaling a full sync.
+    let output = cmd_with_home(tmp.path())
         .env("APPDATA", tmp.path().join("AppData/Roaming"))
-        .args(["cursor", "sync", "--json", "--timeout", "1"])
-        .assert()
-        .success();
+        .args(["cursor", "sync", "--json", "--timeout", "1", "--no-spinner"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert_eq!(status["synced"], false);
+    assert!(status["error"].is_string());
     assert!(
         credentials.exists(),
         "an explicit `cursor sync` must restore desktop discovery"
@@ -4568,6 +4574,89 @@ fn test_hide_zero_drops_all_zero_entries_but_keeps_totals() {
         filtered["entries"].as_array().unwrap().len() + 1
     );
     assert_eq!(full["totalCost"], filtered["totalCost"]);
+}
+
+#[test]
+fn test_models_json_preserves_codex_ollama_subtotal() {
+    let home = TempDir::new().unwrap();
+    pin_bucket_timezone(home.path(), "UTC");
+    let headless = home.path().join(".config/tokscale/headless/codex");
+    fs::create_dir_all(&headless).unwrap();
+    fs::write(
+        headless.join("mixed.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"model_provider":"ollama"}}"#, "\n",
+            r#"{"type":"turn.completed","model":"benchmark:latest","timestamp":"2026-12-06T16:00:00Z","usage":{"input_tokens":35,"cached_input_tokens":7,"output_tokens":10}}"#, "\n",
+            r#"{"type":"session_meta","payload":{"model_provider":"openai"}}"#, "\n",
+            r#"{"type":"turn.completed","model":"benchmark:latest","timestamp":"2026-12-07T16:00:00Z","usage":{"input_tokens":60,"cached_input_tokens":4,"output_tokens":15}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        headless.join("unknown.jsonl"),
+        concat!(
+            r#"{"type":"turn.completed","model":"ollama/unknown-benchmark","timestamp":"2026-12-06T16:00:01Z","usage":{"input_tokens":18,"output_tokens":1}}"#, "\n",
+            r#"{"type":"session_meta","payload":{"model_provider":"unknown"}}"#, "\n",
+            r#"{"type":"turn.completed","model":"ollama/unknown-benchmark","timestamp":"2026-12-06T16:00:02Z","usage":{"input_tokens":18,"output_tokens":1}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    let gjc = home.path().join(".gjc/agent/sessions/fixture");
+    fs::create_dir_all(&gjc).unwrap();
+    fs::write(
+        gjc.join("other.jsonl"),
+        r#"{"type":"message","id":"other","message":{"role":"assistant","model":"benchmark:latest","provider":"ollama","timestamp":1796572803000,"usage":{"input":11,"output":2,"cost":{"total":0.25}}}}"#,
+    )
+    .unwrap();
+
+    let scan = |dates: &[&str]| -> serde_json::Value {
+        let output = offline_cmd_with_home(home.path())
+            .args(["models", "--offline", "--no-spinner", "--home"])
+            .arg(home.path())
+            .args([
+                "--json",
+                "--client",
+                "codex,gjc",
+                "--group-by",
+                "client,session,model",
+            ])
+            .args(dates)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    fn session<'a>(report: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["sessionId"] == id)
+            .unwrap_or_else(|| panic!("missing session {id}: {report}"))
+    }
+
+    let report = scan(&[]);
+    let mixed = session(&report, "mixed");
+    assert_eq!(mixed["model"], "benchmark:latest");
+    assert_eq!(mixed["provider"], "ollama, openai");
+    assert_eq!(mixed["input"], 84);
+    assert_eq!(mixed["cacheRead"], 11);
+    assert_eq!(mixed["output"], 25);
+    assert_eq!(mixed["cost"], 0.0);
+    assert_eq!(mixed["codexOllamaTokens"], 45);
+
+    let unknown = session(&report, "unknown");
+    assert_eq!(unknown["input"], 36);
+    assert_eq!(unknown["output"], 2);
+    assert_eq!(unknown["codexOllamaTokens"], 0);
+    let other = session(&report, "other");
+    assert_eq!(other["cost"], 0.25);
+    assert!(other.get("codexOllamaTokens").is_none());
+
+    let local = scan(&["--since", "2026-12-06", "--until", "2026-12-06"]);
+    assert_eq!(session(&local, "mixed")["codexOllamaTokens"], 45);
+    let hosted = scan(&["--since", "2026-12-07", "--until", "2026-12-07"]);
+    assert_eq!(session(&hosted, "mixed")["codexOllamaTokens"], 0);
 }
 
 #[test]
