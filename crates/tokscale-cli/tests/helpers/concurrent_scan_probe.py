@@ -30,18 +30,38 @@ def create_corpus(home):
     codex.mkdir(parents=True)
     claude.mkdir(parents=True)
     for i in range(FILES_PER_CLIENT):
-        write_jsonl(codex / f"session-{i}.jsonl", [
+        # Match a real Codex rollout: cumulative counts are scoped to
+        # session_meta.id, while legacy last-only records are deduplicated
+        # by timestamp and token buckets across files. Identical anonymous
+        # records would represent copies rather than independent usage.
+        thread_id = f"019b0000-0000-7000-8000-{i + 1:012x}"
+        timestamp = f"2026-01-01T00:00:01.{i:03d}Z"
+        usage = {
+            "input_tokens": 100,
+            "cached_input_tokens": 0,
+            "output_tokens": 10,
+            "total_tokens": 110,
+        }
+        write_jsonl(codex / f"rollout-2026-01-01T00-00-01-{thread_id}.jsonl", [
+            {
+                "timestamp": timestamp,
+                "type": "session_meta",
+                "payload": {
+                    "id": thread_id,
+                    "source": "cli",
+                    "model_provider": "openai",
+                },
+            },
             {"type": "turn_context", "payload": {"model": "gpt-4o-mini"}},
             {
-                "timestamp": STAMP,
+                "timestamp": timestamp,
                 "type": "event_msg",
                 "payload": {
                     "type": "token_count",
-                    "info": {"last_token_usage": {
-                        "input_tokens": 100,
-                        "cached_input_tokens": 0,
-                        "output_tokens": 10,
-                    }},
+                    "info": {
+                        "total_token_usage": usage,
+                        "last_token_usage": usage,
+                    },
                 },
             },
         ])
