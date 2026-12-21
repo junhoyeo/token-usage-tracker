@@ -28,9 +28,9 @@ const DEFAULT_PROVIDER: &str = "tencent";
 /// line over the usage rows of that turn, so JSONL transcripts report
 /// throughput as well.
 ///
-/// Logs are append-only, so cached rows from an older version have to be
-/// re-parsed to gain either field.
-pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 3;
+/// Version 4 caps cached input at the inclusive prompt total when the
+/// provider reports more cache hits than prompt tokens.
+pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 4;
 
 #[derive(Debug, Deserialize)]
 struct BuddyLine {
@@ -139,10 +139,12 @@ impl BuddyUsage {
             self.completion_thinking_tokens_camel,
             self.reasoning_tokens,
         ]);
+        let input = self.input_exclusive(cache_read, cache_write, reasoning, output);
         let tokens = TokenBreakdown {
-            input: self.input_exclusive(cache_read, cache_write, reasoning, output),
+            input: input.max(0),
             output,
-            cache_read,
+            // A negative remainder is the excess cache count, not billable input.
+            cache_read: cache_read.saturating_add(input.min(0)),
             cache_write,
             cache_write_1h: 0,
             reasoning,
