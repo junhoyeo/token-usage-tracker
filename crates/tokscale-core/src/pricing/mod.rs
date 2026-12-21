@@ -2451,6 +2451,9 @@ mod tests {
             (272_000, 0, 0, 0.2216),
             (272_001, 0, 0, 0.4412016),
             (271_999, 1, 1, 0.44120048),
+            (0, 272_000, 0, 0.01488),
+            (0, 272_001, 0, 0.02776008),
+            (0, 0, 272_001, 0.550002),
         ] {
             let usage = TokenBreakdown {
                 input,
@@ -2504,12 +2507,14 @@ mod tests {
         incomplete.as_object_mut().unwrap().remove("cache_read");
 
         for tiers in [
-            vec![bad_write],
-            vec![valid.clone(), valid],
-            vec![incomplete],
-            vec![wrong_threshold],
-            vec![serde_json::json!({"tier": {"type": "context", "size": 100000}})],
-            vec![],
+            serde_json::json!([bad_write]),
+            serde_json::json!([valid.clone(), valid.clone()]),
+            serde_json::json!([incomplete]),
+            serde_json::json!([wrong_threshold]),
+            serde_json::json!([{"tier": {"type": "context", "size": 100000}}]),
+            serde_json::json!([]),
+            serde_json::Value::Null,
+            valid,
         ] {
             let data = models_dev::parse_dataset(
                 &serde_json::json!({

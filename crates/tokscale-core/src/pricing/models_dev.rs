@@ -26,11 +26,9 @@ struct ModelCost {
     output: Option<f64>,
     cache_read: Option<f64>,
     cache_write: Option<f64>,
-    // Keep each raw entry isolated until mapping. Catalog providers can add a
-    // new tier shape independently, and one such entry must not make serde
-    // reject every model in the shared dataset.
+    // An invalid optional tier container or entry must not reject the catalog.
     #[serde(default)]
-    tiers: Vec<serde_json::Value>,
+    tiers: serde_json::Value,
 }
 
 /// The rates of a tier entry. Which card the entry is comes from its `tier`
@@ -231,8 +229,9 @@ fn cost_to_pricing(key: &str, cost: ModelCost) -> Option<ModelPricing> {
         cache_creation_input_token_cost: cost.cache_write.and_then(per_token),
         ..Default::default()
     };
+    let tiers = cost.tiers.as_array().map(Vec::as_slice).unwrap_or_default();
     if uses_kunavo_272k_card(key) {
-        if let Some((input, output, read)) = kunavo_272k_rates(&cost.tiers, &pricing) {
+        if let Some((input, output, read)) = kunavo_272k_rates(tiers, &pricing) {
             pricing.input_cost_per_token_above_272k_tokens = Some(input);
             pricing.output_cost_per_token_above_272k_tokens = Some(output);
             pricing.cache_read_input_token_cost_above_272k_tokens = Some(read);
@@ -247,8 +246,7 @@ fn cost_to_pricing(key: &str, cost: ModelCost) -> Option<ModelPricing> {
     //
     // Entries are decoded one at a time, so an unrelated or unknown tier is
     // ignored locally instead of rejecting the provider dataset.
-    let advertised_100k: Vec<&serde_json::Value> = cost
-        .tiers
+    let advertised_100k: Vec<&serde_json::Value> = tiers
         .iter()
         .filter(|entry| is_100k_context_tier(entry))
         .collect();
