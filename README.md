@@ -230,6 +230,8 @@ npx tokscale@latest --light
 
 That's it! This gives you the full interactive TUI experience with zero setup.
 
+On Bun-only environments (including NixOS without Node.js on `PATH`), use `bunx --bun tokscale@latest`. The `--bun` flag selects Bun's runtime before the package name; ordinary `bunx` respects the launcher's Node.js shebang. The Node.js launcher remains compatible with npm and Windows.
+
 > **Package Structure**: `tokscale` is an alias package (like [`swc`](https://www.npmjs.com/package/swc)) that installs `@tokscale/cli`. Both install the same CLI with the native Rust core (`@tokscale/core`) included.
 
 
