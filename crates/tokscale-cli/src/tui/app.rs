@@ -452,8 +452,7 @@ pub struct App {
     pub source_cache_persisting: bool,
 
     pub needs_reload: bool,
-    /// When set, the event loop clears the terminal buffer before the next
-    /// draw so diff-based rendering repaints every cell cleanly.
+    /// Invalidate the previous frame without clearing the physical display.
     pub needs_redraw: bool,
 
     pub dialog_stack: DialogStack,
@@ -700,6 +699,10 @@ impl App {
 
     pub fn set_background_loading(&mut self, loading: bool) {
         self.background_loading = loading;
+        if self.waiting_for_first_report() {
+            // A new attempt supersedes the previous cold-load error.
+            self.data.error = None;
+        }
         // Don't set data.loading - let cached data remain visible during background refresh
     }
 
@@ -783,6 +786,10 @@ impl App {
             .copied()
             .unwrap_or_else(|| get_model_color(model));
         self.theme.color(color)
+    }
+
+    pub fn waiting_for_first_report(&self) -> bool {
+        self.background_loading && self.data_version == 0 && !self.has_visible_data()
     }
 
     pub fn has_visible_data(&self) -> bool {
@@ -6964,7 +6971,20 @@ mod tests {
     }
 
     #[test]
-    fn test_update_data_and_manual_refresh_request_full_redraw() {
+    fn cold_load_waits_for_a_report_but_refresh_keeps_the_previous_result() {
+        let mut app = make_app();
+        app.set_background_loading(true);
+        assert!(app.waiting_for_first_report());
+        app.data.total_tokens = 1;
+        assert!(!app.waiting_for_first_report());
+        app.set_background_loading(false);
+        app.update_data(UsageData::default());
+        app.set_background_loading(true);
+        assert!(!app.waiting_for_first_report());
+    }
+
+    #[test]
+    fn test_background_and_manual_refresh_request_repaint() {
         let mut app = make_app();
         assert!(!app.needs_redraw);
 
@@ -6977,7 +6997,7 @@ mod tests {
     }
 
     #[test]
-    fn test_usage_background_fetch_completion_requests_full_redraw() {
+    fn test_usage_background_fetch_requests_repaint() {
         let mut app = make_app();
         app.needs_redraw = false;
         let (tx, rx) = std::sync::mpsc::channel();

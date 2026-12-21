@@ -46,7 +46,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     header::render(frame, app, chunks[0]);
 
-    if app.data.loading && !app.background_loading {
+    if (app.data.loading && !app.background_loading)
+        || (app.waiting_for_first_report()
+            && app.current_tab != Tab::Usage
+            && app.data.error.is_none())
+    {
         render_loading(frame, app, chunks[1]);
     } else if let Some(ref error) = app.data.error {
         render_error(frame, app, chunks[1], error);
@@ -146,6 +150,44 @@ mod tests {
     use super::*;
     use crate::tui::{App, Tab, TuiConfig};
     use crate::ui_glyphs::Glyphs;
+
+    #[test]
+    fn cold_load_renders_progress_on_retry_and_keeps_usage_available() {
+        let mut app = App::new_with_cached_data(TuiConfig::default(), None).unwrap();
+        app.current_tab = Tab::Daily;
+        app.settings.tui_language = crate::tui::i18n::TuiLanguage::En;
+        let loading = spinner::get_phase_message("parsing-sources", app.settings.tui_language);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut body = |app: &mut App| {
+            terminal.draw(|frame| render(frame, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(120)
+                .skip(3)
+                .take(22)
+                .flatten()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+
+        app.set_background_loading(true);
+        assert!(body(&mut app).contains(loading));
+        app.current_tab = Tab::Usage;
+        assert!(!body(&mut app).contains(loading));
+        app.current_tab = Tab::Daily;
+        app.set_background_loading(false);
+        app.set_error(Some("old failure".into()));
+        assert!(body(&mut app).contains("old failure"));
+
+        app.set_background_loading(true);
+        let retry = body(&mut app);
+        assert!(retry.contains(loading));
+        assert!(!retry.contains("old failure"));
+        app.set_error(Some("new failure".into()));
+        assert!(body(&mut app).contains("new failure"));
+    }
 
     #[test]
     fn every_tab_renders_with_both_glyph_sets() {
