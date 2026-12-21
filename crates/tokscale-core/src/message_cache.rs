@@ -1376,6 +1376,8 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             forked_child_replay_session_id: state.forked_child_replay_session_id,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
+            headless_hint_model: None,
+            headless_hint_provider: None,
             session_workspace_key: state.session_workspace_key,
             session_workspace_label: state.session_workspace_label,
             forked_child_waiting_for_turn_context: state.forked_child_waiting_for_turn_context,
@@ -1521,6 +1523,8 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             forked_child_replay_session_id: state.forked_child_replay_session_id,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
+            headless_hint_model: None,
+            headless_hint_provider: None,
             session_workspace_key: state.session_workspace_key,
             session_workspace_label: state.session_workspace_label,
             forked_child_waiting_for_turn_context: state.forked_child_waiting_for_turn_context,
@@ -1670,6 +1674,8 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             forked_child_replay_session_id: state.forked_child_replay_session_id,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
+            headless_hint_model: None,
+            headless_hint_provider: None,
             session_workspace_key: state.session_workspace_key,
             session_workspace_label: state.session_workspace_label,
             forked_child_waiting_for_turn_context: state.forked_child_waiting_for_turn_context,
@@ -2353,7 +2359,8 @@ fn parser_version(client: ClientId) -> u32 {
         // `has_own_turn_context`. A finished review never rewrites its parent,
         // so a warm v19 entry would keep reporting it without the parser running.
         // v20->v21: preserve exact token_count response evidence across scans.
-        ClientId::Codex => 21,
+        // v21->v22: apply recorded model/provider hints in headless captures.
+        ClientId::Codex => 22,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -6521,7 +6528,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 21);
+        assert_eq!(identity.parser_version, 22);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -8170,8 +8177,92 @@ mod tests {
         // v20->v21 keeps confirmed response IDs for local Magpie attribution.
         // Each bump is what stops an existing cache from replaying the old
         // rows, so it has to be asserted rather than assumed.
-        assert_eq!(parser_version(ClientId::Codex), 21);
+        // v21->v22 reparses headless captures with recorded attribution hints.
+        assert_eq!(parser_version(ClientId::Codex), 22);
         assert_eq!(parser_version(ClientId::Claude), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_reparses_v21_headless_cache_with_attribution_hints() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let capture = home
+            .path()
+            .join(".config/tokscale/headless/codex/capture.jsonl");
+        fs::create_dir_all(capture.parent().unwrap()).unwrap();
+        fs::write(
+            &capture,
+            concat!(
+                r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#, "
+",
+                r#"{"type":"thread.started","thread_id":"00000000-0000-0000-0000-000000000105"}"#, "
+",
+                r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#, "
+",
+            ),
+        )
+        .unwrap();
+        let old_identity = CacheIdentity::for_client_at_version(ClientId::Codex, 21);
+        let fingerprint = SourceFingerprint::from_path(&capture).unwrap();
+        let stale_message = UnifiedMessage::new(
+            "codex",
+            "unknown",
+            "openai",
+            "00000000-0000-0000-0000-000000000105",
+            1_775_100_000_000,
+            TokenBreakdown {
+                input: 80,
+                cache_read: 20,
+                output: 5,
+                ..Default::default()
+            },
+            0.0,
+        );
+        let shard = cache_shard_path(old_identity, &capture);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(
+            &shard,
+            old_identity,
+            &[CachedSourceEntry::new(
+                old_identity,
+                &capture,
+                fingerprint.clone(),
+                vec![stale_message],
+                Vec::new(),
+                Some(CodexIncrementalCache {
+                    state: CodexParseState::default(),
+                    consumed_offset: fingerprint.size,
+                    ends_with_newline: true,
+                    prefix_hash: fingerprint.content_hash,
+                }),
+            )],
+            MAX_CACHE_SHARD_BYTES,
+        )
+        .unwrap();
+
+        let scan = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["codex".into()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        let rebuilt = scan();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].model_id, "muse-glimmer-1.5:latest");
+        assert_eq!(rebuilt[0].provider_id, "ollama");
+        assert_eq!(
+            (
+                rebuilt[0].tokens.input,
+                rebuilt[0].tokens.cache_read,
+                rebuilt[0].tokens.output
+            ),
+            (80, 20, 5)
+        );
+        assert_eq!(scan(), rebuilt);
     }
 
     #[test]
@@ -10046,7 +10137,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 21);
+        assert_eq!(cached.parser_version, 22);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -10154,11 +10245,11 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v21 replacement");
-        assert_eq!(fresh_entry.parser_version, 21);
+            .expect("the production scan must persist the rebuilt shard");
+        assert_eq!(fresh_entry.parser_version, 22);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
-            "the v19 replacement must carry valid incremental metadata"
+            "the rebuilt shard must carry valid incremental metadata"
         );
 
         // Scan again through the same production path and verify that the
@@ -10274,11 +10365,11 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v21 replacement");
-        assert_eq!(fresh_entry.parser_version, 21);
+            .expect("the production scan must persist the rebuilt shard");
+        assert_eq!(fresh_entry.parser_version, 22);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
-            "the v19 replacement must carry valid incremental metadata"
+            "the rebuilt shard must carry valid incremental metadata"
         );
 
         // Scan again through the same production path and verify that the
@@ -10367,7 +10458,7 @@ mod tests {
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 21);
+        assert_eq!(entry.parser_version, 22);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
