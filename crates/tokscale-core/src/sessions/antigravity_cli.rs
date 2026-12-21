@@ -58,14 +58,22 @@
 //! server-supplied name that gets renamed (`Gemini 3 Flash` → `Gemini 3.5 Flash
 //! (High)`) and could be localized.
 
-use super::utils::{open_readonly_sqlite_opt, sqlite_for_each_row_on, SqliteScan};
+use super::utils::{
+    open_readonly_sqlite_opt, parse_timestamp_str, read_bounded_jsonl_line, sqlite_for_each_row_on,
+    BoundedJsonlRead, SqliteScan,
+};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::{pricing, provider_identity, TokenBreakdown};
 use rusqlite::Connection;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::ops::RangeInclusive;
 use std::path::Path;
+
+const MAX_ANTIGRAVITY_TRANSCRIPT_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bump when parsing behavior for Antigravity generation databases changes.
 /// The CLI and IDE extension clients share this parser and cache generation.
@@ -74,7 +82,10 @@ use std::path::Path;
 /// aliases at parse time (including `SessionModels` shared-label recovery),
 /// so unchanged databases carrying raw internal IDs must invalidate cached v2
 /// rows and warm derived totals.
-pub const ANTIGRAVITY_DB_PARSER_BASE_VERSION: u32 = 3;
+/// v3->v4: add bounded `brain/<conv>/.system_generated/logs/transcript.jsonl`
+/// fallback for DB-less or empty-DB sessions, so bump `parser_generation()`
+/// to invalidate warm TUI aggregate caches.
+pub const ANTIGRAVITY_DB_PARSER_BASE_VERSION: u32 = 4;
 
 /// Parse an Antigravity CLI conversation database.
 pub fn parse_antigravity_cli_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -100,6 +111,199 @@ pub fn parse_antigravity_extension_file_with_v1(
     path: &Path,
 ) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool) {
     parse_antigravity_db_file_with_v1(path, "antigravity-extension")
+}
+
+/// Extract the conversation session id from an Antigravity transcript path
+/// shaped as `.../brain/<conv_id>/.system_generated/logs/transcript.jsonl`.
+pub fn antigravity_transcript_session_id(path: &Path) -> Option<String> {
+    let logs_dir = path.parent()?;
+    if logs_dir.file_name().and_then(|name| name.to_str()) != Some("logs") {
+        return None;
+    }
+    let sys_gen_dir = logs_dir.parent()?;
+    if sys_gen_dir.file_name().and_then(|name| name.to_str()) != Some(".system_generated") {
+        return None;
+    }
+    let conv_dir = sys_gen_dir.parent()?;
+    let session_id = conv_dir.file_name()?.to_str()?.trim();
+    (!session_id.is_empty()).then(|| session_id.to_string())
+}
+
+fn transcript_non_neg_i64(value: Option<&Value>) -> i64 {
+    let Some(val) = value else {
+        return 0;
+    };
+    if let Some(n) = val.as_i64() {
+        return n.max(0);
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).unwrap_or(i64::MAX);
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(n) = s.trim().parse::<i64>() {
+            return n.max(0);
+        }
+        if let Ok(u) = s.trim().parse::<u64>() {
+            return i64::try_from(u).unwrap_or(i64::MAX);
+        }
+    }
+    0
+}
+
+/// Parse an Antigravity `brain/<conv>/.system_generated/logs/transcript.jsonl`
+/// fallback file when no `gen_metadata` database covers the conversation.
+///
+/// Only `type == "PLANNER_RESPONSE"` lines are counted (`CHECKPOINT` events hold
+/// context-compaction metadata stored in SQLite `steps` rather than
+/// `gen_metadata`, so excluding them keeps the fallback 1:1 with database
+/// generation rows). Fallback rows carry no workspace attribution because
+/// `transcript.jsonl` lacks `trajectory_metadata_blob`. Returns
+/// `(messages, read_ok)`; a skipped or unreadable record makes coverage incomplete.
+pub fn parse_antigravity_transcript_file(
+    path: &Path,
+    client: &'static str,
+) -> (Vec<UnifiedMessage>, bool) {
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), false);
+    };
+
+    let session_id =
+        antigravity_transcript_session_id(path).unwrap_or_else(|| "unknown".to_string());
+    let fallback_ms = file_modified_ms(path);
+
+    parse_antigravity_transcript_reader(
+        BufReader::new(file),
+        &session_id,
+        fallback_ms,
+        client,
+        MAX_ANTIGRAVITY_TRANSCRIPT_RECORD_BYTES,
+    )
+}
+
+fn parse_antigravity_transcript_reader<R: BufRead>(
+    mut reader: R,
+    session_id: &str,
+    fallback_ms: i64,
+    client: &'static str,
+    max_record_bytes: usize,
+) -> (Vec<UnifiedMessage>, bool) {
+    let mut messages = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut last_known_model: Option<String> = None;
+    let mut line = String::with_capacity(4096);
+    let mut line_idx: usize = 0;
+    let mut read_ok = true;
+
+    loop {
+        match read_bounded_jsonl_line(&mut reader, &mut line, max_record_bytes) {
+            Ok(BoundedJsonlRead::Eof) => break,
+            Ok(BoundedJsonlRead::Oversized(_)) => {
+                // Without parsing the whole record, we cannot rule out usage.
+                read_ok = false;
+                line_idx += 1;
+                continue;
+            }
+            Ok(BoundedJsonlRead::Line(_)) => {}
+            Err(_) => {
+                return (messages, false);
+            }
+        }
+
+        let current_line_idx = line_idx;
+        line_idx += 1;
+
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            read_ok = false;
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+
+        let line_model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        if let Some(model) = line_model {
+            last_known_model = Some(model.to_string());
+        }
+
+        let input = transcript_non_neg_i64(obj.get("input_tokens"));
+        let cache_read = transcript_non_neg_i64(obj.get("cache_read_tokens"));
+        let cache_write = transcript_non_neg_i64(
+            obj.get("cache_write_tokens")
+                .or_else(|| obj.get("cache_creation_tokens")),
+        );
+        let total_output = transcript_non_neg_i64(obj.get("output_tokens"));
+        let explicit_reasoning = obj
+            .get("thinking_output_tokens")
+            .map(|val| transcript_non_neg_i64(Some(val)));
+        let explicit_resp_out = obj
+            .get("response_output_tokens")
+            .map(|val| transcript_non_neg_i64(Some(val)));
+        let (output, reasoning) = match (explicit_reasoning, explicit_resp_out) {
+            (Some(reas), Some(resp)) => (resp, reas),
+            (Some(reas), None) => {
+                let capped_reas = reas.min(total_output);
+                (total_output - capped_reas, capped_reas)
+            }
+            (None, Some(resp)) => (resp, 0),
+            (None, None) => (total_output, 0),
+        };
+
+        if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reasoning == 0 {
+            continue;
+        }
+
+        let dedup_key = match obj.get("step_index").and_then(Value::as_i64) {
+            Some(step_index) => format!("antigravity-transcript:{session_id}:step:{step_index}"),
+            None => format!("antigravity-transcript:{session_id}:line:{current_line_idx}"),
+        };
+        if !seen_keys.insert(dedup_key.clone()) {
+            continue;
+        }
+
+        let timestamp = obj
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp_str)
+            .unwrap_or(fallback_ms);
+
+        let model_raw = line_model
+            .or(last_known_model.as_deref())
+            .unwrap_or("unknown");
+        let model_id = pricing::aliases::resolve_alias(model_raw)
+            .unwrap_or(model_raw)
+            .to_string();
+        let provider_id = provider_identity::inferred_provider_from_model(&model_id)
+            .unwrap_or("antigravity")
+            .to_string();
+
+        messages.push(UnifiedMessage::new_with_dedup(
+            client,
+            model_id,
+            provider_id,
+            session_id,
+            timestamp,
+            TokenBreakdown {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cache_write_1h: 0,
+                reasoning,
+            },
+            0.0,
+            Some(dedup_key),
+        ));
+    }
+
+    (messages, read_ok)
 }
 
 fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
@@ -3264,5 +3468,143 @@ mod tests {
         assert_eq!(messages[3].model_id, "gemini-4-argon");
         assert_eq!(messages[4].model_id, "gemini-4-argon");
         assert!(messages.iter().all(|m| m.provider_id == "google"));
+    }
+
+    #[test]
+    fn parses_transcript_jsonl_planner_responses_and_ignores_other_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let tr = dir
+            .path()
+            .join("brain/conv-123/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        let content = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-07T04:00:00Z","content":"hello"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"CHECKPOINT","status":"DONE","created_at":"2026-12-07T04:00:01Z","input_tokens":500,"output_tokens":50}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T04:01:00Z","model":"gemini-4-neon","input_tokens":1000,"cache_read_tokens":200,"output_tokens":300,"thinking_output_tokens":120}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T04:01:00Z","model":"gemini-4-neon","input_tokens":1000,"cache_read_tokens":200,"output_tokens":300,"thinking_output_tokens":120}"#,
+            "\n",
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T04:02:00Z","input_tokens":40,"output_tokens":10}"#,
+            "\n",
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T04:03:00Z","model":"gemini-4-neon","input_tokens":50,"output_tokens":5,"thinking_output_tokens":10}"#,
+            "\n"
+        );
+        std::fs::write(&tr, content).unwrap();
+
+        let (messages, ok) = parse_antigravity_transcript_file(&tr, "antigravity-cli");
+        assert!(ok);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].client, "antigravity-cli");
+        assert_eq!(messages[0].session_id, "conv-123");
+        assert_eq!(messages[0].model_id, "gemini-4-neon");
+        assert_eq!(messages[0].provider_id, "google");
+        assert_eq!(messages[0].tokens.input, 1000);
+        assert_eq!(messages[0].tokens.cache_read, 200);
+        assert_eq!(messages[0].tokens.output, 180);
+        assert_eq!(messages[0].tokens.reasoning, 120);
+        assert_eq!(
+            messages[0].dedup_key.as_deref(),
+            Some("antigravity-transcript:conv-123:step:2")
+        );
+
+        assert_eq!(messages[1].model_id, "gemini-4-neon");
+        assert_eq!(messages[1].tokens.input, 40);
+        assert_eq!(messages[1].tokens.output, 10);
+
+        // Reasoning exceeding output is capped so output + reasoning never exceeds reported output.
+        assert_eq!(messages[2].tokens.input, 50);
+        assert_eq!(messages[2].tokens.output, 0);
+        assert_eq!(messages[2].tokens.reasoning, 5);
+        assert_eq!(messages[2].tokens.total(), 55);
+    }
+
+    #[test]
+    fn transcript_jsonl_marks_oversized_records_incomplete_and_continues() {
+        let padding = "x".repeat(400);
+        let oversized = format!(
+            r#"{{"step_index":1,"type":"PLANNER_RESPONSE","content":"{padding}","input_tokens":999}}"#
+        );
+        let valid = r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-07T04:01:00Z","model":"gemini-4-neon","input_tokens":120,"output_tokens":30}"#;
+        let payload = format!("{oversized}\n{valid}\n");
+
+        let (messages, ok) = parse_antigravity_transcript_reader(
+            std::io::Cursor::new(payload.into_bytes()),
+            "conv-oversized",
+            1_700_000_000_000,
+            "antigravity-cli",
+            256,
+        );
+        assert!(!ok);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 120);
+        assert_eq!(messages[0].tokens.output, 30);
+    }
+
+    #[test]
+    fn malformed_transcript_record_does_not_hide_later_usage_or_establish_coverage() {
+        let payload = concat!(
+            "{\"type\":\"PLANNER_RESPONSE\",\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon","input_tokens":120}"#,
+        );
+        let (messages, ok) = parse_antigravity_transcript_reader(
+            std::io::Cursor::new(payload.as_bytes()),
+            "conv-malformed",
+            1_700_000_000_000,
+            "antigravity-cli",
+            256,
+        );
+        assert!(!ok);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 120);
+    }
+
+    #[test]
+    fn transcript_jsonl_propagates_mid_file_read_error() {
+        struct FailingTailReader {
+            first: std::io::Cursor<Vec<u8>>,
+            failed: bool,
+        }
+
+        impl std::io::Read for FailingTailReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.first.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                if !self.failed {
+                    self.failed = true;
+                    return Err(std::io::Error::other("simulated disk read error"));
+                }
+                Ok(0)
+            }
+        }
+
+        let first_line = b"{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-07T04:01:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":50,\"output_tokens\":10}\n".to_vec();
+        let reader = BufReader::new(FailingTailReader {
+            first: std::io::Cursor::new(first_line),
+            failed: false,
+        });
+
+        let (messages, ok) = parse_antigravity_transcript_reader(
+            reader,
+            "conv-err",
+            1_700_000_000_000,
+            "antigravity-cli",
+            MAX_ANTIGRAVITY_TRANSCRIPT_RECORD_BYTES,
+        );
+        assert!(!ok);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 50);
+    }
+
+    #[test]
+    fn unreadable_transcript_file_returns_false_status() {
+        let missing =
+            Path::new("/nonexistent/brain/conv-1/.system_generated/logs/transcript.jsonl");
+        let (messages, ok) = parse_antigravity_transcript_file(missing, "antigravity-cli");
+        assert!(!ok);
+        assert!(messages.is_empty());
     }
 }

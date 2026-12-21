@@ -72,6 +72,7 @@ pub(crate) struct ShutdownUsage {
     pub(crate) cache_read: i64,
     pub(crate) cache_write: i64,
     pub(crate) reasoning: i64,
+    pub(crate) output_includes_reasoning: bool,
 }
 
 /// The five token buckets a shutdown record reports, in a fixed order so
@@ -158,24 +159,35 @@ pub(crate) fn shutdown_deltas(
     // says; the sort is stable, so records sharing a timestamp keep file order.
     snapshots.sort_by_key(|snapshot| snapshot.timestamp_ms);
 
-    let mut peaks: HashMap<String, UsageBuckets> = HashMap::new();
+    let mut peaks: HashMap<String, (UsageBuckets, bool)> = HashMap::new();
     let mut deltas = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
+    for mut snapshot in snapshots {
         let current = snapshot.buckets();
         let baseline = match peaks.get(&snapshot.model) {
             Some(peak) => Some(*peak),
-            None if complete_from_start => Some(UsageBuckets::default()),
+            None if complete_from_start => Some((UsageBuckets::default(), true)),
             None => None,
         };
 
-        let peak = peaks.entry(snapshot.model.clone()).or_insert(current);
+        let (peak, peak_proven) = peaks
+            .entry(snapshot.model.clone())
+            .or_insert((current, snapshot.output_includes_reasoning));
+        // Evidence belongs to the output/reasoning peak, not to the latest
+        // event. A replay cannot change it; a mixed advancing peak has no
+        // single endpoint that proves the overlap.
+        let proves_endpoint =
+            snapshot.output_includes_reasoning && current[1] >= peak[1] && current[4] >= peak[4];
+        if current[1] > peak[1] || current[4] > peak[4] {
+            *peak_proven = proves_endpoint;
+        }
         for (index, value) in current.iter().enumerate() {
             peak[index] = peak[index].max(*value);
         }
 
-        let Some(baseline) = baseline else {
+        let Some((baseline, baseline_proven)) = baseline else {
             continue;
         };
+        snapshot.output_includes_reasoning = baseline_proven && proves_endpoint;
         let mut delta = UsageBuckets::default();
         for (index, value) in current.iter().enumerate() {
             delta[index] = value.saturating_sub(baseline[index]).max(0);
@@ -199,7 +211,7 @@ pub(crate) fn shutdown_deltas(
     // the emitted bucket totals still match the final cache high-water. Newest
     // authorized increments receive the reclassification first; no increment
     // can hold more cache reads than inclusive input.
-    for (model, peak) in &peaks {
+    for (model, (peak, _)) in &peaks {
         let target_cache = peak[2].min(peak[0]);
         let assigned_cache: i64 = deltas
             .iter()
@@ -228,7 +240,7 @@ pub(crate) fn shutdown_deltas(
     // baseline back to the residual and re-date it to `created_at`.
     let consumed = peaks
         .values()
-        .fold(UsageBuckets::default(), |mut total, peak| {
+        .fold(UsageBuckets::default(), |mut total, (peak, _)| {
             for (index, value) in peak.iter().enumerate() {
                 total[index] = total[index].saturating_add(*value);
             }
@@ -566,16 +578,34 @@ pub(crate) fn collect_shutdown_usage(event: &Value, out: &mut Vec<ShutdownUsage>
             "" | "auto" => current_model.clone(),
             _ => Some(tracker_model.clone()),
         };
+        let output = read("outputTokens");
+        let output_includes_reasoning = entry
+            .get("tokenDetails")
+            .and_then(Value::as_object)
+            .is_some_and(|details| {
+                details.keys().all(|name| {
+                    matches!(
+                        name.as_str(),
+                        "input" | "cache_read" | "cache_write" | "output"
+                    )
+                }) && details
+                    .get("output")
+                    .and_then(|detail| detail.get("tokenCount"))
+                    .and_then(Value::as_i64)
+                    == Some(output)
+                    && read("reasoningTokens") <= output
+            });
         let shutdown = ShutdownUsage {
             event_id: event_id.clone(),
             timestamp_ms,
             model: tracker_model,
             attributed_model,
             input: read("inputTokens"),
-            output: read("outputTokens"),
+            output,
             cache_read: read("cacheReadTokens"),
             cache_write: read("cacheWriteTokens"),
             reasoning: read("reasoningTokens"),
+            output_includes_reasoning,
         };
         if shutdown.input == 0
             && shutdown.output == 0

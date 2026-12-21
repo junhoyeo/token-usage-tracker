@@ -741,7 +741,7 @@ describe("planAntigravityTransition generation boundary", () => {
       totals: { costIsComplete: true },
     },
   ];
-  const stored = (count: Count) => {
+  const stored = (count: Count, modelId: string = MODEL) => {
     const cell = {
       ...count.tokens,
       tokens: Object.values(count.tokens).reduce((sum, n) => sum + n, 0),
@@ -751,7 +751,7 @@ describe("planAntigravityTransition generation boundary", () => {
     return [
       {
         date: DATE,
-        sourceBreakdown: { "antigravity-cli": { ...cell, models: { [MODEL]: cell } } },
+        sourceBreakdown: { "antigravity-cli": { ...cell, models: { [modelId]: cell } } },
       },
     ];
   };
@@ -788,6 +788,62 @@ describe("planAntigravityTransition generation boundary", () => {
     expect(plan.mode).toBe("replace");
     expect(plan.parserVersions).toEqual(pins(GEN));
     expect(plan.recountCostReduction).toBeCloseTo(0.3, 8);
+  });
+
+  it("uses a DB-only day proof beside newly discovered transcript usage", () => {
+    const transcriptDate = "2026-08-11";
+    const transcript = day(transcriptDate, "antigravity-cli", 30, 0.1);
+    transcript.clients[0].tokens.cacheWrite = 10;
+    const args = {
+      ...baseArgs(),
+      persistedVersions: pins(PREVIOUS),
+      recountProofs: proof,
+      contributions: [...snapshot(correctedCount), transcript],
+      existingDays: stored(previousCount),
+    };
+    const plan = planAntigravityTransition(args);
+    expect(plan.mode).toBe("replace");
+    expect(plan.parserVersions).toEqual(pins(GEN));
+    expect(plan.layouts?.["antigravity-cli"]?.[transcriptDate]).toMatchObject({
+      tokens: 40,
+      cacheWrite: 10,
+    });
+    expect(plan.recountCostReduction).toBeUndefined();
+
+    // Identical lifetime totals stored on another day are not evidence for
+    // a partial recount. The original credit must still be covered.
+    const differentDate = stored(previousCount).map((row) => ({ ...row, date: "2026-08-09" }));
+    expect(planAntigravityTransition({ ...args, existingDays: differentDate }).mode).toBe("freeze");
+    // A day with new fallback usage cannot stand in as a DB-only proof.
+    expect(planAntigravityTransition({
+      ...args,
+      contributions: [...snapshot(correctedCount), { ...transcript, date: DATE }],
+    }).mode).toBe("freeze");
+  });
+
+  it("does not spend credit from a re-attributed model in a partial proof", () => {
+    const oldModel = "gemini-default";
+    const zero = { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }, cost: 0, messages: 0 };
+    const old = stored(previousCount, oldModel);
+    const movesModel = {
+      "antigravity-cli": {
+        [DATE]: {
+          [oldModel]: { previous: previousCount, corrected: zero },
+          [MODEL]: { previous: zero, corrected: correctedCount },
+        },
+      },
+    };
+    const args = {
+      ...baseArgs(),
+      persistedVersions: pins(PREVIOUS),
+      existingDays: old,
+      recountProofs: movesModel,
+    };
+    expect(planAntigravityTransition({ ...args, contributions: snapshot(correctedCount) }).mode).toBe("replace");
+    expect(planAntigravityTransition({
+      ...args,
+      contributions: [...snapshot(correctedCount), day("2026-08-11", "antigravity-cli", 30, 0.1)],
+    }).mode).toBe("freeze");
   });
 
   it("leaves the device on the previous generation when a registered snapshot freezes", () => {

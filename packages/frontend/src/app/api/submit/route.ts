@@ -45,6 +45,7 @@ import {
 } from "@/lib/db/dailyBreakdownReported";
 import {
   addClientBreakdownIncrement,
+  applyCopilotOutputRecountToCell,
   applyRecountProofToCell,
   foldParserClientSnapshot,
   planParserHighWaterSubmission,
@@ -950,7 +951,7 @@ export async function POST(request: Request) {
         const label = ownValue(SOURCE_DISPLAY_NAMES, client) ?? client;
         if (plan.mode === "baseline-legacy") {
           warnings.push(
-            `Established the ${label} parser generation ${supportedVersion} baseline; existing same-device history was preserved and only bounded growth was added.`
+            `Established the ${label} parser generation ${plan.nextState?.version ?? supportedVersion} baseline; existing same-device history was preserved and only bounded growth was added.`
           );
         } else if (plan.mode === "replace") {
           warnings.push(
@@ -1260,21 +1261,15 @@ export async function POST(request: Request) {
               foldParserClientSnapshot([incomingDay], client),
               incomingDay.date
             );
-            const { cell, removed, changed, costProven, costDeferred } = applyRecountProofToCell(
-              stored,
-              proofDay,
-              submitted,
-              {
-                transition: plan.recountTransition === true,
-                residueModels: ownValue(
-                  plan.residueDays ?? {},
-                  incomingDay.date
-                ),
-                costIsComplete: incomingCostIsComplete,
-                storedCostIsFloor: stored.provenance?.costIsComplete === false,
-                costUnsafeModels: new Set(plan.recountCostUnsafeModels ?? []),
-              }
-            );
+            const { cell, removed, changed, costProven, costDeferred } = client === "copilot"
+              ? applyCopilotOutputRecountToCell(stored, proofDay)
+              : applyRecountProofToCell(stored, proofDay, submitted, {
+                  transition: plan.recountTransition === true,
+                  residueModels: ownValue(plan.residueDays ?? {}, incomingDay.date),
+                  costIsComplete: incomingCostIsComplete,
+                  storedCostIsFloor: stored.provenance?.costIsComplete === false,
+                  costUnsafeModels: new Set(plan.recountCostUnsafeModels ?? []),
+                });
             if (incomingCostIsComplete && costProven) provenCostClients.add(client);
             if (costDeferred) deferredCostClients.add(client);
             if (!changed) continue;

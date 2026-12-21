@@ -2390,7 +2390,10 @@ fn parser_version(client: ClientId) -> u32 {
         // v12->v13: attribute OTEL usage to workspaces.
         // v13->v14: record whether OTEL has the input counts needed for cache hit rate.
         // v14->v15: recover cache hit rates from complete duplicate OTEL snapshots.
-        ClientId::Copilot => 15,
+        // v15->v16: subtract inclusive reasoning_tokens from output_tokens in
+        // Copilot session-store.db and session-state events so reasoning tokens are
+        // not double-counted.
+        ClientId::Copilot => 16,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -8630,7 +8633,7 @@ mod tests {
 
     #[test]
     fn test_copilot_parser_version_invalidates_pre_coverage_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 15);
+        assert_eq!(parser_version(ClientId::Copilot), 16);
     }
 
     #[test]
@@ -13861,15 +13864,15 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 4);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 3);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 5);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 4);
 
-        for stale_version in [1, 2, 3] {
+        for stale_version in [1, 2, 3, 4] {
             let stale_generation = parser_generation_for_versions(
                 ClientId::ALL.iter().copied().map(|c| {
-                    if c == ClientId::Antigravity
-                        || c == ClientId::AntigravityCli
-                        || c == ClientId::AntigravityExtension
+                    if (c == ClientId::Antigravity && stale_version < 3)
+                        || (c == ClientId::AntigravityCli && stale_version < 5)
+                        || (c == ClientId::AntigravityExtension && stale_version < 4)
                     {
                         stale_version
                     } else {
@@ -13882,8 +13885,8 @@ mod tests {
             assert_ne!(
                 parser_generation(),
                 stale_generation,
-                "the current Antigravity family must invalidate v{stale_version} parser_generation(), \
-                 preventing stale warm caches from reusing pre-Orca totals"
+                "bumping Antigravity DB family to base v4 must invalidate v{stale_version} parser_generation(), \
+                 preventing stale warm caches from reusing pre-transcript totals"
             );
         }
     }

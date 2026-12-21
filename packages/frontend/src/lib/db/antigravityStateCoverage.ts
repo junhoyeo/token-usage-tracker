@@ -7,7 +7,7 @@ import {
   type RecountProofCell,
   type RecountProofEntry,
 } from "./parserHighWater";
-import { ownValue } from "../safeRecord";
+import { createSafeRecord, ownValue } from "../safeRecord";
 
 export const ANTIGRAVITY_FAMILY = [
   "antigravity",
@@ -16,8 +16,13 @@ export const ANTIGRAVITY_FAMILY = [
 ] as const;
 
 export type AntigravityClient = (typeof ANTIGRAVITY_FAMILY)[number];
+interface ValidatedAntigravityRecount {
+  days: ClientRecountProof;
+  coversSubmittedLayout: boolean;
+}
+
 export type AntigravityRecountProofs = Partial<
-  Record<AntigravityClient, ClientRecountProof>
+  Record<AntigravityClient, ValidatedAntigravityRecount>
 >;
 
 const PROOF_COST_TOLERANCE = 1e-6;
@@ -155,10 +160,15 @@ export function validateAntigravityRecountProof(
   client: AntigravityClient,
   proof: ClientRecountProof | undefined,
   layoutDays: Record<string, ClientBreakdownData>,
-): ClientRecountProof | undefined {
-  if (!proof) return undefined;
-  const dates = new Set([...Object.keys(proof), ...Object.keys(layoutDays)]);
-  for (const date of dates) {
+): ValidatedAntigravityRecount | undefined {
+  if (!proof || Object.keys(proof).length === 0) return undefined;
+  const coversSubmittedLayout = Object.keys(layoutDays).every((date) => ownValue(proof, date) !== undefined);
+  // The SQLite lanes may now include transcript-only usage. The old parser
+  // never saw those days' full layout; only the date/model proofs supplied
+  // for independently reconstructed database days can be used.
+  if (!coversSubmittedLayout && client === "antigravity") return undefined;
+  const days = createSafeRecord<Record<string, RecountProofEntry>>();
+  for (const date of Object.keys(proof)) {
     const proofModels = ownValue(proof, date) ?? {};
     const submittedModels = modelsForHighWater(ownValue(layoutDays, date));
     const modelIds = new Set([
@@ -167,6 +177,7 @@ export function validateAntigravityRecountProof(
     ]);
     const dayPrev = emptyCoverage();
     const dayCorr = emptyCoverage();
+    let modelAttributionChanged = false;
 
     for (const modelId of modelIds) {
       const entry = ownValue(proofModels, modelId);
@@ -178,9 +189,18 @@ export function validateAntigravityRecountProof(
       ) {
         return undefined;
       }
-      addCoverage(dayPrev, usageToCoverage(entry.previous));
-      addCoverage(dayCorr, usageToCoverage(entry.corrected));
+      const prev = usageToCoverage(entry.previous);
       const corr = usageToCoverage(entry.corrected);
+      addCoverage(dayPrev, prev);
+      addCoverage(dayCorr, corr);
+      // An older model ID disappearing or a new ID appearing can be ordinary
+      // re-attribution. A partial proof must not subtract from the old ID
+      // without carrying its unchanged usage to the new one.
+      if (!coversSubmittedLayout && (
+        sameCoverage(prev, emptyCoverage()) ||
+        sameCoverage(corr, emptyCoverage()) ||
+        !validAntigravityDayInvariants(client, prev, corr)
+      )) modelAttributionChanged = true;
       if (!model) {
         if (
           !sameCoverage(corr, emptyCoverage()) ||
@@ -203,19 +223,22 @@ export function validateAntigravityRecountProof(
     if (!validAntigravityDayInvariants(client, dayPrev, dayCorr)) {
       return undefined;
     }
+    if (!modelAttributionChanged) days[date] = proofModels;
   }
-  return proof;
+  return Object.keys(days).length > 0 ? { days, coversSubmittedLayout } : undefined;
 }
 
 function findMatchingProofEntry(
   proofModels: Record<string, RecountProofEntry>,
   modelId: string,
   modelCoverage: Coverage,
+  allowModelReattribution: boolean,
 ): RecountProofEntry | undefined {
   const exact = ownValue(proofModels, modelId);
   if (exact && sameCoverage(modelCoverage, usageToCoverage(exact.previous))) {
     return exact;
   }
+  if (!allowModelReattribution) return undefined;
   if (modelId === "__legacy_cell__") {
     const entries = Object.values(proofModels).filter((entry) =>
       sameCoverage(modelCoverage, usageToCoverage(entry.previous)),
@@ -234,7 +257,7 @@ function findMatchingProofEntry(
 function adjustCellWithRecountProof(
   cell: ClientBreakdownData | undefined,
   date: string | undefined,
-  proof: ClientRecountProof | undefined,
+  proof: ValidatedAntigravityRecount | undefined,
 ): {
   cell: ClientBreakdownData | undefined;
   removedDelta: Coverage;
@@ -243,7 +266,7 @@ function adjustCellWithRecountProof(
   if (!cell || !date || !proof) {
     return { cell, removedDelta: emptyCoverage(), removedCost: 0 };
   }
-  const proofModels = ownValue(proof, date);
+  const proofModels = ownValue(proof.days, date);
   if (!proofModels) {
     return { cell, removedDelta: emptyCoverage(), removedCost: 0 };
   }
@@ -256,28 +279,30 @@ function adjustCellWithRecountProof(
 
   for (const [modelId, model] of Object.entries(models)) {
     const modelCov = modelToCoverage(model);
-    const entry = findMatchingProofEntry(proofModels, modelId, modelCov);
+    const entry = findMatchingProofEntry(proofModels, modelId, modelCov, proof.coversSubmittedLayout);
     if (entry) {
       const prevCov = usageToCoverage(entry.previous);
       const corrCov = usageToCoverage(entry.corrected);
       if (
         !sameCoverage(prevCov, corrCov) ||
-        Math.abs(entry.previous.cost - entry.corrected.cost) >
-          PROOF_COST_TOLERANCE
+        (proof.coversSubmittedLayout &&
+          Math.abs(entry.previous.cost - entry.corrected.cost) > PROOF_COST_TOLERANCE)
       ) {
         changed = true;
       }
       for (const field of COVERAGE_FIELDS) {
         removedDelta[field] += prevCov[field] - corrCov[field];
       }
-      removedCost += Math.max(0, entry.previous.cost - entry.corrected.cost);
+      if (proof.coversSubmittedLayout) {
+        removedCost += Math.max(0, entry.previous.cost - entry.corrected.cost);
+      }
       if (sameCoverage(corrCov, emptyCoverage()) && entry.corrected.cost === 0) {
         continue;
       }
       adjustedModels[modelId] = {
         ...model,
         ...corrCov,
-        cost: entry.corrected.cost,
+        cost: proof.coversSubmittedLayout ? entry.corrected.cost : model.cost,
       };
       addCoverage(nextTotal, corrCov);
     } else {
@@ -512,7 +537,7 @@ export function antigravityPriorCoverage(
       ownValue(breakdown, client),
     );
     const rawClientCoverage = coverage(rawClientCells);
-    const proofTotals = proof ? sumProofTotals(proof) : undefined;
+    const proofTotals = proof?.coversSubmittedLayout ? sumProofTotals(proof.days) : undefined;
 
     if (
       proofTotals &&
@@ -536,7 +561,7 @@ export function antigravityPriorCoverage(
       if (firstIdx !== -1) {
         const correctedModels: Record<string, ModelBreakdownData> = {};
         if (proof) {
-          for (const dayModels of Object.values(proof)) {
+          for (const dayModels of Object.values(proof.days)) {
             for (const [modelId, entry] of Object.entries(dayModels)) {
               const existing = correctedModels[modelId] ?? {
                 input: 0,
@@ -592,7 +617,7 @@ export function antigravityPriorCoverage(
     const state = ownValue(parserStates, client);
     if (!state) continue;
     const proof = ownValue(recountProofs, client);
-    const proofTotals = proof ? sumProofTotals(proof) : undefined;
+    const proofTotals = proof?.coversSubmittedLayout ? sumProofTotals(proof.days) : undefined;
     if (
       state.stateVersion != null &&
       state.stateVersion !== PARSER_HIGH_WATER_STATE_VERSION
@@ -643,7 +668,7 @@ export function antigravityPriorCoverage(
       sameCoverage(ledgerLifetime(rawLedger), proofTotals.previous)
     ) {
       const correctedDays: Record<string, ClientBreakdownData> = {};
-      for (const [date, models] of Object.entries(proof)) {
+      for (const [date, models] of Object.entries(proof.days)) {
         const modelMap: Record<string, ModelBreakdownData> = {};
         const dayTotal = emptyCoverage();
         let dayCost = 0;

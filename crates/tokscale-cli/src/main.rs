@@ -5705,7 +5705,9 @@ struct TsTimeMetrics {
 }
 
 const SUBMISSION_PARSER_VERSION: u32 = 1;
-const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
+// v3 removes proved reasoning/output overlap from native Copilot CLI records.
+// The receiver applies a matching recount only when switching a v2 device.
+const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 3;
 // Amp v2 moves existing exported messages from synthesized creation-time dates
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
@@ -12177,36 +12179,31 @@ mod tests {
         assert_eq!(intact.full_history_clients.len(), 2);
     }
 
-    /// A readable SQLite COUNT is not proof that every Devin row decoded.
-    /// Exercise the real source graph, then the same authority filtering and
-    /// serializer as submit; a partial graph must not authorize history repair.
-    #[test]
-    #[serial_test::serial]
-    fn partial_devin_graph_withholds_serialized_submission_authority() {
-        struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                for (key, previous) in self.0.drain(..).rev() {
-                    unsafe {
-                        match previous {
-                            Some(value) => std::env::set_var(key, value),
-                            None => std::env::remove_var(key),
-                        }
+    struct SubmitGraphEnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for SubmitGraphEnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..).rev() {
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
                     }
                 }
             }
         }
+    }
 
-        let home = tempfile::TempDir::new().unwrap();
-        let config = tempfile::TempDir::new().unwrap();
+    // Call only from serial tests; HOME and pricing settings are process-wide.
+    fn isolate_submit_graph_env(home: &Path, config: &Path) -> SubmitGraphEnvRestore {
         let values = [
-            ("HOME", home.path().as_os_str().to_owned()),
-            ("TOKSCALE_CONFIG_DIR", config.path().as_os_str().to_owned()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("TOKSCALE_CONFIG_DIR", config.as_os_str().to_owned()),
             ("TOKSCALE_PRICING_CACHE_ONLY", "1".into()),
             ("TOKSCALE_EXTRA_DIRS", "".into()),
             ("TOKSCALE_HEADLESS_DIR", "".into()),
         ];
-        let _restore = EnvRestore(
+        let restore = SubmitGraphEnvRestore(
             values
                 .iter()
                 .map(|(key, _)| (*key, std::env::var_os(key)))
@@ -12215,6 +12212,81 @@ mod tests {
         for (key, value) in values {
             unsafe { std::env::set_var(key, value) };
         }
+        restore
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_submission_recounts_only_a_complete_native_snapshot() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
+        let path = home
+            .path()
+            .join(".copilot/session-state/copilot-synthetic/events.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fixture =
+            include_str!("../../tokscale-core/tests/fixtures/copilot-native-inclusive.jsonl");
+        std::fs::write(&path, fixture).unwrap();
+        let clients = vec!["copilot".to_string()];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let scan = || {
+            let graph = rt
+                .block_on(tokscale_core::generate_source_graph_report_v2(
+                    tokscale_core::ReportOptions {
+                        home_dir: Some(home.path().to_string_lossy().into_owned()),
+                        use_env_roots: false,
+                        clients: Some(clients.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            let mut scope = submit_scan_scope(Some(&clients), true, true).unwrap();
+            withhold_coverage_for_clients(
+                &mut scope,
+                &incompletely_read_clients(&graph.source_reads),
+            );
+            serde_json::to_value(to_ts_token_contribution_data(&graph, None, Some(scope))).unwrap()
+        };
+        let payload = scan();
+        let scope = &payload["scanScope"];
+        assert_eq!(scope["parserVersions"]["copilot"], 3);
+        assert_eq!(scope["fullHistoryClients"], serde_json::json!(["copilot"]));
+        let day = payload["contributions"][0]["date"].as_str().unwrap();
+        let proof = &scope["recountProofs"]["copilot"][day]["gpt-6-luna"];
+        let contribution = &payload["contributions"][0]["clients"][0];
+        assert_eq!(proof["previous"]["tokens"]["output"], 802);
+        assert_eq!(proof["corrected"]["tokens"]["output"], 349);
+        assert_eq!(proof["corrected"]["tokens"], contribution["tokens"]);
+        assert_eq!(proof["corrected"]["tokens"]["reasoning"], 453);
+        assert_eq!(proof["previous"]["cost"], proof["corrected"]["cost"]);
+        assert!((contribution["cost"].as_f64().unwrap() - 0.002_863_95).abs() < 1e-12);
+        assert_eq!(payload["contributions"][0]["totals"]["tokens"], 52_647);
+
+        std::fs::write(
+            &path,
+            format!("{fixture}{{\"type\":\"session.usage_record\",\n"),
+        )
+        .unwrap();
+        let partial = scan();
+        assert_eq!(partial["contributions"][0]["totals"]["tokens"], 52_647);
+        assert_eq!(partial["scanScope"]["fullHistory"], false);
+        assert_eq!(
+            partial["scanScope"]["fullHistoryClients"],
+            serde_json::json!([])
+        );
+        assert!(partial["scanScope"].get("recountProofs").is_none());
+    }
+
+    /// A readable SQLite COUNT is not proof that every Devin row decoded.
+    /// Exercise the real source graph, then the same authority filtering and
+    /// serializer as submit; a partial graph must not authorize history repair.
+    #[test]
+    #[serial_test::serial]
+    fn partial_devin_graph_withholds_serialized_submission_authority() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
 
         let db = home.path().join(".local/share/devin/cli/sessions.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
