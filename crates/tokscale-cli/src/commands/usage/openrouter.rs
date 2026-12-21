@@ -18,9 +18,8 @@ use super::{
 
 const API_URL: &str = "https://openrouter.ai/api/v1";
 
-/// OpenCode lets users name custom providers freely, so a stored key is matched
-/// by OpenRouter's own prefix. This also guarantees that no other provider's key
-/// is ever sent to OpenRouter.
+// OpenCode users can name their providers freely. Match the credential prefix,
+// and also reject a wrong-provider value in OPENROUTER_API_KEY locally.
 const KEY_PREFIX: &str = "sk-or-";
 
 // Deliberately omit Debug so the key cannot reach a log.
@@ -29,11 +28,14 @@ struct OpenRouterCredential {
     source: &'static str,
 }
 
-/// An entry in OpenCode's `credential` table or `auth.json`. OAuth entries have
-/// no `key`.
+/// An entry in OpenCode's `credential` table or `auth.json`.
 #[derive(Deserialize)]
-struct StoredCredential {
-    key: Option<String>,
+#[serde(tag = "type")]
+enum StoredCredential {
+    #[serde(rename = "key", alias = "api")]
+    ApiKey { key: String },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -63,10 +65,11 @@ fn env_key() -> Option<String> {
 }
 
 fn openrouter_key(stored: StoredCredential) -> Option<String> {
-    stored
-        .key
-        .map(|key| key.trim().to_string())
-        .filter(|key| key.starts_with(KEY_PREFIX))
+    let StoredCredential::ApiKey { key } = stored else {
+        return None;
+    };
+    let key = key.trim();
+    key.starts_with(KEY_PREFIX).then(|| key.to_string())
 }
 
 fn opencode_db_key(path: &Path) -> Result<Option<String>> {
@@ -94,23 +97,29 @@ fn opencode_db_key(path: &Path) -> Result<Option<String>> {
 
 fn opencode_auth_key(path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
-    let mut entries: BTreeMap<String, StoredCredential> = serde_json::from_str(&content).ok()?;
+    let mut entries: BTreeMap<String, serde_json::Value> = serde_json::from_str(&content).ok()?;
     entries
         .remove("openrouter")
         .into_iter()
         .chain(entries.into_values())
-        .find_map(openrouter_key)
+        .find_map(|entry| serde_json::from_value(entry).ok().and_then(openrouter_key))
 }
 
 fn credential_at(auth_path: &Path) -> Result<Option<OpenRouterCredential>> {
     if let Some(key) = env_key() {
+        anyhow::ensure!(
+            key.starts_with(KEY_PREFIX),
+            "OPENROUTER_API_KEY is not an OpenRouter API key; update or unset it"
+        );
         return Ok(Some(OpenRouterCredential {
             key,
             source: "OPENROUTER_API_KEY",
         }));
     }
-    let key = opencode_db_key(&auth_path.with_file_name("opencode.db"))?
-        .or_else(|| opencode_auth_key(auth_path));
+    let key = match opencode_db_key(&auth_path.with_file_name("opencode.db")) {
+        Ok(Some(key)) => Some(key),
+        other => opencode_auth_key(auth_path).map_or(other, |key| Ok(Some(key)))?,
+    };
     Ok(key.map(|key| OpenRouterCredential {
         key,
         source: "opencode",
@@ -118,9 +127,9 @@ fn credential_at(auth_path: &Path) -> Result<Option<OpenRouterCredential>> {
 }
 
 pub fn has_credentials() -> bool {
-    // An unreadable OpenCode database says nothing about OpenRouter, and the
-    // OpenCode Go card already reports it.
-    matches!(credential_at(&opencode_go::auth_path()), Ok(Some(_)))
+    // An explicit but invalid value must reach fetch_report's diagnostic.
+    // An unreadable shared store alone says nothing about OpenRouter.
+    env_key().is_some() || matches!(credential_at(&opencode_go::auth_path()), Ok(Some(_)))
 }
 
 /// Key limits reset at midnight UTC, and weeks run Monday through Sunday.
@@ -214,10 +223,11 @@ async fn read_data<T: DeserializeOwned>(response: reqwest::Response) -> Result<T
     if !status.is_success() {
         anyhow::bail!("OpenRouter request failed (HTTP {status})");
     }
+    // Deserialization errors can quote values supplied by the server.
     let body: ApiResponse<T> = response
         .json()
         .await
-        .context("OpenRouter returned invalid JSON")?;
+        .map_err(|_| anyhow::anyhow!("OpenRouter returned invalid JSON"))?;
     Ok(body.data)
 }
 
@@ -416,6 +426,23 @@ mod tests {
     }
 
     #[test]
+    fn malformed_credits_response_does_not_quote_response_values() {
+        let (url, _) = spawn_server(|path, _| match path {
+            "/key" => (200, KEY_BODY.to_string()),
+            _ => (
+                200,
+                r#"{"data":{"total_credits":"sk-or-v1-secret","total_usage":0}}"#.to_string(),
+            ),
+        });
+        let report = fetch_at(&url, &credential()).unwrap();
+        assert_eq!(report.outputs[0].metrics.len(), 1);
+        let diagnostic = &report.diagnostics[0];
+        assert_eq!(diagnostic.kind, UsageFetchDiagnosticKind::PartialUsage);
+        assert!(diagnostic.message.contains("invalid JSON"));
+        assert!(!diagnostic.message.contains("sk-or-v1-secret"));
+    }
+
+    #[test]
     fn rejected_key_names_its_source_without_the_key() {
         let (url, _) = spawn_server(|_, _| (401, String::new()));
         let message = fetch_at(&url, &credential()).unwrap_err().to_string();
@@ -527,7 +554,7 @@ mod tests {
                 (
                     "opencode",
                     Some(1),
-                    r#"{"type":"oauth","access":"sk-or-not-a-key"}"#,
+                    r#"{"type":"oauth","key":"sk-or-not-a-key"}"#,
                 ),
             ],
         );
@@ -589,20 +616,30 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn environment_key_wins_and_a_blank_one_falls_back_to_auth_json() {
+    fn explicit_environment_key_is_checked_before_falling_back_to_opencode() {
         let tmp = tempfile::TempDir::new().unwrap();
         let auth_path = tmp.path().join("auth.json");
         std::fs::write(
             &auth_path,
-            r#"{"openrouter":{"type":"api","key":"sk-or-auth"}}"#,
+            r#"{"openrouter":{"type":"api","key":"sk-or-auth"},"unrelated":{"type":"api","key":42}}"#,
         )
         .unwrap();
+        std::fs::write(auth_path.with_file_name("opencode.db"), "invalid database").unwrap();
 
         let env = EnvVarGuard::set("OPENROUTER_API_KEY", " sk-or-env ");
         let credential = credential_at(&auth_path).unwrap().unwrap();
         assert_eq!(credential.key, "sk-or-env");
         assert_eq!(credential.source, "OPENROUTER_API_KEY");
         drop(env);
+
+        let wrong_provider = EnvVarGuard::set("OPENROUTER_API_KEY", "sk-ant-foreign-key");
+        let Err(error) = credential_at(&auth_path) else {
+            panic!("a nonblank key for another provider must not be sent");
+        };
+        let message = error.to_string();
+        assert!(message.contains("OPENROUTER_API_KEY"));
+        assert!(!message.contains("sk-ant-foreign-key"));
+        drop(wrong_provider);
 
         let _blank = EnvVarGuard::set("OPENROUTER_API_KEY", " ");
         let credential = credential_at(&auth_path).unwrap().unwrap();
