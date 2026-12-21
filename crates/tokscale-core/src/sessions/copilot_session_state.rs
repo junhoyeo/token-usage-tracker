@@ -6,17 +6,18 @@
 //! `session.shutdown` deltas serve as a fallback.
 
 use super::copilot_desktop::{collect_shutdown_usage, shutdown_deltas, ShutdownUsage};
-use super::utils::parse_timestamp_str;
+use super::utils::{parse_timestamp_str, read_bounded_jsonl_bytes, BoundedJsonlRead};
 use super::{normalize_workspace_key, workspace_label_from_key, SharedStr, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 const NANO_AIU_PER_USD: f64 = 1e11;
+const MAX_COPILOT_SESSION_STATE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 /// File-recorded turns take precedence over copies in the session-store DB.
 /// Freeze the file timestamps before filtering DB rows so distinct store rows
@@ -101,10 +102,17 @@ pub(crate) fn parse_copilot_session_state_with_coverage(path: &Path) -> (Vec<Cop
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     for line_idx in 0.. {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        match read_bounded_jsonl_bytes(
+            &mut reader,
+            &mut line,
+            MAX_COPILOT_SESSION_STATE_RECORD_BYTES,
+        ) {
+            Ok(BoundedJsonlRead::Eof) => break,
+            Ok(BoundedJsonlRead::Line(_)) => {}
+            Ok(BoundedJsonlRead::Oversized(_)) => {
+                read_ok = false;
+                continue;
+            }
             Err(_) => {
                 read_ok = false;
                 break;
@@ -743,6 +751,30 @@ mod tests {
                 .sum::<i64>(),
             52_647
         );
+    }
+
+    #[test]
+    fn skips_oversized_records_and_keeps_later_usage_in_an_incomplete_scan() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let usage = br#"{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":100,"outputTokens":20}}}"#;
+        let mut oversized = usage.to_vec();
+        // An oversized but otherwise valid record used to be counted and certify coverage.
+        oversized.resize(MAX_COPILOT_SESSION_STATE_RECORD_BYTES + 1, b' ');
+        oversized.extend_from_slice(b"\n");
+        oversized.extend_from_slice(usage);
+        std::fs::write(&path, oversized).unwrap();
+
+        let (rows, complete) = parse_copilot_session_state_with_coverage(&path);
+        assert!(!complete);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.tokens.input, 100);
+        assert!(rows[0]
+            .message
+            .dedup_key
+            .as_deref()
+            .unwrap()
+            .ends_with(":line-1"));
     }
 
     #[test]
