@@ -9175,11 +9175,7 @@ fn run_headless_command(
     );
     println!();
 
-    let hint_header = if source_lower == "codex" {
-        headless_hints_header(&extract_headless_hints(&source_lower, &final_args))
-    } else {
-        None
-    };
+    let hint_header = headless_capture_header(&source_lower, &final_args);
     let outcome = run_capture_command(
         &source_lower,
         &final_args,
@@ -9211,6 +9207,27 @@ fn run_headless_command(
     Ok(())
 }
 
+fn codex_option_end(args: &[String]) -> usize {
+    args.iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len())
+}
+
+fn has_codex_json_flag(args: &[String]) -> bool {
+    args[..codex_option_end(args)]
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--json" | "--experimental-json"))
+}
+
+fn headless_capture_header(source: &str, args: &[String]) -> Option<String> {
+    // With --no-auto-flags the subprocess can emit plain text. Only add a
+    // JSONL header when the subprocess is itself emitting JSONL.
+    if source != "codex" || !has_codex_json_flag(args) {
+        return None;
+    }
+    headless_hints_header(&extract_headless_hints(source, args))
+}
+
 fn prepare_headless_args(
     source: &str,
     mut args: Vec<String>,
@@ -9221,8 +9238,8 @@ fn prepare_headless_args(
     }
 
     if source == "codex" {
-        if !args.iter().any(|arg| arg == "--json") {
-            args.push("--json".to_string());
+        if !has_codex_json_flag(&args) {
+            args.insert(codex_option_end(&args), "--json".to_string());
         }
         return Ok(args);
     }
@@ -9299,6 +9316,26 @@ mod tests {
             !marker.exists(),
             "the subprocess survived failed capture setup"
         );
+    }
+
+    #[test]
+    fn headless_hints_do_not_change_raw_capture_output() {
+        let args = ["exec", "-m", "fixture", "--", "--json"].map(str::to_string);
+        let raw_args = prepare_headless_args("codex", args.to_vec(), true).unwrap();
+        assert_eq!(raw_args, args);
+        assert!(headless_capture_header("codex", &raw_args).is_none());
+
+        let json_args = prepare_headless_args("codex", args.to_vec(), false).unwrap();
+        assert_eq!(
+            json_args,
+            ["exec", "-m", "fixture", "--json", "--", "--json"]
+        );
+        assert!(headless_capture_header("codex", &json_args).is_some());
+
+        let experimental = ["exec", "-m", "fixture", "--experimental-json"].map(str::to_string);
+        let alias_args = prepare_headless_args("codex", experimental.to_vec(), false).unwrap();
+        assert_eq!(alias_args, experimental);
+        assert!(headless_capture_header("codex", &alias_args).is_some());
     }
 
     #[test]
