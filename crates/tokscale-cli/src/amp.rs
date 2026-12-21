@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
@@ -20,17 +19,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod export;
+#[cfg(unix)]
+mod interrupt;
+
 const AMP_SYNC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Implicit syncs block a report, the TUI, or a submit, so they get a short
-/// budget; an unfinished sync continues on the next run.
+/// Reports and the TUI wait only briefly; submit uses the manual sync budget
+/// so a single slow export can still finish without a separate sync command.
 const AMP_AUTO_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Implicit syncs are skipped while the last attempt is younger than this, so
 /// scripted report loops do not spawn `amp` on every run.
 const AMP_AUTO_SYNC_FRESHNESS: Duration = Duration::from_secs(5 * 60);
 const LIST_PAGE_SIZE: usize = 200;
 const MAX_CONCURRENT_EXPORTS: usize = 4;
-/// Bump when the cached thread projection changes; a mismatched index makes
-/// every thread pending again.
+/// Bump when older cached projections can no longer be reused; a mismatched
+/// index makes every thread pending again.
 const INDEX_VERSION: u32 = 1;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -40,13 +43,17 @@ struct AmpSyncIndex {
     version: u32,
     #[serde(default)]
     last_attempt_at: Option<String>,
-    /// True only when the latest successful listing was fully exported.
+    /// Coverage of the *published* files in threads/, not of a pending refresh.
     #[serde(default)]
     complete: bool,
-    /// Thread id -> `updated` value reported by `amp threads list` when the
-    /// thread was last exported.
+    /// Thread id -> `updated` at the last published export.
     #[serde(default)]
     threads: BTreeMap<String, String>,
+    /// Exports waiting for the rest of their listing, outside the scanner root.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    staged: BTreeMap<String, String>,
+    #[serde(default)]
+    interrupted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,12 +82,14 @@ pub struct SyncAmpResult {
 #[derive(Debug, Default)]
 pub struct AutoSyncAmpResult {
     pub warning: Option<String>,
-    pub cache_complete: bool,
+    // Kept until the submit scan completes, including any rescan. Publishing
+    // files under an exclusive lock cannot race the coverage declaration.
+    snapshot: Option<fs::File>,
 }
 
 impl AutoSyncAmpResult {
     pub fn allows_full_history(&self) -> bool {
-        self.cache_complete
+        self.snapshot.is_some()
     }
 }
 
@@ -149,14 +158,59 @@ pub fn find_amp_binary() -> Option<PathBuf> {
     })
 }
 
-pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+fn run_amp_command<T, F, Fut>(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+    drain_stdout: F,
+) -> Result<T>
+where
+    T: Send,
+    F: FnOnce(tokio::process::ChildStdout) -> Fut + Send,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    use crate::commands::report::{run_command_with_stdout, ProcessScope};
+
     let mut cmd = Command::new(binary);
     // A logged-out CLI must fail instead of waiting on an interactive prompt.
     cmd.args(args).stdin(Stdio::null());
-    let output = crate::commands::report::run_command_with_timeout(cmd, timeout, None)
+    #[cfg(unix)]
+    let interrupt = interrupt::InterruptGuard::install()?;
+    #[cfg(unix)]
+    let scope = ProcessScope::Group {
+        interrupted: interrupt
+            .as_ref()
+            .map(|_| interrupt::InterruptGuard::interrupted as fn() -> bool),
+    };
+    #[cfg(not(unix))]
+    let scope = ProcessScope::Child;
+    let (status, stdout, stderr) = run_command_with_stdout(cmd, timeout, None, drain_stdout, scope)
         .with_context(|| format!("`amp {}` failed", args.join(" ")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    check_amp_status(args, status, &stderr)?;
+    Ok(stdout)
+}
+
+pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+    run_amp_command(
+        binary,
+        args,
+        timeout,
+        crate::commands::report::drain_subprocess_pipe,
+    )
+}
+
+fn run_amp_thread_export(binary: &Path, id: &str, timeout: Duration) -> Result<Vec<u8>> {
+    anyhow::ensure!(is_valid_thread_id(id), "invalid Amp thread id");
+    let args = ["threads", "export", id];
+    let id = id.to_owned();
+    run_amp_command(binary, &args, timeout, |stdout| {
+        export::drain_export(stdout, id)
+    })?
+}
+
+fn check_amp_status(args: &[&str], status: std::process::ExitStatus, stderr: &[u8]) -> Result<()> {
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(stderr);
         let detail = stderr
             .lines()
             .map(str::trim)
@@ -165,11 +219,11 @@ pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result
         anyhow::bail!(
             "`amp {}` exited with {}: {}",
             args.join(" "),
-            output.status,
+            status,
             detail
         );
     }
-    Ok(output.stdout)
+    Ok(())
 }
 
 /// Thread ids become file names, so only accept Amp's `T-<uuid>` shape.
@@ -179,42 +233,6 @@ fn is_valid_thread_id(id: &str) -> bool {
         && id[2..]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Keep only the fields the core Amp parser reads. Full exports carry the
-/// whole conversation (often hundreds of KB per thread); the cache needs
-/// usage, not prompts and tool output.
-fn project_thread_export(bytes: &[u8], expected_id: &str) -> Result<Vec<u8>> {
-    let thread: Value = serde_json::from_slice(bytes).context("thread export is not valid JSON")?;
-    let id = thread.get("id").and_then(Value::as_str);
-    if id != Some(expected_id) {
-        anyhow::bail!("thread export has unexpected id {:?}", id);
-    }
-
-    let mut projected = Map::new();
-    for key in ["id", "created", "usageLedger"] {
-        if let Some(value) = thread.get(key) {
-            projected.insert(key.to_string(), value.clone());
-        }
-    }
-    let messages: Vec<Value> = thread
-        .get("messages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|message| message.get("usage").is_some_and(|usage| !usage.is_null()))
-        .map(|message| {
-            let mut kept = Map::new();
-            for key in ["role", "messageId", "usage"] {
-                if let Some(value) = message.get(key) {
-                    kept.insert(key.to_string(), value.clone());
-                }
-            }
-            Value::Object(kept)
-        })
-        .collect();
-    projected.insert("messages".to_string(), Value::Array(messages));
-    Ok(serde_json::to_vec(&Value::Object(projected))?)
 }
 
 fn list_threads<F>(run: &F, deadline: Instant) -> Result<Vec<AmpThreadSummary>>
@@ -250,6 +268,82 @@ where
     }
 }
 
+fn snapshot_intact(cache_dir: &Path, index: &AmpSyncIndex) -> bool {
+    let dir = threads_dir(cache_dir);
+    index.complete
+        && index.version == INDEX_VERSION
+        && index
+            .threads
+            .keys()
+            .all(|id| is_valid_thread_id(id) && dir.join(format!("{id}.json")).is_file())
+}
+
+// A staged map on an incomplete index is the publication journal. The
+// thread stamps still name the last complete generation. Under sync.lock,
+// roll any moved files back before another sync or an offline submit.
+fn recover_publication(cache_dir: &Path, index: &mut AmpSyncIndex) -> Result<()> {
+    if index.complete || index.staged.is_empty() {
+        return Ok(());
+    }
+    let pending = cache_dir.join("pending");
+    let published = threads_dir(cache_dir);
+    for id in index.staged.keys() {
+        anyhow::ensure!(is_valid_thread_id(id), "invalid staged Amp thread id");
+        let file = format!("{id}.json");
+        let backup = pending.join(format!("{id}.previous"));
+        let next = pending.join(&file);
+        let live = published.join(&file);
+        if !next.exists() && live.is_file() && (backup.exists() || !index.threads.contains_key(id))
+        {
+            fs::rename(&live, next)?;
+        }
+        if backup.exists() {
+            fs::rename(backup, live)?;
+        }
+    }
+    index.complete = true;
+    write_index(cache_dir, index)
+}
+
+/// Called only after the entire listing has been exported. The previous
+/// projections stay recoverable until the new index is committed.
+fn publish_staged(cache_dir: &Path, index: &mut AmpSyncIndex) -> Result<()> {
+    let pending = cache_dir.join("pending");
+    let published = threads_dir(cache_dir);
+    for id in index.staged.keys() {
+        let old = pending.join(format!("{id}.previous"));
+        if old.try_exists()? {
+            fs::remove_file(old)?;
+        }
+    }
+    index.complete = false;
+    index.interrupted = true;
+    write_index(cache_dir, index)?;
+    for id in index.staged.keys() {
+        let file = format!("{id}.json");
+        let live = published.join(&file);
+        if live.try_exists()? {
+            fs::rename(&live, pending.join(format!("{id}.previous")))?;
+        }
+        fs::rename(pending.join(file), live)?;
+    }
+    let staged = std::mem::take(&mut index.staged);
+    index.threads.extend(staged.clone());
+    index.complete = true;
+    index.interrupted = false;
+    write_index(cache_dir, index)?;
+    for id in staged.keys() {
+        let _ = fs::remove_file(pending.join(format!("{id}.previous")));
+    }
+    Ok(())
+}
+
+fn is_timeout(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+}
+
 const AMP_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn lock_sync_transaction(file: std::fs::File, deadline: Instant) -> std::io::Result<std::fs::File> {
@@ -271,11 +365,17 @@ fn lock_sync_transaction(file: std::fs::File, deadline: Instant) -> std::io::Res
     }
 }
 
-/// Sync core with an injectable `amp` runner. `run(args, timeout)` returns
-/// the command's stdout or an error.
-fn sync_amp_cache_with<F>(cache_dir: &Path, timeout: Duration, run: F) -> SyncAmpResult
+/// Sync core with injectable Amp runners for listing threads and exporting
+/// usage-only projections.
+fn sync_amp_cache_with<F, E>(
+    cache_dir: &Path,
+    timeout: Duration,
+    run: F,
+    export: E,
+) -> SyncAmpResult
 where
     F: Fn(&[&str], Duration) -> Result<Vec<u8>> + Sync,
+    E: Fn(&str, Duration) -> Result<Vec<u8>> + Sync,
 {
     let deadline = Instant::now() + timeout;
     let mut result = SyncAmpResult::default();
@@ -301,7 +401,22 @@ where
         }
     };
     let mut index = load_index(cache_dir);
-    index.complete = false;
+    if let Err(error) = recover_publication(cache_dir, &mut index) {
+        result.error = Some(format!("failed to recover Amp snapshot: {error}"));
+        return result;
+    }
+    if index.complete && !snapshot_intact(cache_dir, &index) {
+        // Do not let restoring a missing file revive the old marker if this
+        // process is interrupted before it can finish a new full listing.
+        index.complete = false;
+        index.staged.clear();
+        if let Err(error) = write_index(cache_dir, &index) {
+            result.error = Some(format!(
+                "failed to invalidate incomplete Amp snapshot: {error}"
+            ));
+            return result;
+        }
+    }
     if index.version != INDEX_VERSION {
         // Cached exports use an older projection. Clearing the map keeps
         // them pending until each is re-exported, even across a failed
@@ -315,6 +430,7 @@ where
         if let Err(error) =
             ensure_private_dir(cache_dir).and_then(|_| write_index(cache_dir, index))
         {
+            result.complete = false;
             let message = format!("failed to write Amp sync index: {error}");
             result.error = Some(match result.error.take() {
                 Some(existing) => format!("{existing}; {message}"),
@@ -327,6 +443,7 @@ where
     let threads = match list_threads(&run, deadline) {
         Ok(threads) => threads,
         Err(error) => {
+            index.interrupted = Instant::now() >= deadline || is_timeout(&error);
             result.error = Some(format!("{error:#}"));
             return finish(&index, result);
         }
@@ -340,20 +457,55 @@ where
         .filter(|thread| !is_valid_thread_id(&thread.id))
         .map(|thread| thread.id.clone())
         .collect();
-    let pending: Vec<AmpThreadSummary> = threads
-        .into_iter()
-        .filter(|thread| is_valid_thread_id(&thread.id))
-        .filter(|thread| {
-            index.threads.get(&thread.id) != Some(&thread.updated)
-                || !threads_dir.join(format!("{}.json", thread.id)).is_file()
-        })
-        .collect();
-    result.unchanged = result.listed - pending.len() - invalid_ids.len();
-
-    if let Err(error) = ensure_private_dir(cache_dir).and_then(|_| ensure_private_dir(&threads_dir))
+    // Keep first-sync progress visible locally. Once there is a complete
+    // snapshot, do not replace any part of it with an unfinished refresh.
+    let export_dir = if index.complete {
+        cache_dir.join("pending")
+    } else {
+        threads_dir.clone()
+    };
+    if let Err(error) =
+        ensure_private_dir(&threads_dir).and_then(|_| ensure_private_dir(&export_dir))
     {
         result.error = Some(format!("failed to create Amp cache directory: {error}"));
         return finish(&index, result);
+    }
+    let mut pending = Vec::new();
+    let mut ready = BTreeMap::new();
+    let mut listed = std::collections::HashSet::new();
+    for thread in threads
+        .into_iter()
+        .filter(|thread| is_valid_thread_id(&thread.id))
+    {
+        if !listed.insert(thread.id.clone()) {
+            // The listing moved during pagination. Two revisions must never
+            // race for the same staging path or certify a skipped page.
+            result.error = Some("Amp listed a thread twice; retry the sync".to_owned());
+            result.failed = 1;
+            return finish(&index, result);
+        }
+        let name = format!("{}.json", thread.id);
+        if index.threads.get(&thread.id) == Some(&thread.updated)
+            && threads_dir.join(&name).is_file()
+        {
+            result.unchanged += 1;
+        } else if index.staged.get(&thread.id) == Some(&thread.updated)
+            && export_dir.join(&name).is_file()
+        {
+            result.unchanged += 1;
+            ready.insert(thread.id, thread.updated);
+        } else {
+            pending.push(thread);
+        }
+    }
+    // Forget obsolete revisions before overwriting a staging path: even a
+    // process interruption must not let the old stamp validate new bytes.
+    if ready != index.staged {
+        index.staged = ready;
+        if let Err(error) = write_index(cache_dir, &index) {
+            result.error = Some(format!("failed to update Amp sync index: {error}"));
+            return result;
+        }
     }
 
     let next = AtomicUsize::new(0);
@@ -369,20 +521,18 @@ where
                         timed_out.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let outcome = run(&["threads", "export", &thread.id], remaining)
-                        .and_then(|bytes| project_thread_export(&bytes, &thread.id))
-                        .and_then(|bytes| {
-                            let path = threads_dir.join(format!("{}.json", thread.id));
-                            crate::commands::usage::helpers::atomic_write_secret(&path, &bytes)
-                                .with_context(|| format!("failed to write {}", path.display()))
-                        });
+                    let outcome = export(&thread.id, remaining).and_then(|bytes| {
+                        let path = export_dir.join(format!("{}.json", thread.id));
+                        crate::commands::usage::helpers::atomic_write_secret(&path, &bytes)
+                            .with_context(|| format!("failed to write {}", path.display()))
+                    });
                     match outcome {
                         Ok(()) => exported
                             .lock()
                             .unwrap()
                             .push((thread.id.clone(), thread.updated.clone())),
                         // Cut off by the sync deadline: retry next run, not a failure.
-                        Err(_) if Instant::now() >= deadline => {
+                        Err(error) if Instant::now() >= deadline || is_timeout(&error) => {
                             timed_out.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(error) => failures
@@ -401,10 +551,30 @@ where
     result.failed = failures.len() + invalid_ids.len();
     result.remaining = timed_out.into_inner();
     result.complete = result.failed == 0 && result.remaining == 0;
-    index.complete = result.complete;
-    index.threads.extend(exported);
-
+    index.interrupted = result.remaining > 0;
     let mut problems = Vec::new();
+    if index.complete {
+        index.staged.extend(exported);
+        if result.complete && !index.staged.is_empty() {
+            if let Err(error) = publish_staged(cache_dir, &mut index) {
+                result.complete = false;
+                let mut message = format!("failed to publish Amp exports: {error}");
+                if let Err(recovery) = recover_publication(cache_dir, &mut load_index(cache_dir)) {
+                    message.push_str(&format!("; recovery failed: {recovery}"));
+                }
+                result.error = Some(message);
+            }
+            return result;
+        }
+    } else {
+        index.threads.extend(exported);
+        if result.complete {
+            index.threads.retain(|id, _| {
+                is_valid_thread_id(id) && threads_dir.join(format!("{id}.json")).is_file()
+            });
+        }
+        index.complete = result.complete;
+    }
     if let Some(first) = invalid_ids.first() {
         problems.push(format!(
             "{} thread(s) had invalid ids (first: {first})",
@@ -440,9 +610,12 @@ fn sync_amp_cache(timeout: Duration) -> SyncAmpResult {
             ..SyncAmpResult::default()
         };
     };
-    sync_amp_cache_with(&get_amp_cache_dir(), timeout, |args, timeout| {
-        run_amp(&binary, args, timeout)
-    })
+    sync_amp_cache_with(
+        &get_amp_cache_dir(),
+        timeout,
+        |args, timeout| run_amp(&binary, args, timeout),
+        |id, timeout| run_amp_thread_export(&binary, id, timeout),
+    )
 }
 
 /// True when no sync attempt is recorded within [`AMP_AUTO_SYNC_FRESHNESS`].
@@ -471,26 +644,39 @@ fn has_cached_threads(cache_dir: &Path) -> bool {
     })
 }
 
-/// Implicit incremental sync before Amp data is read (reports, TUI, submit,
-/// wrapped). Skipped when the Amp CLI is missing or the last attempt is
-/// recent. Returns a warning when the sync failed or was incomplete; callers
-/// then read the existing cache.
-pub fn auto_sync_status() -> AutoSyncAmpResult {
-    let cache_dir = get_amp_cache_dir();
-    let persisted_index = load_index(&cache_dir);
-    let persisted_complete = persisted_index.complete;
+fn snapshot_for_submit(cache_dir: &Path) -> Option<fs::File> {
+    let lock = fs::File::open(cache_dir.join("sync.lock")).ok()?;
+    FileExt::try_lock_shared(&lock).ok()?;
+    snapshot_intact(cache_dir, &load_index(cache_dir)).then_some(lock)
+}
+
+fn refresh_if_due(cache_dir: &Path, submit: bool) -> Option<String> {
+    let index = load_index(cache_dir);
+    if !index.complete && !index.staged.is_empty() {
+        let recovery = || -> Result<()> {
+            let lock = OpenOptions::new()
+                .write(true)
+                .open(cache_dir.join("sync.lock"))?;
+            lock.try_lock_exclusive()?;
+            recover_publication(cache_dir, &mut load_index(cache_dir))
+        };
+        if let Err(error) = recovery() {
+            return Some(format!("  Amp snapshot recovery unavailable: {error}"));
+        }
+    }
     if tokscale_core::network::is_offline()
         || find_amp_binary().is_none()
-        || !auto_sync_is_due(&persisted_index)
+        || !(auto_sync_is_due(&index) || (submit && index.interrupted))
     {
-        return AutoSyncAmpResult {
-            warning: None,
-            cache_complete: persisted_complete,
-        };
+        return None;
     }
-    let had_cache = has_cached_threads(&cache_dir);
-    let result = sync_amp_cache(AMP_AUTO_SYNC_TIMEOUT);
-    let warning = result.error.as_ref().map(|error| {
+    let had_cache = has_cached_threads(cache_dir);
+    let result = sync_amp_cache(if submit {
+        AMP_SYNC_DEFAULT_TIMEOUT
+    } else {
+        AMP_AUTO_SYNC_TIMEOUT
+    });
+    result.error.map(|error| {
         let prefix = if result.synced {
             "Amp sync warning"
         } else if had_cache {
@@ -499,15 +685,21 @@ pub fn auto_sync_status() -> AutoSyncAmpResult {
             "Amp sync failed"
         };
         format!("  {prefix}: {error}")
-    });
-    AutoSyncAmpResult {
-        warning,
-        cache_complete: result.complete,
+    })
+}
+
+pub fn auto_sync_status() -> AutoSyncAmpResult {
+    let cache_dir = get_amp_cache_dir();
+    let mut warning = refresh_if_due(&cache_dir, true);
+    let snapshot = snapshot_for_submit(&cache_dir);
+    if let (Some(warning), Some(_)) = (&mut warning, &snapshot) {
+        warning.push_str("; using the last complete Amp snapshot");
     }
+    AutoSyncAmpResult { warning, snapshot }
 }
 
 pub fn auto_sync() -> Option<String> {
-    auto_sync_status().warning
+    refresh_if_due(&get_amp_cache_dir(), false)
 }
 
 fn manual_sync_completion(result: &SyncAmpResult) -> Result<()> {
@@ -556,6 +748,7 @@ pub fn run_amp_sync(json: bool, timeout_secs: Option<u64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::collections::HashMap;
 
     fn summary(id: &str, updated: &str) -> Value {
@@ -586,6 +779,7 @@ mod tests {
     struct FakeAmp {
         list: Vec<Value>,
         failing: Vec<&'static str>,
+        timed_out: Vec<&'static str>,
         exported: Mutex<Vec<String>>,
     }
 
@@ -594,6 +788,7 @@ mod tests {
             Self {
                 list,
                 failing: Vec::new(),
+                timed_out: Vec::new(),
                 exported: Mutex::new(Vec::new()),
             }
         }
@@ -605,6 +800,9 @@ mod tests {
                     self.exported.lock().unwrap().push(id.to_string());
                     if self.failing.contains(id) {
                         anyhow::bail!("export exploded");
+                    }
+                    if self.timed_out.contains(id) {
+                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
                     }
                     Ok(export(id))
                 }
@@ -620,9 +818,15 @@ mod tests {
     }
 
     fn sync(cache: &Path, fake: &FakeAmp) -> SyncAmpResult {
-        sync_amp_cache_with(cache, AMP_SYNC_DEFAULT_TIMEOUT, |args, timeout| {
-            fake.run(args, timeout)
-        })
+        sync_amp_cache_with(
+            cache,
+            AMP_SYNC_DEFAULT_TIMEOUT,
+            |args, timeout| fake.run(args, timeout),
+            |id, timeout| {
+                let bytes = fake.run(&["threads", "export", id], timeout)?;
+                export::project_export(bytes.as_slice(), id)
+            },
+        )
     }
 
     fn index_threads(cache: &Path) -> HashMap<String, String> {
@@ -692,6 +896,85 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_refresh_keeps_serving_the_previous_snapshot_and_resumes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cache = temp.path();
+        let initial = vec![summary("T-a", "1"), summary("T-b", "1")];
+        assert!(sync(cache, &FakeAmp::new(initial)).complete);
+        let published = index_threads(cache);
+        let changed = vec![
+            summary("T-a", "2"),
+            summary("T-b", "2"),
+            summary("T-c", "1"),
+        ];
+        let mut interrupted = FakeAmp::new(changed.clone());
+        interrupted.timed_out.push("T-b");
+        let result = sync(cache, &interrupted);
+        assert!(!result.complete);
+        assert!(load_index(cache).complete);
+        assert_eq!(index_threads(cache), published);
+        assert!(!threads_dir(cache).join("T-c.json").exists());
+        assert_eq!(
+            (result.exported, result.remaining, result.failed),
+            (2, 1, 0)
+        );
+
+        let retry = FakeAmp::new(changed);
+        assert!(sync(cache, &retry).complete);
+        assert_eq!(retry.exported(), ["T-b"]);
+        assert!(threads_dir(cache).join("T-c.json").is_file());
+        assert_eq!(index_threads(cache)["T-a"], "2");
+        assert_eq!(index_threads(cache)["T-b"], "2");
+    }
+
+    #[test]
+    fn interrupted_publication_restores_both_old_and_new_thread_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cache = temp.path();
+        let live = threads_dir(cache);
+        let pending = cache.join("pending");
+        assert!(sync(cache, &FakeAmp::new(vec![summary("T-a", "1")])).complete);
+        let old = fs::read(live.join("T-a.json")).unwrap();
+        fs::create_dir(&pending).unwrap();
+        let mut index = load_index(cache);
+        index.complete = false;
+        index.interrupted = true;
+        for id in ["T-a", "T-b", "T-c"] {
+            index.staged.insert(id.to_string(), "2".to_string());
+        }
+        write_index(cache, &index).unwrap();
+        fs::rename(live.join("T-a.json"), pending.join("T-a.previous")).unwrap();
+        fs::write(live.join("T-a.json"), b"new-a").unwrap();
+        fs::write(live.join("T-b.json"), b"new-b").unwrap();
+        fs::write(pending.join("T-c.json"), b"new-c").unwrap();
+        assert!(snapshot_for_submit(cache).is_none());
+
+        recover_publication(cache, &mut load_index(cache)).unwrap();
+        assert!(snapshot_for_submit(cache).is_some());
+        assert_eq!(fs::read(live.join("T-a.json")).unwrap(), old);
+        assert!(!live.join("T-b.json").exists());
+        assert_eq!(fs::read(pending.join("T-a.json")).unwrap(), b"new-a");
+        assert_eq!(fs::read(pending.join("T-b.json")).unwrap(), b"new-b");
+        assert_eq!(fs::read(pending.join("T-c.json")).unwrap(), b"new-c");
+        assert!(load_index(cache).interrupted);
+    }
+
+    #[test]
+    fn staged_exports_are_reused_only_for_matching_revisions() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cache = temp.path();
+        assert!(sync(cache, &FakeAmp::new(vec![summary("T-a", "1")])).complete);
+        let mut failed = FakeAmp::new(vec![summary("T-a", "2"), summary("T-b", "1")]);
+        failed.failing.push("T-b");
+        assert!(!sync(cache, &failed).complete);
+        assert!(load_index(cache).complete);
+        let retry = FakeAmp::new(vec![summary("T-a", "3"), summary("T-b", "1")]);
+        assert!(sync(cache, &retry).complete);
+        assert_eq!(retry.exported(), ["T-a", "T-b"]);
+        assert_eq!(index_threads(cache)["T-a"], "3");
+    }
+
+    #[test]
     fn empty_or_failed_listing_keeps_existing_cache() {
         let temp = tempfile::TempDir::new().unwrap();
         let cache = temp.path();
@@ -702,11 +985,15 @@ mod tests {
         assert!(threads_dir(cache).join("T-a.json").is_file());
         assert!(index_threads(cache).contains_key("T-a"));
 
-        let result = sync_amp_cache_with(cache, AMP_SYNC_DEFAULT_TIMEOUT, |_, _| {
-            anyhow::bail!("not logged in")
-        });
+        let result = sync_amp_cache_with(
+            cache,
+            AMP_SYNC_DEFAULT_TIMEOUT,
+            |_, _| anyhow::bail!("not logged in"),
+            |_, _| unreachable!("listing failed"),
+        );
         assert!(!result.synced);
         assert!(result.error.as_deref().unwrap().contains("not logged in"));
+        assert!(load_index(cache).complete);
         assert!(threads_dir(cache).join("T-a.json").is_file());
         assert!(index_threads(cache).contains_key("T-a"));
     }
@@ -720,9 +1007,12 @@ mod tests {
         index.version = INDEX_VERSION - 1;
         write_index(cache, &index).unwrap();
 
-        let result = sync_amp_cache_with(cache, AMP_SYNC_DEFAULT_TIMEOUT, |_, _| {
-            anyhow::bail!("offline")
-        });
+        let result = sync_amp_cache_with(
+            cache,
+            AMP_SYNC_DEFAULT_TIMEOUT,
+            |_, _| anyhow::bail!("offline"),
+            |_, _| unreachable!("listing failed"),
+        );
         assert!(!result.synced);
 
         let fake = FakeAmp::new(vec![summary("T-a", "1")]);
@@ -765,9 +1055,9 @@ mod tests {
                         .collect();
                     Ok(serde_json::to_vec(&page)?)
                 }
-                ["threads", "export", id] => Ok(export(id)),
                 other => anyhow::bail!("unexpected args {other:?}"),
             },
+            |id, _| export::project_export(export(id).as_slice(), id),
         );
         assert_eq!(*offsets.lock().unwrap(), vec![0, LIST_PAGE_SIZE]);
         assert_eq!(result.listed, LIST_PAGE_SIZE + 3);
@@ -802,11 +1092,22 @@ mod tests {
     #[test]
     fn full_history_requires_a_successfully_completed_listing() {
         assert!(!AutoSyncAmpResult::default().allows_full_history());
-        assert!(AutoSyncAmpResult {
-            cache_complete: true,
-            ..AutoSyncAmpResult::default()
-        }
-        .allows_full_history());
+        let temp = tempfile::TempDir::new().unwrap();
+        let cache = temp.path();
+        let fake = FakeAmp::new(vec![summary("T-a", "1")]);
+        assert!(sync(cache, &fake).complete);
+        let snapshot = snapshot_for_submit(cache).unwrap();
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(cache.join("sync.lock"))
+            .unwrap();
+        assert!(writer.try_lock_exclusive().is_err());
+        drop(snapshot);
+        writer.try_lock_exclusive().unwrap();
+        assert!(snapshot_for_submit(cache).is_none());
+        drop(writer);
+        fs::remove_file(threads_dir(cache).join("T-a.json")).unwrap();
+        assert!(snapshot_for_submit(cache).is_none());
     }
 
     #[test]

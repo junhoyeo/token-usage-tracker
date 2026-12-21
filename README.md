@@ -677,6 +677,10 @@ Devin Cloud and Factory Cloud are excluded from default submissions. A Devin ser
 
 `--client` sets the entire autosubmit list; it does not add to the defaults. `tokscale autosubmit enable --client factory-cloud` schedules only Factory Cloud. To keep other clients, name them as well (for example, `--client codex,factory-cloud`). After upgrading, rerun `tokscale autosubmit enable` with your desired client list and interval to update the scheduler’s copy of the CLI.
 
+For Amp, `submit` and autosubmit allow up to 60 seconds for a refresh. Interactive reports use a 10-second budget. If a refresh is interrupted, the last complete snapshot stays available and the next submit retries unfinished threads. A first sync still needs to finish before Amp can advance your profile. To finish a large backlog manually, run `tokscale amp sync --timeout 600`, then `tokscale submit`.
+
+On macOS, enable autosubmit from a shell that can run `amp`. The LaunchAgent includes that executable’s directory, the standard Homebrew directories, and `~/.local/bin` in its search path. If you move Amp or change Node versions, rerun `tokscale autosubmit enable` with your existing options.
+
 ### Cursor IDE Commands
 
 Cursor IDE support uses Cursor's account usage and billing APIs. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
