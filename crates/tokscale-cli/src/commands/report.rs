@@ -1106,7 +1106,7 @@ const BACKEND_TIMEOUT: Duration = Duration::from_secs(300);
 
 const MAX_CAPTURED_SUBPROCESS_BYTES: usize = 16 * 1024 * 1024;
 
-async fn drain_subprocess_pipe(
+pub(crate) async fn drain_subprocess_pipe(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
 ) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
@@ -1128,13 +1128,35 @@ async fn drain_subprocess_pipe(
     }
 }
 
-async fn terminate_and_reap(child: &mut tokio::process::Child) {
+#[derive(Clone, Copy)]
+pub(crate) enum ProcessScope {
+    Child,
     #[cfg(unix)]
-    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-        // Only target a group created for this child, never the caller's
-        // group. The leader is still unreaped, so its PID cannot be reused.
-        if pid > 1 && unsafe { libc::getpgid(pid) } == pid {
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
+    Group {
+        interrupted: Option<fn() -> bool>,
+    },
+}
+
+impl ProcessScope {
+    fn interruption_check(self) -> Option<fn() -> bool> {
+        match self {
+            Self::Child => None,
+            #[cfg(unix)]
+            Self::Group { interrupted } => interrupted,
+        }
+    }
+}
+
+async fn terminate_and_reap(child: &mut tokio::process::Child, _scope: ProcessScope) {
+    #[cfg(unix)]
+    if let ProcessScope::Group { .. } = _scope {
+        if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+            if pid > 1 {
+                // We created this group with PGID equal to the child's PID,
+                // which cannot be reused while the child is still unreaped.
+                // On macOS getpgid(pid) fails for a zombie group leader.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+            }
         }
     }
     let _ = child.start_kill();
@@ -1146,6 +1168,7 @@ async fn run_command_async<T, F, Fut>(
     stdin_bytes: Option<Vec<u8>>,
     timeout: Duration,
     drain_stdout: F,
+    scope: ProcessScope,
 ) -> std::io::Result<(std::process::ExitStatus, T, Vec<u8>)>
 where
     F: FnOnce(tokio::process::ChildStdout) -> Fut,
@@ -1158,15 +1181,24 @@ where
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    #[cfg(unix)]
+    if let ProcessScope::Group { .. } = scope {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut cmd = tokio::process::Command::from(cmd);
     cmd.kill_on_drop(true);
+    let interrupted = scope.interruption_check();
+    if interrupted.is_some_and(|check| check()) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let mut child = cmd.spawn()?;
     if let Some(bytes) = stdin_bytes {
         if let Some(mut stdin) = child.stdin.take() {
             match tokio::time::timeout_at(deadline, stdin.write_all(&bytes)).await {
                 Ok(result) => result?,
                 Err(_) => {
-                    terminate_and_reap(&mut child).await;
+                    terminate_and_reap(&mut child, scope).await;
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "subprocess stdin write timed out",
@@ -1191,16 +1223,27 @@ where
         let status = child.wait().await?;
         std::io::Result::Ok((status, stdout, stderr))
     };
-    let result = tokio::time::timeout_at(deadline, capture)
-        .await
-        .unwrap_or_else(|_| {
+    let cancellation = async {
+        if let Some(interrupted) = interrupted {
+            while !interrupted() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        } else {
+            std::future::pending().await
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancellation => Err(std::io::ErrorKind::Interrupted.into()),
+        output = tokio::time::timeout_at(deadline, capture) => output.unwrap_or_else(|_| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "subprocess or output drain timed out",
             ))
-        });
+        }),
+    };
     if result.is_err() {
-        terminate_and_reap(&mut child).await;
+        terminate_and_reap(&mut child, scope).await;
     }
     result
 }
@@ -1219,8 +1262,13 @@ pub(crate) fn run_command_with_timeout(
     timeout: Duration,
     stdin_bytes: Option<&[u8]>,
 ) -> std::io::Result<Output> {
-    let (status, stdout, stderr) =
-        run_command_with_stdout(cmd, timeout, stdin_bytes, drain_subprocess_pipe)?;
+    let (status, stdout, stderr) = run_command_with_stdout(
+        cmd,
+        timeout,
+        stdin_bytes,
+        drain_subprocess_pipe,
+        ProcessScope::Child,
+    )?;
     Ok(Output {
         status,
         stdout,
@@ -1235,6 +1283,7 @@ pub(crate) fn run_command_with_stdout<T, F, Fut>(
     timeout: Duration,
     stdin_bytes: Option<&[u8]>,
     drain_stdout: F,
+    process_scope: ProcessScope,
 ) -> std::io::Result<(std::process::ExitStatus, T, Vec<u8>)>
 where
     T: Send,
@@ -1248,7 +1297,13 @@ where
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(run_command_async(cmd, stdin_bytes, timeout, drain_stdout))
+                runtime.block_on(run_command_async(
+                    cmd,
+                    stdin_bytes,
+                    timeout,
+                    drain_stdout,
+                    process_scope,
+                ))
             })
             .join()
             .map_err(|_| std::io::Error::other("subprocess runtime thread panicked"))?

@@ -4,8 +4,10 @@ use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 struct FakeAmp {
@@ -21,15 +23,20 @@ impl FakeAmp {
         fs::write(
             &script,
             r#"#!/bin/sh
+hold() {
+    printf '%s\n' "$$" > "$HOME/$1.pid"
+    /bin/sleep 30 &
+    descendant=$!
+    printf '%s\n' "$descendant" > "$HOME/$1-descendant.pid"
+    if [ "$1" != T-timeout ] && [ "$1" != list ]; then wait "$descendant"; fi
+}
 case "$1:$2:$3" in
-    threads:list:*) exec /bin/cat "$HOME/list.json" ;;
-    threads:export:T-timeout)
-        printf '%s\n' "$$" > "$HOME/timeout.pid"
-        printf '{"id":"T-timeout","messages":[{"content":"synthetic partial output'
-        /bin/sleep 30 &
-        descendant=$!
-        printf '%s\n' "$descendant" > "$HOME/descendant.pid"
-        wait "$descendant" ;;
+    threads:list:*)
+        if [ -f "$HOME/hold-list" ]; then hold list; else exec /bin/cat "$HOME/list.json"; fi ;;
+    threads:export:T-timeout|threads:export:T-interrupt-*)
+        printf '{"id":"%s","messages":[{"content":"synthetic partial output' "$3"
+        hold "$3" ;;
+    usage::) hold usage ;;
     threads:export:T-stderr) exec /bin/cat "$HOME/T-stderr.json" >&2 ;;
     threads:export:T-auth) printf 'synthetic not logged in\n' >&2; exit 1 ;;
     threads:export:*) exec /bin/cat "$HOME/$3.json" ;;
@@ -59,7 +66,7 @@ esac
         self.home.path().join("config/amp-cache")
     }
 
-    fn sync(&self, timeout: Option<&str>) -> (bool, Value) {
+    fn command(&self) -> Command {
         let home = self.home.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_tokscale"));
         command
@@ -73,7 +80,13 @@ esac
             .env("HTTP_PROXY", "http://127.0.0.1:9")
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .env("ALL_PROXY", "http://127.0.0.1:9")
-            .args(["--no-spinner", "amp", "sync", "--json"]);
+            .arg("--no-spinner");
+        command
+    }
+
+    fn sync(&self, timeout: Option<&str>) -> (bool, Value) {
+        let mut command = self.command();
+        command.args(["amp", "sync", "--json"]);
         if let Some(timeout) = timeout {
             command.args(["--timeout", timeout]);
         }
@@ -214,30 +227,124 @@ fn streamed_export_preserves_timeout_and_stderr_handling() {
         .contains("subprocess output exceeded"));
 
     let amp = FakeAmp::new(&["T-timeout"]);
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let (success, result) = amp.sync(Some("5"));
     assert!(!success, "{result}");
     assert_eq!(result["remaining"], 1, "{result}");
     assert_eq!(result["complete"], false, "{result}");
-    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    assert!(start.elapsed() < Duration::from_secs(15));
     assert!(!amp.cache().join("threads/T-timeout.json").exists());
-    // The wrapper must be reaped; its pipe-holding descendant may take a
-    // moment to be reaped by the system after the process group exits.
-    for name in ["timeout.pid", "descendant.pid"] {
-        let pid: libc::pid_t = fs::read_to_string(amp.home.path().join(name))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        // Signal 0 checks existence without sending a signal.
-        while unsafe { libc::kill(pid, 0) } == 0 {
-            assert!(std::time::Instant::now() < until, "{name} still running");
-            std::thread::park_timeout(std::time::Duration::from_millis(10));
+    assert_processes_stopped(&amp, &["T-timeout"]);
+}
+
+fn read_pid(amp: &FakeAmp, name: &str) -> Option<libc::pid_t> {
+    fs::read_to_string(amp.home.path().join(format!("{name}.pid")))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn assert_processes_stopped(amp: &FakeAmp, stems: &[&str]) {
+    // An orphaned child killed with its wrapper may take a moment to be
+    // reaped by the system.
+    for stem in stems {
+        for name in [stem.to_string(), format!("{stem}-descendant")] {
+            let pid = read_pid(amp, &name).unwrap_or_else(|| panic!("missing PID for {name}"));
+            let until = Instant::now() + Duration::from_secs(2);
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                if Instant::now() >= until {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    panic!("{name} still running");
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
         }
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
     }
+}
+
+#[test]
+fn timed_out_listing_stops_pipe_holding_descendants() {
+    let amp = FakeAmp::new(&[]);
+    File::create(amp.home.path().join("hold-list")).unwrap();
+    let (success, result) = amp.sync(Some("3"));
+    assert!(!success, "{result}");
+    assert_eq!(result["synced"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("timed out"));
+    assert_processes_stopped(&amp, &["list"]);
+}
+
+#[test]
+fn foreground_interrupt_stops_concurrent_export_process_groups() {
+    let ids = ["T-interrupt-a", "T-interrupt-b"];
+    let amp = FakeAmp::new(&ids);
+    let mut command = amp.command();
+    command.args(["amp", "sync", "--json", "--timeout", "10"]);
+    assert_interrupt_stops_processes(&amp, command, &ids);
+    for id in ids {
+        assert!(!amp.cache().join(format!("threads/{id}.json")).exists());
+    }
+}
+
+#[test]
+fn foreground_interrupt_stops_usage_process_group() {
+    let amp = FakeAmp::new(&[]);
+    // Detect Amp without supplying a key that could enable the API fallback.
+    let secrets_dir = amp.home.path().join(".local/share/amp");
+    fs::create_dir_all(&secrets_dir).unwrap();
+    fs::write(secrets_dir.join("secrets.json"), b"{}").unwrap();
+    let config = amp.home.path().join("config");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("settings.json"),
+        serde_json::to_vec(&json!({"usage": {"disabledProviders": [
+            "claude", "codex", "zai", "antigravity", "copilot", "cursor", "devin", "factory",
+            "grok-bot", "grok", "kimi", "minimax", "minimax-token-plan", "warp", "sakana",
+            "opencode-go"
+        ]}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut command = amp.command();
+    command.args(["usage", "--json"]);
+    assert_interrupt_stops_processes(&amp, command, &["usage"]);
+}
+
+fn assert_interrupt_stops_processes(amp: &FakeAmp, mut command: Command, stems: &[&str]) {
+    let mut child = command
+        .process_group(0)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    while stems
+        .iter()
+        .any(|stem| read_pid(amp, &format!("{stem}-descendant")).is_none())
+    {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "tokscale exited before starting Amp"
+        );
+        if Instant::now() >= until {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("Amp fixture did not start");
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    // A terminal sends Ctrl-C to the foreground process group, not to each
+    // PID separately. Give the test child its own foreground-equivalent group.
+    assert_eq!(
+        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let start = Instant::now();
+    let status = child.wait().unwrap();
+    assert_processes_stopped(amp, stems);
+    assert_eq!(status.signal(), Some(libc::SIGINT));
+    assert!(start.elapsed() < Duration::from_secs(5));
 }

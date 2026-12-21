@@ -20,6 +20,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod export;
+#[cfg(unix)]
+mod interrupt;
 
 const AMP_SYNC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reports and the TUI wait only briefly; submit uses the manual sync budget
@@ -156,35 +158,54 @@ pub fn find_amp_binary() -> Option<PathBuf> {
     })
 }
 
-pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+fn run_amp_command<T, F, Fut>(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+    drain_stdout: F,
+) -> Result<T>
+where
+    T: Send,
+    F: FnOnce(tokio::process::ChildStdout) -> Fut + Send,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    use crate::commands::report::{run_command_with_stdout, ProcessScope};
+
     let mut cmd = Command::new(binary);
     // A logged-out CLI must fail instead of waiting on an interactive prompt.
     cmd.args(args).stdin(Stdio::null());
-    let output = crate::commands::report::run_command_with_timeout(cmd, timeout, None)
+    #[cfg(unix)]
+    let interrupt = interrupt::InterruptGuard::install()?;
+    #[cfg(unix)]
+    let scope = ProcessScope::Group {
+        interrupted: interrupt
+            .as_ref()
+            .map(|_| interrupt::InterruptGuard::interrupted as fn() -> bool),
+    };
+    #[cfg(not(unix))]
+    let scope = ProcessScope::Child;
+    let (status, stdout, stderr) = run_command_with_stdout(cmd, timeout, None, drain_stdout, scope)
         .with_context(|| format!("`amp {}` failed", args.join(" ")))?;
-    check_amp_status(args, output.status, &output.stderr)?;
-    Ok(output.stdout)
+    check_amp_status(args, status, &stderr)?;
+    Ok(stdout)
+}
+
+pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+    run_amp_command(
+        binary,
+        args,
+        timeout,
+        crate::commands::report::drain_subprocess_pipe,
+    )
 }
 
 fn run_amp_thread_export(binary: &Path, id: &str, timeout: Duration) -> Result<Vec<u8>> {
     anyhow::ensure!(is_valid_thread_id(id), "invalid Amp thread id");
     let args = ["threads", "export", id];
-    let mut cmd = Command::new(binary);
-    cmd.args(args).stdin(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // An npm launcher may spawn the actual exporter as a child.
-        cmd.process_group(0);
-    }
     let id = id.to_owned();
-    let (status, projected, stderr) =
-        crate::commands::report::run_command_with_stdout(cmd, timeout, None, |stdout| {
-            export::drain_export(stdout, id)
-        })
-        .with_context(|| format!("`amp {}` failed", args.join(" ")))?;
-    check_amp_status(&args, status, &stderr)?;
-    projected
+    run_amp_command(binary, &args, timeout, |stdout| {
+        export::drain_export(stdout, id)
+    })?
 }
 
 fn check_amp_status(args: &[&str], status: std::process::ExitStatus, stderr: &[u8]) -> Result<()> {
