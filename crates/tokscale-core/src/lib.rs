@@ -5773,12 +5773,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
         .into_iter()
         .map(|db_path| {
             let mut messages =
-                parse_hermes_sqlite_with_pricing(&db_path, pricing, &hermes_bucket_timezone);
+                sessions::hermes::parse_hermes_sqlite_in(&db_path, &hermes_bucket_timezone);
             machine_labeler.label_messages(&db_path, &mut messages);
             messages
         })
         .collect();
-    all_messages.extend(select_best_covered_hermes_groups(hermes_databases));
+    // Compare replicas before catalog estimates can obscure their SQLite cost sources.
+    all_messages.extend(
+        select_best_covered_hermes_groups(hermes_databases)
+            .into_iter()
+            .map(|msg| apply_hermes_pricing(msg, pricing)),
+    );
 
     if let Some(db_path) = &scan_result.goose_db {
         let mut goose_messages: Vec<UnifiedMessage> = sessions::goose::parse_goose_sqlite(db_path)
@@ -7830,6 +7835,9 @@ fn prepare_submission_pricing(
     let mut incomplete_cost_dates = BTreeSet::new();
 
     for mut message in messages {
+        if message.client == "hermes" && sessions::hermes::message_cost_day_is_ambiguous(&message) {
+            incomplete_cost_dates.insert(message.date.to_string());
+        }
         let is_unpriced = has_positive_token_usage(&message.tokens)
             && !message.has_authoritative_cost()
             && !pricing.covers_usage_context(&message.pricing_context(), &message.tokens);
@@ -8417,26 +8425,34 @@ fn merge_claude_cross_file_duplicate(
     apply_pricing_if_available(existing, pricing);
 }
 
-fn hermes_candidate_totals(messages: &[UnifiedMessage]) -> ([i128; 6], f64) {
-    let mut tokens = [0_i128; 6];
-    let mut cost = 0.0;
+fn hermes_candidate_totals(messages: &[UnifiedMessage]) -> [([i128; 6], f64); 3] {
+    let mut totals = [([0_i128; 6], 0.0); 3];
     for message in messages {
+        let index = match message.cost_source {
+            CostSource::Unknown => 0,
+            CostSource::ProviderReported => 1,
+            CostSource::Estimated => 2,
+        };
+        let (tokens, cost) = &mut totals[index];
         tokens[0] += message.tokens.input as i128;
         tokens[1] += message.tokens.output as i128;
         tokens[2] += message.tokens.cache_read as i128;
         tokens[3] += message.tokens.cache_write as i128;
         tokens[4] += message.tokens.cache_write_1h as i128;
         tokens[5] += message.tokens.reasoning as i128;
-        cost += message.cost;
+        *cost += message.cost;
     }
-    (tokens, cost)
+    totals
 }
 
 fn hermes_candidates_have_same_usage(a: &[UnifiedMessage], b: &[UnifiedMessage]) -> bool {
-    let (a_tokens, a_cost) = hermes_candidate_totals(a);
-    let (b_tokens, b_cost) = hermes_candidate_totals(b);
-    let cost_scale = a_cost.abs().max(b_cost.abs()).max(1.0);
-    a_tokens == b_tokens && (a_cost - b_cost).abs() <= 1e-9 * cost_scale
+    hermes_candidate_totals(a)
+        .into_iter()
+        .zip(hermes_candidate_totals(b))
+        .all(|((a_tokens, a_cost), (b_tokens, b_cost))| {
+            let cost_scale = a_cost.abs().max(b_cost.abs()).max(1.0);
+            a_tokens == b_tokens && (a_cost - b_cost).abs() <= 1e-9 * cost_scale
+        })
 }
 
 fn hermes_candidate_day_coverage(messages: &[UnifiedMessage]) -> usize {
@@ -8449,8 +8465,8 @@ fn hermes_candidate_day_coverage(messages: &[UnifiedMessage]) -> usize {
 
 /// Select one copy of each Hermes (session, model, provider) group when the
 /// same database is discovered through default and extra roots. A log-split
-/// copy beats a start-day fallback only when their authoritative token and cost
-/// totals agree. Among matching copies, the one covering the most distinct log
+/// copy beats a start-day fallback only when their tokens and costs agree
+/// separately for every recorded cost source. Among matching copies, the one covering the most distinct log
 /// days wins; ties keep the first database. Mismatched totals always keep the
 /// first database rather than replacing a complete row with a stale partial copy.
 ///
@@ -8539,6 +8555,17 @@ fn select_best_covered_hermes_groups(databases: Vec<Vec<UnifiedMessage>>) -> Vec
     selected
 }
 
+fn apply_hermes_pricing(
+    mut message: UnifiedMessage,
+    pricing: Option<&pricing::PricingService>,
+) -> UnifiedMessage {
+    if message.cost <= 0.0 {
+        apply_pricing_if_available(&mut message, pricing);
+    }
+    message
+}
+
+#[cfg(test)]
 fn parse_hermes_sqlite_with_pricing(
     db_path: &Path,
     pricing: Option<&pricing::PricingService>,
@@ -8546,12 +8573,7 @@ fn parse_hermes_sqlite_with_pricing(
 ) -> Vec<UnifiedMessage> {
     sessions::hermes::parse_hermes_sqlite_in(db_path, bucket_timezone)
         .into_iter()
-        .map(|mut msg| {
-            if msg.cost <= 0.0 {
-                apply_pricing_if_available(&mut msg, pricing);
-            }
-            msg
-        })
+        .map(|msg| apply_hermes_pricing(msg, pricing))
         .collect()
 }
 
@@ -14879,6 +14901,327 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_hermes_graph_preserves_sqlite_cost_provenance() {
+        use crate::CostProvenanceKind;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let model = "claude-sonnet-4-5";
+        for (session, actual) in [
+            ("modern-actual", 1.25),
+            ("modern-estimate", 0.0),
+            ("modern-mixed", 1.25),
+            ("legacy-actual", 1.25),
+            ("legacy-estimate", 0.0),
+            ("legacy-zero", 0.0),
+        ] {
+            insert_hermes_session(&conn, session, model, 2, 100, 25, actual);
+        }
+        conn.execute_batch(
+            "UPDATE session_model_usage SET estimated_cost_usd = 0.75;
+             INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task,
+                 input_tokens, output_tokens, estimated_cost_usd
+             ) VALUES ('modern-mixed', 'claude-sonnet-4-5', 'anthropic', 'aux', 100, 25, 0.75);
+             DELETE FROM session_model_usage WHERE session_id LIKE 'legacy-%';
+             UPDATE sessions SET estimated_cost_usd = 0.75 WHERE id LIKE 'legacy-%';
+             UPDATE sessions SET actual_cost_usd = NULL WHERE id = 'legacy-estimate';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let timezone = crate::bucket_tz::BucketTimezone::Local;
+        let messages = super::parse_hermes_sqlite_with_pricing(&db_path, None, &timezone);
+        let sessions = crate::aggregator::aggregate_by_session_v2(messages.clone());
+        for (id, kind, cost, tokens) in [
+            (
+                "modern-actual",
+                CostProvenanceKind::ProviderReported,
+                1.25,
+                125,
+            ),
+            ("modern-estimate", CostProvenanceKind::Estimated, 0.75, 125),
+            ("modern-mixed", CostProvenanceKind::Mixed, 2.0, 250),
+            (
+                "legacy-actual",
+                CostProvenanceKind::ProviderReported,
+                1.25,
+                125,
+            ),
+            ("legacy-estimate", CostProvenanceKind::Estimated, 0.75, 125),
+            ("legacy-zero", CostProvenanceKind::Unknown, 0.0, 125),
+        ] {
+            let graph = build_graph_from_messages(
+                messages
+                    .iter()
+                    .filter(|message| message.session_id.as_str() == id)
+                    .cloned()
+                    .collect(),
+                None,
+                GraphPricingRequirement::Lenient,
+                std::time::Instant::now(),
+                &timezone,
+            )
+            .unwrap();
+            assert_eq!(graph.summary.total_tokens, tokens, "{id}");
+            assert_eq!(graph.summary.total_cost, cost, "{id}");
+            assert_eq!(graph.summary.cost_provenance().kind, kind, "{id}");
+            assert_eq!(graph.contributions.len(), 1, "{id}");
+            let day = &graph.contributions[0];
+            assert_eq!(day.totals.cost_provenance().kind, kind, "{id}");
+            assert_eq!(day.clients.len(), 1, "{id}");
+            assert_eq!(day.clients[0].cost_provenance().kind, kind, "{id}");
+
+            let session = sessions
+                .iter()
+                .find(|session| session.session_id == id)
+                .unwrap();
+            assert_eq!(session.totals.tokens, tokens, "{id}");
+            assert_eq!(session.totals.messages, 2, "{id}");
+            assert_eq!(session.totals.cost, cost, "{id}");
+            assert_eq!(
+                session.totals.cost_provenance.as_ref().unwrap().kind,
+                kind,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn hermes_unpriced_task_keeps_actual_cost_and_marks_day_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let model = "audit-unpriced-hermes-model";
+        insert_hermes_session(&conn, "partial", model, 2, 1_500, 150, 1.25);
+        conn.execute(
+            "INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task, input_tokens,
+                 output_tokens, actual_cost_usd, estimated_cost_usd
+             ) VALUES ('partial', ?1, 'anthropic', 'aux', 1500, 150, 0, 0)",
+            [model],
+        )
+        .unwrap();
+        drop(conn);
+        let tz = crate::bucket_tz::BucketTimezone::from_pinned_name(Some("UTC"));
+        let unrelated = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+        let calculate = |pricing: &pricing::PricingService| {
+            let messages = super::parse_hermes_sqlite_with_pricing(&db_path, Some(pricing), &tz);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages.iter().map(|row| row.message_count).sum::<i32>(), 2);
+            build_graph_from_messages(
+                messages,
+                Some(pricing),
+                GraphPricingRequirement::Submission,
+                std::time::Instant::now(),
+                &tz,
+            )
+            .unwrap()
+        };
+        let partial = calculate(&unrelated);
+        assert_eq!(partial.summary.total_tokens, 3_300);
+        assert_eq!(partial.summary.total_cost, 1.25);
+        assert_eq!(
+            partial.summary.cost_provenance().kind,
+            crate::CostProvenanceKind::Mixed
+        );
+        assert_eq!(partial.unpriced_submission_usage.len(), 1);
+        assert_eq!(partial.unpriced_submission_usage[0].total_tokens, 1_650);
+        assert_eq!(
+            partial.incomplete_cost_dates,
+            BTreeSet::from([partial.contributions[0].date.clone()])
+        );
+
+        let custom = pricing::custom::CustomPricing::from_models(HashMap::from([(
+            model.to_string(),
+            pricing::ModelPricing {
+                input_cost_per_token: Some(0.001),
+                output_cost_per_token: Some(0.001),
+                ..Default::default()
+            },
+        )]));
+        let covered =
+            pricing::PricingService::new_with_custom(custom, HashMap::new(), HashMap::new());
+        let complete = calculate(&covered);
+        assert_eq!(complete.summary.total_tokens, 3_300);
+        assert!((complete.summary.total_cost - 2.90).abs() < 1e-12);
+        assert!(complete.incomplete_cost_dates.is_empty());
+    }
+
+    #[test]
+    fn hermes_split_days_keep_task_sources_and_group_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let session = "cross-day-cost-sources";
+        insert_hermes_session(&conn, session, "claude-sonnet-4", 6, 100, 25, 1.25);
+        conn.execute_batch(
+            "INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task, input_tokens,
+                 output_tokens, estimated_cost_usd
+             ) VALUES ('cross-day-cost-sources', 'claude-sonnet-4', 'anthropic', 'aux', 60, 15, 0.75),
+                      ('cross-day-cost-sources', 'claude-sonnet-4', 'anthropic', 'title', 40, 10, 0);",
+        ).unwrap();
+        drop(conn);
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("agent.log"),
+            format!(
+                "{}\n{}\n",
+                hermes_api_call_log_line(session, 1, "2026-04-05 12:00:00,000", 120),
+                hermes_api_call_log_line(session, 2, "2026-04-06 12:00:00,000", 80),
+            ),
+        )
+        .unwrap();
+        let messages = sessions::hermes::parse_hermes_sqlite(&db_path);
+        assert_eq!(messages.len(), 6);
+        let keys: HashSet<_> = messages
+            .iter()
+            .map(|msg| msg.dedup_key.as_deref())
+            .collect();
+        assert_eq!(keys.len(), messages.len());
+        assert_eq!(messages.iter().map(|msg| msg.message_count).sum::<i32>(), 6);
+        let mut by_source = BTreeMap::new();
+        for msg in &messages {
+            let source = match msg.cost_source {
+                crate::CostSource::Unknown => "unknown",
+                crate::CostSource::Estimated => "estimated",
+                crate::CostSource::ProviderReported => "reported",
+            };
+            let totals = by_source.entry(source).or_insert((0, 0.0));
+            totals.0 += msg.tokens.total();
+            totals.1 += msg.cost;
+            assert_eq!(
+                sessions::hermes::message_logged_day(msg),
+                Some(msg.date.as_str())
+            );
+        }
+        assert_eq!(by_source["unknown"], (50, 0.0));
+        assert_eq!(by_source["estimated"], (75, 0.75));
+        assert_eq!(by_source["reported"], (125, 1.25));
+        let days = aggregate_by_date_v2(messages);
+        assert_eq!(
+            days.iter().map(|day| day.totals.tokens).collect::<Vec<_>>(),
+            [150, 100]
+        );
+    }
+
+    #[test]
+    fn hermes_day_cost_follows_its_source_and_guards_ambiguous_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db);
+        // A user-supplied ID containing the marker must not mark a clear day uncertain.
+        let session = "cross-day-cost:__hermes_ambiguous_cost_day_v1__:custom-id";
+        let model = "audit-hermes-unknown-model";
+        insert_hermes_session(&conn, session, model, 2, 0, 100, 2.0);
+        conn.execute(
+            "INSERT INTO session_model_usage (session_id, model, billing_provider, task, input_tokens)
+             VALUES (?1, ?2, 'anthropic', 'title', 100)",
+            [session, model],
+        ).unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let start = "2026-04-05";
+        let end = "2026-04-06";
+        let write_logs = |buckets: [(i64, i64); 2]| {
+            let lines: String = [start, end].into_iter().zip(buckets).enumerate().map(|(i, (day, (input, output)))| {
+                format!("{day} 12:00:00,000 INFO [{session}] agent.conversation_loop: API call #{}: model={model} provider=anthropic in={input} out={output} total={} latency=1s cache=0/{input} (0%) id=gen-{}\n", i + 1, input + output, i + 1)
+            }).collect();
+            std::fs::write(logs.join("agent.log"), lines).unwrap();
+        };
+        let pricing = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+        let tz = crate::bucket_tz::BucketTimezone::Local;
+        let graph = || {
+            let messages = super::parse_hermes_sqlite_with_pricing(&db, Some(&pricing), &tz);
+            build_graph_from_messages(
+                messages,
+                Some(&pricing),
+                GraphPricingRequirement::Submission,
+                std::time::Instant::now(),
+                &tz,
+            )
+            .unwrap()
+        };
+
+        write_logs([(100, 0), (0, 100)]);
+        let disjoint = graph();
+        assert_eq!(
+            disjoint.incomplete_cost_dates,
+            BTreeSet::from([start.to_string()])
+        );
+        assert_eq!(disjoint.unpriced_submission_usage[0].total_tokens, 100);
+        let day_costs = disjoint
+            .contributions
+            .iter()
+            .map(|day| (day.date.as_str(), day.totals.tokens, day.totals.cost))
+            .collect::<Vec<_>>();
+        assert_eq!(day_costs, [(start, 100, 0.0), (end, 100, 2.0)]);
+
+        conn.execute("UPDATE session_model_usage SET input_tokens = 199, output_tokens = 0 WHERE actual_cost_usd > 0", []).unwrap();
+        conn.execute(
+            "UPDATE session_model_usage SET input_tokens = 1 WHERE task = 'title'",
+            [],
+        )
+        .unwrap();
+        write_logs([(100, 0), (100, 0)]);
+        let ambiguous = graph();
+        assert_eq!(ambiguous.summary.total_tokens, 200);
+        assert_eq!(ambiguous.summary.total_cost, 2.0);
+        assert_eq!(ambiguous.unpriced_submission_usage[0].total_tokens, 1);
+        assert_eq!(
+            ambiguous.incomplete_cost_dates,
+            BTreeSet::from([start.to_string(), end.to_string()])
+        );
+    }
+
+    #[test]
+    fn hermes_replica_cannot_replace_missing_cost_with_extra_log_days() {
+        let mut charged = UnifiedMessage::new(
+            "hermes",
+            "audit-hermes-unknown-model",
+            "anthropic",
+            "session",
+            1775390400000,
+            TokenBreakdown {
+                input: 100,
+                ..Default::default()
+            },
+            2.0,
+        );
+        charged.mark_provider_reported_cost();
+        let mut unpriced = charged.clone();
+        unpriced.cost = 0.0;
+        unpriced.cost_source = crate::CostSource::Unknown;
+        unpriced.estimate_status = sessions::EstimateStatus::Unpriced;
+        let mut logged_day_a = charged.clone();
+        let mut logged_day_b = charged.clone();
+        logged_day_a.cost = 1.0;
+        logged_day_b.cost = 1.0;
+        logged_day_a.dedup_key = Some("hermes:session:__hermes_logged_day_v1__:2026-04-05".into());
+        logged_day_b.dedup_key = Some("hermes:session:__hermes_logged_day_v1__:2026-04-06".into());
+        let selected = select_best_covered_hermes_groups(vec![
+            vec![charged, unpriced],
+            vec![logged_day_a, logged_day_b],
+        ]);
+        let pricing = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+        let graph = build_graph_from_messages(
+            selected,
+            Some(&pricing),
+            GraphPricingRequirement::Submission,
+            std::time::Instant::now(),
+            &crate::bucket_tz::BucketTimezone::Local,
+        )
+        .unwrap();
+        assert_eq!(graph.summary.total_tokens, 200);
+        assert_eq!(graph.summary.total_cost, 2.0);
+        assert_eq!(graph.incomplete_cost_dates.len(), 1);
+        assert_eq!(graph.unpriced_submission_usage[0].total_tokens, 100);
     }
 
     #[test]

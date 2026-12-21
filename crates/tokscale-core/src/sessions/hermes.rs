@@ -22,7 +22,7 @@ use super::utils::{
     lossy_lines, open_readonly_sqlite, resolved_provider, sqlite_for_each_row_on,
     timestamp_secs_to_ms,
 };
-use super::UnifiedMessage;
+use super::{CostSource, UnifiedMessage};
 use crate::bucket_tz::BucketTimezone;
 use crate::TokenBreakdown;
 use chrono::{Local, TimeZone};
@@ -48,6 +48,8 @@ const UNKNOWN_LOG_PROVIDER_KEY: &str = "unknown";
 // for a split day.
 const LOGGED_DAY_KEY_MARKER: &str = ":__hermes_logged_day_v1__:";
 const RESIDUAL_DAY_KEY_MARKER: &str = ":__hermes_residual_day_v1__:";
+const COST_SOURCE_KEY_MARKER: &str = ":__hermes_cost_source_v1__:";
+const AMBIGUOUS_COST_DAY_KEY_MARKER: &str = ":__hermes_ambiguous_cost_day_v1__:";
 
 /// Marker of a main-loop per-call log line. The usage-unavailable variant
 /// (`in=? out=? usage=unavailable`) carries no figures and is skipped.
@@ -59,15 +61,13 @@ const API_CALL_LOG_MARKER: &str = " agent.conversation_loop: API call #";
 /// Grouping keeps `billing_provider` because the composite primary key lets a
 /// single (session, model) pair span several providers; collapsing them would
 /// erase one provider from the breakdown and credit its tokens to the other.
-/// Cost is resolved per row (actual when non-zero, otherwise estimated) before
-/// the SUM, so a reconciled sibling row cannot discard estimate-only siblings.
+/// Keep cost sources separate until after assigning the group's tokens to days.
+/// A priced task must not hide an unpriced task in the same model group.
 /// `ORDER BY` sorts the row matching `sessions.model` first within each session
 /// and is otherwise total, so the caller can hand `sessions.message_count` to
 /// the first row it sees per session and get the primary model whenever one
-/// survives grouping — and a deterministic row when none does. Task-variant
-/// rows (vision, compression, title generation, …) SUM into the same row as the
-/// main loop's, which is what keeps one log-evidence lookup per key
-/// unambiguous.
+/// survives grouping — and a deterministic row when none does. Rows for the
+/// same session, model and provider stay adjacent for one log-evidence lookup.
 ///
 /// `sessions.title` is selected only when that column exists. Older Hermes
 /// databases omit it; selecting it unconditionally would fail to prepare and
@@ -90,12 +90,17 @@ fn per_model_query(with_title: bool) -> String {
             SUM(smu.cache_write_tokens)  AS cache_write_tokens,
             SUM(smu.reasoning_tokens)    AS reasoning_tokens,
             SUM(COALESCE(NULLIF(smu.actual_cost_usd, 0), smu.estimated_cost_usd, 0)) AS cost_usd,
-            {title_expr} AS session_title
+            {title_expr} AS session_title,
+            CASE
+                WHEN smu.actual_cost_usd > 0 THEN 1
+                WHEN COALESCE(smu.actual_cost_usd, 0) = 0 AND smu.estimated_cost_usd > 0 THEN 2
+                ELSE 0
+            END AS tokscale_cost_source
         FROM session_model_usage smu
         JOIN sessions s ON s.id = smu.session_id
         WHERE smu.model IS NOT NULL
           AND TRIM(smu.model) != ''
-        GROUP BY smu.session_id, smu.model, smu.billing_provider, s.started_at, s.message_count{title_group}
+        GROUP BY smu.session_id, smu.model, smu.billing_provider, s.started_at, s.message_count{title_group}, tokscale_cost_source
         HAVING SUM(smu.input_tokens) > 0
             OR SUM(smu.output_tokens) > 0
             OR SUM(smu.cache_read_tokens) > 0
@@ -105,7 +110,8 @@ fn per_model_query(with_title: bool) -> String {
         ORDER BY smu.session_id,
                  CASE WHEN smu.model = s.model THEN 0 ELSE 1 END,
                  smu.model,
-                 smu.billing_provider
+                 smu.billing_provider,
+                 tokscale_cost_source
 "#
     )
 }
@@ -129,7 +135,12 @@ fn session_totals_query(with_title: bool) -> String {
             cache_write_tokens,
             reasoning_tokens,
             COALESCE(actual_cost_usd, estimated_cost_usd, 0) AS cost_usd,
-            {title_expr} AS session_title
+            {title_expr} AS session_title,
+            CASE
+                WHEN actual_cost_usd > 0 THEN 1
+                WHEN actual_cost_usd IS NULL AND estimated_cost_usd > 0 THEN 2
+                ELSE 0
+            END AS cost_source
         FROM sessions
         WHERE model IS NOT NULL
           AND TRIM(model) != ''
@@ -156,6 +167,7 @@ fn sessions_have_title(conn: &Connection) -> bool {
 }
 
 /// One usage row, decoded from either query — both project the same columns.
+#[derive(Clone)]
 struct HermesUsageRow {
     session_id: String,
     model_id: String,
@@ -169,9 +181,31 @@ struct HermesUsageRow {
     reasoning: i64,
     cost: f64,
     title: Option<String>,
+    cost_source: CostSource,
 }
 
 impl HermesUsageRow {
+    fn group_key(&self) -> (&str, &str, Option<&str>) {
+        (
+            &self.session_id,
+            &self.model_id,
+            self.billing_provider.as_deref(),
+        )
+    }
+
+    fn tokens(&self) -> TokenBreakdown {
+        let output = self.output.max(0);
+        let reasoning = self.reasoning.clamp(0, output);
+        TokenBreakdown {
+            input: self.input.max(0),
+            output: output - reasoning,
+            cache_read: self.cache_read.max(0),
+            cache_write: self.cache_write.max(0),
+            cache_write_1h: 0,
+            reasoning,
+        }
+    }
+
     fn provider_key(&self) -> &str {
         self.billing_provider
             .as_deref()
@@ -193,6 +227,11 @@ fn decode_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HermesUsageRow>
         reasoning: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
         cost: row.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
         title: row.get(11)?,
+        cost_source: match row.get::<_, i64>(12)? {
+            1 => CostSource::ProviderReported,
+            2 => CostSource::Estimated,
+            _ => CostSource::Unknown,
+        },
     })
 }
 
@@ -374,7 +413,6 @@ struct DayShare {
     cache_read: i64,
     cache_write: i64,
     reasoning: i64,
-    cost: f64,
 }
 
 impl DayShare {
@@ -481,7 +519,6 @@ fn allocate_row_by_days(
             cache_read: 0,
             cache_write: 0,
             reasoning: 0,
-            cost: 0.0,
         });
         day.timestamp_ms = day.timestamp_ms.min(call.timestamp_ms);
         day.input += call.input;
@@ -525,7 +562,6 @@ fn allocate_row_by_days(
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
-                cost: 0.0,
             });
         start_day.input += residual_input;
         start_day.output += residual_output;
@@ -548,49 +584,7 @@ fn allocate_row_by_days(
         share.reasoning = reasoning;
     }
 
-    // Cost rides the emitted tokens, so a day pays for what it is shown to
-    // have spent; the last day absorbs the float residual. The weights are
-    // i128 for the same reason `split_proportionally` uses it: a cache-heavy
-    // session can hold buckets large enough to overflow an i64 sum.
-    let token_weights: Vec<i128> = shares
-        .values()
-        .map(|share| {
-            share.input.max(0) as i128
-                + share.output.max(0) as i128
-                + share.cache_read.max(0) as i128
-                + share.cache_write.max(0) as i128
-        })
-        .collect();
-    let total_tokens: i128 = token_weights.iter().sum();
-    let row_cost = row.cost.max(0.0);
-    let share_count = shares.len();
-    if total_tokens > 0 {
-        let mut cost_left = row_cost;
-        for (i, share) in shares.values_mut().enumerate() {
-            share.cost = if i + 1 == share_count {
-                cost_left
-            } else {
-                let part = row_cost * (token_weights[i] as f64) / (total_tokens as f64);
-                cost_left -= part;
-                part
-            };
-        }
-    } else if let Some(share) = shares.get_mut(&start_day_key) {
-        // Degenerate row with cost but no tokens to weigh it by: keep the
-        // cost with the start day rather than dropping it.
-        share.cost = row_cost;
-    }
-
-    // Largest-remainder rounding can leave a positive-weight day with every
-    // bucket rounded to zero; emitting it anyway would create an empty date
-    // in daily aggregation. A share that carries nothing is dropped — the
-    // row's totals are unaffected because it held none of them.
-    Some(
-        shares
-            .into_values()
-            .filter(|share| share.tokens().total() > 0 || share.cost != 0.0)
-            .collect(),
-    )
+    Some(shares.into_values().collect())
 }
 
 fn message_split_day_for_marker<'a>(message: &'a UnifiedMessage, marker: &str) -> Option<&'a str> {
@@ -615,23 +609,11 @@ pub fn message_is_day_split(message: &UnifiedMessage) -> bool {
         || message_split_day_for_marker(message, RESIDUAL_DAY_KEY_MARKER).is_some()
 }
 
-fn build_message(row: &HermesUsageRow, dedup_key: String) -> UnifiedMessage {
-    let output = row.output.max(0);
-    let reasoning = row.reasoning.max(0).min(output);
-    message_from_parts(
-        row,
-        dedup_key,
-        timestamp_secs_to_ms(row.started_at),
-        TokenBreakdown {
-            input: row.input.max(0),
-            output: output - reasoning,
-            cache_read: row.cache_read.max(0),
-            cache_write: row.cache_write.max(0),
-            cache_write_1h: 0,
-            reasoning,
-        },
-        row.cost.max(0.0),
-    )
+pub(crate) fn message_cost_day_is_ambiguous(message: &UnifiedMessage) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .is_some_and(|key| key.contains(AMBIGUOUS_COST_DAY_KEY_MARKER))
 }
 
 fn message_from_parts(
@@ -656,7 +638,11 @@ fn message_from_parts(
         row.billing_provider.as_deref(),
         super::BillingIdentityOrigin::ExplicitRecord,
     );
-    msg.message_count = row.message_count.max(0);
+    match row.cost_source {
+        CostSource::ProviderReported => msg.mark_provider_reported_cost(),
+        CostSource::Estimated => msg.mark_estimated_cost(),
+        CostSource::Unknown => {}
+    }
     msg.dedup_key = Some(dedup_key);
     if let Some(title) = row
         .title
@@ -675,55 +661,207 @@ fn escape_hermes_dedup_base_key(key: &str) -> String {
             RESIDUAL_DAY_KEY_MARKER,
             ":__hermes_escaped_residual_day_v1__:",
         )
+        .replace(
+            COST_SOURCE_KEY_MARKER,
+            ":__hermes_escaped_cost_source_v1__:",
+        )
+        .replace(
+            AMBIGUOUS_COST_DAY_KEY_MARKER,
+            ":__hermes_escaped_ambiguous_cost_day_v1__:",
+        )
 }
 
-/// Emit one usage row: split across its logged days when the evidence allows,
-/// otherwise as a single message on the session's start day. `message_count` is
-/// the session total already resolved to "credit exactly once" by the caller;
-/// only the first message emitted for the row may carry it.
-fn push_row_messages(
-    row: &HermesUsageRow,
-    base_key: String,
+struct UsageDay {
+    key_suffix: String,
+    timestamp_ms: i64,
+    remaining: TokenBreakdown,
+    ambiguous_cost: bool,
+}
+
+type TokenBucket = fn(&mut TokenBreakdown) -> &mut i64;
+const COST_BUCKETS: [TokenBucket; 5] = [
+    |tokens| &mut tokens.input,
+    |tokens| &mut tokens.output,
+    |tokens| &mut tokens.cache_read,
+    |tokens| &mut tokens.cache_write,
+    |tokens| &mut tokens.reasoning,
+];
+
+fn mark_ambiguous_cost_days(days: &mut [UsageDay], rows: &[HermesUsageRow]) {
+    if rows.len() < 2 || days.len() < 2 {
+        return;
+    }
+    // Logs only provide inclusive output, not the reasoning sub-bucket.
+    let bucket_presence = |tokens: &TokenBreakdown| {
+        [
+            tokens.input > 0,
+            tokens.output > 0 || tokens.reasoning > 0,
+            tokens.cache_read > 0,
+            tokens.cache_write > 0,
+        ]
+    };
+    let source_buckets: Vec<_> = rows
+        .iter()
+        .map(|row| bucket_presence(&row.tokens()))
+        .collect();
+    for bucket in 0..4 {
+        let multi_source = source_buckets
+            .iter()
+            .filter(|fields| fields[bucket])
+            .take(2)
+            .count()
+            > 1;
+        let multi_day = days
+            .iter()
+            .filter(|day| bucket_presence(&day.remaining)[bucket])
+            .take(2)
+            .count()
+            > 1;
+        if multi_source && multi_day {
+            for day in days.iter_mut() {
+                day.ambiguous_cost |= bucket_presence(&day.remaining)[bucket];
+            }
+        }
+    }
+}
+
+fn take_day_tokens(days: &mut [UsageDay], tokens: &TokenBreakdown) -> Vec<TokenBreakdown> {
+    let mut parts = vec![TokenBreakdown::default(); days.len()];
+    let mut tokens = tokens.clone();
+    for field in COST_BUCKETS {
+        let count = *field(&mut tokens);
+        if count == 0 {
+            continue;
+        }
+        let weights: Vec<_> = days
+            .iter_mut()
+            .map(|day| *field(&mut day.remaining))
+            .collect();
+        let available: i64 = weights.iter().sum();
+        if available > 0 {
+            let split = split_proportionally(count.min(available), &weights, available);
+            for ((day, part), count) in days.iter_mut().zip(&mut parts).zip(split) {
+                *field(&mut day.remaining) -= count;
+                *field(part) = count;
+            }
+        }
+    }
+    parts
+}
+
+/// Explain when the group was used from the logs once; the logs do not
+/// identify the cost source of each call. Distribute each source's usage
+/// across those day shares without giving any bucket more tokens than it had.
+fn push_group_messages(
+    rows: &[HermesUsageRow],
+    base_key: &str,
     calls: Option<&[LoggedCall]>,
     message_count: i32,
     bucket_timezone: &BucketTimezone,
     out: &mut Vec<UnifiedMessage>,
 ) {
-    let base_key = escape_hermes_dedup_base_key(&base_key);
-    let shares = calls.and_then(|calls| allocate_row_by_days(row, calls, bucket_timezone));
-    match shares {
-        Some(shares) => {
-            let mut first = true;
-            for share in shares {
-                let mut msg = message_from_parts(
-                    row,
-                    // The day is part of the identity: two days of one group
-                    // must not share a dedup key, or the caller's dedup pass
-                    // drops every day but the first.
-                    format!(
-                        "{}{}{}",
-                        base_key,
-                        if share.has_logged_evidence {
-                            LOGGED_DAY_KEY_MARKER
-                        } else {
-                            RESIDUAL_DAY_KEY_MARKER
-                        },
-                        share.day_key
-                    ),
-                    share.timestamp_ms,
-                    share.tokens(),
-                    share.cost,
-                );
-                msg.message_count = if first { message_count } else { 0 };
-                first = false;
-                out.push(msg);
-            }
+    let mut total = rows[0].clone();
+    for row in &rows[1..] {
+        total.input = total.input.saturating_add(row.input);
+        total.output = total.output.saturating_add(row.output);
+        total.cache_read = total.cache_read.saturating_add(row.cache_read);
+        total.cache_write = total.cache_write.saturating_add(row.cache_write);
+        total.reasoning = total.reasoning.saturating_add(row.reasoning);
+    }
+    let base_key = escape_hermes_dedup_base_key(base_key);
+    let mut days: Vec<UsageDay> = if let Some(shares) =
+        calls.and_then(|calls| allocate_row_by_days(&total, calls, bucket_timezone))
+    {
+        shares
+            .into_iter()
+            .map(|share| {
+                let marker = if share.has_logged_evidence {
+                    LOGGED_DAY_KEY_MARKER
+                } else {
+                    RESIDUAL_DAY_KEY_MARKER
+                };
+                UsageDay {
+                    key_suffix: format!("{marker}{}", share.day_key),
+                    timestamp_ms: share.timestamp_ms,
+                    remaining: share.tokens(),
+                    ambiguous_cost: false,
+                }
+            })
+            .collect()
+    } else {
+        vec![UsageDay {
+            key_suffix: String::new(),
+            timestamp_ms: timestamp_secs_to_ms(total.started_at),
+            remaining: total.tokens(),
+            ambiguous_cost: false,
+        }]
+    };
+    mark_ambiguous_cost_days(&mut days, rows);
+    let start = out.len();
+    for (i, row) in rows.iter().enumerate() {
+        let parts: Vec<_> = if i + 1 == rows.len() {
+            days.iter_mut()
+                .map(|day| std::mem::take(&mut day.remaining))
+                .collect()
+        } else {
+            take_day_tokens(&mut days, &row.tokens())
+        };
+        let key = if rows.len() == 1 {
+            base_key.clone()
+        } else {
+            let source = match row.cost_source {
+                CostSource::Unknown => "unknown",
+                CostSource::ProviderReported => "reported",
+                CostSource::Estimated => "estimated",
+            };
+            format!("{base_key}{COST_SOURCE_KEY_MARKER}{source}")
+        };
+        let positive_cost = row.cost.max(0.0);
+        let total_tokens: i128 = parts.iter().map(|tokens| i128::from(tokens.total())).sum();
+        if total_tokens == 0 && positive_cost > 0.0 {
+            // With no tokens from this source there is no log evidence for
+            // its cost. Keep it on the session's recorded start day.
+            let mut message = message_from_parts(
+                row,
+                key,
+                timestamp_secs_to_ms(total.started_at),
+                TokenBreakdown::default(),
+                positive_cost,
+            );
+            message.message_count = 0;
+            out.push(message);
+            continue;
         }
-        None => {
-            let mut msg = build_message(row, base_key);
-            msg.message_count = message_count;
+        let mut tokens_left = total_tokens;
+        let mut cost_left = positive_cost;
+        for (day, tokens) in days.iter().zip(parts) {
+            let weight = i128::from(tokens.total());
+            if weight == 0 {
+                continue;
+            }
+            tokens_left -= weight;
+            let cost = if tokens_left == 0 {
+                cost_left
+            } else {
+                let cost = (positive_cost * (weight as f64 / total_tokens as f64)).min(cost_left);
+                cost_left -= cost;
+                cost
+            };
+            let marker = if day.ambiguous_cost {
+                AMBIGUOUS_COST_DAY_KEY_MARKER
+            } else {
+                ""
+            };
+            let dedup_key = format!("{key}{marker}{}", day.key_suffix);
+            let mut msg = message_from_parts(row, dedup_key, day.timestamp_ms, tokens, cost);
+            msg.message_count = 0;
             out.push(msg);
         }
+    }
+    let group = &mut out[start..];
+    group.sort_by_key(|message| message.timestamp);
+    if let Some(first) = group.first_mut() {
+        first.message_count = message_count;
     }
 }
 
@@ -814,7 +952,8 @@ pub fn parse_hermes_sqlite_in(
     // Sessions whose `message_count` has already been handed to a row.
     let mut counted_sessions: HashSet<String> = HashSet::new();
 
-    for row in &per_model_rows {
+    for rows in per_model_rows.chunk_by(|a, b| a.group_key() == b.group_key()) {
+        let row = &rows[0];
         // `sessions.message_count` is a per-session total, so exactly one row
         // per session may carry it. ORDER BY sorts the row matching
         // `sessions.model` first, so "the first row of the session" is that
@@ -853,9 +992,9 @@ pub fn parse_hermes_sqlite_in(
                 log_provider_key.to_string(),
             ))
             .map(Vec::as_slice);
-        push_row_messages(
-            row,
-            base_key,
+        push_group_messages(
+            rows,
+            &base_key,
             calls,
             message_count,
             bucket_timezone,
@@ -896,9 +1035,9 @@ pub fn parse_hermes_sqlite_in(
                 log_provider_key.to_string(),
             ))
             .map(Vec::as_slice);
-        push_row_messages(
-            row,
-            row.session_id.clone(),
+        push_group_messages(
+            std::slice::from_ref(row),
+            &row.session_id,
             calls,
             message_count,
             bucket_timezone,

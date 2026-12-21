@@ -1196,13 +1196,24 @@ fn test_parse_hermes_sqlite_sums_actual_and_estimated_costs_per_row() {
     .unwrap();
 
     let messages = parse_hermes_sqlite(&db_path);
-    assert_eq!(messages.len(), 1);
-    assert!(
-        (messages[0].cost - 0.55).abs() < 1e-9,
-        "expected 0.50 actual + 0.05 estimated, got {}",
-        messages[0].cost
+    assert_eq!(messages.len(), 2);
+    let reported = messages
+        .iter()
+        .find(|message| message.cost_source == tokscale_core::CostSource::ProviderReported)
+        .unwrap();
+    assert_eq!((reported.tokens.input, reported.cost), (1000, 0.50));
+    let estimated = messages
+        .iter()
+        .find(|message| message.cost_source == tokscale_core::CostSource::Estimated)
+        .unwrap();
+    assert_eq!((estimated.tokens.input, estimated.cost), (100, 0.05));
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.message_count)
+            .sum::<i32>(),
+        4
     );
-    assert_eq!(messages[0].tokens.input, 1100);
 }
 
 /// A group whose only signal is cost still has to be emitted: the HAVING clause
