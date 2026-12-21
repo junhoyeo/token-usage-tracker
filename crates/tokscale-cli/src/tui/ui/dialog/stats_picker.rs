@@ -28,6 +28,7 @@ pub(crate) struct StatsPickerDialog {
     query: String,
     selected: usize,
     visible_rows: Cell<usize>,
+    clicked_scroll_start: Cell<Option<usize>>,
 }
 
 impl StatsPickerDialog {
@@ -65,6 +66,7 @@ impl StatsPickerDialog {
             query: String::new(),
             selected,
             visible_rows,
+            clicked_scroll_start: Cell::new(None),
         }
     }
 
@@ -83,14 +85,17 @@ impl StatsPickerDialog {
     }
 
     fn scroll_start(&self) -> usize {
-        super::centered_scroll_start(
-            self.selected,
-            self.filtered_choices().count(),
-            self.visible_rows.get(),
-        )
+        self.clicked_scroll_start.get().unwrap_or_else(|| {
+            super::centered_scroll_start(
+                self.selected,
+                self.filtered_choices().count(),
+                self.visible_rows.get(),
+            )
+        })
     }
 
     fn move_selection(&mut self, steps: isize) {
+        self.clicked_scroll_start.set(None);
         self.selected = self
             .selected
             .saturating_add_signed(steps)
@@ -162,7 +167,9 @@ impl DialogContent for StatsPickerDialog {
             list.height -= 1;
         }
 
-        self.visible_rows.set(list.height as usize);
+        if self.visible_rows.replace(list.height as usize) != list.height as usize {
+            self.clicked_scroll_start.set(None);
+        }
         let selection = self.selection.borrow();
         let values = match self.picker {
             StatsPicker::Harness => Some(&selection.filters.harnesses),
@@ -213,10 +220,12 @@ impl DialogContent for StatsPickerDialog {
             KeyCode::Char(c) if self.is_filter() => {
                 self.query.push(c);
                 self.selected = 0;
+                self.clicked_scroll_start.set(None);
             }
             KeyCode::Backspace if self.is_filter() => {
                 self.query.pop();
                 self.selected = 0;
+                self.clicked_scroll_start.set(None);
             }
             _ => {}
         }
@@ -234,9 +243,11 @@ impl DialogContent for StatsPickerDialog {
                     if (row as usize) < self.visible_rows.get()
                         && (inner_x..area.right().saturating_sub(1)).contains(&event.column)
                     {
-                        let index = self.scroll_start() + row as usize;
+                        let start = self.scroll_start();
+                        let index = start + row as usize;
                         if index < self.filtered_choices().count() {
                             self.selected = index;
+                            self.clicked_scroll_start.set(Some(start));
                             return self.choose(index);
                         }
                     }
@@ -322,6 +333,43 @@ mod tests {
             }
             assert_eq!((picker.selected, picker.scroll_start()), (19, 15));
         }
+    }
+
+    #[test]
+    fn repeated_clicks_keep_the_same_choice_under_the_pointer() {
+        use crate::tui::themes::ThemeName;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let selection = Rc::new(RefCell::new(StatsSelection::default()));
+        let mut picker = StatsPickerDialog::new(
+            StatsPicker::Model,
+            Rc::clone(&selection),
+            None,
+            TuiLanguage::En,
+            (1..=15)
+                .map(|i| (i.to_string(), format!("Model {i}")))
+                .collect(),
+        );
+        let theme = Theme::from_name_for_current_terminal(ThemeName::Blue);
+        let area = Rect::new(0, 0, 42, 13);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, picker: &StatsPickerDialog| {
+            terminal
+                .draw(|frame| picker.render(frame, area, &theme, Glyphs::ascii_safe()))
+                .unwrap();
+        };
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 11,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        draw(&mut terminal, &picker);
+        picker.handle_mouse(click, area);
+        assert_eq!(selection.borrow().filters.models, ["9".to_string()].into());
+        draw(&mut terminal, &picker);
+        picker.handle_mouse(click, area);
+        assert!(selection.borrow().filters.models.is_empty());
     }
 
     #[test]
