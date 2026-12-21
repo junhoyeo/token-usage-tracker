@@ -8,6 +8,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tokscale_core::ClientId;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::commands::usage::{UsageAccount, UsageFetchReport, UsageOutput};
 use crate::ClientFilter;
@@ -352,6 +353,15 @@ struct MinutelySortCache {
     indices: Vec<usize>,
 }
 
+struct ProjectFilterCache {
+    sort_field: SortField,
+    sort_direction: SortDirection,
+    data_version: u64,
+    data_len: usize,
+    query: String,
+    entries: Vec<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HourlyRowKey {
     hour: NaiveDateTime,
@@ -414,6 +424,8 @@ pub struct App {
     pub scroll_offset: usize,
     pub selected_index: usize,
     pub max_visible_items: usize,
+    pub project_search_query: String,
+    pub project_search_active: bool,
     pub expanded_day: Option<NaiveDate>,
     last_day_click: Option<(NaiveDate, Instant)>,
 
@@ -504,6 +516,7 @@ pub struct App {
 
     data_version: u64,
     minutely_sort_cache: RefCell<Option<MinutelySortCache>>,
+    project_filter_cache: RefCell<Option<ProjectFilterCache>>,
 }
 
 impl App {
@@ -613,6 +626,8 @@ impl App {
             scroll_offset: 0,
             selected_index: 0,
             max_visible_items: 20,
+            project_search_query: String::new(),
+            project_search_active: false,
             expanded_day: None,
             last_day_click: None,
             selected_monthly_detail_month: None,
@@ -691,6 +706,7 @@ impl App {
             remote_stats_last_attempt: None,
             data_version: 0,
             minutely_sort_cache: RefCell::new(None),
+            project_filter_cache: RefCell::new(None),
         };
         app.build_model_shade_map();
         app.maybe_fetch_usage_on_entry();
@@ -728,6 +744,7 @@ impl App {
         self.needs_redraw = true;
         self.build_model_shade_map();
         self.minutely_sort_cache.borrow_mut().take();
+        self.project_filter_cache.borrow_mut().take();
 
         if self.expanded_day.is_some() && self.daily_child_count() == 0 {
             self.expanded_day = None;
@@ -1001,16 +1018,17 @@ impl App {
         // receive the raw `key.code` and normalize per-field, since some of
         // them (e.g. the picker filter) accept literal text input.
         let code = crate::tui::keymap::normalize_hotkey(key.code);
+        let searching_projects = self.current_tab == Tab::Projects && self.project_search_active;
+        let control_shortcut = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !(searching_projects && key.modifiers.contains(KeyModifiers::ALT));
 
-        if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if code == KeyCode::Char('c') && control_shortcut {
             self.apply_pending_language_change();
             self.should_quit = true;
             return true;
         }
 
-        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L'))
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
+        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L')) && control_shortcut {
             self.needs_redraw = true;
             return false;
         }
@@ -1021,6 +1039,46 @@ impl App {
             }
             self.consume_confirmed_codex_account_action();
             self.apply_pending_language_change();
+            return false;
+        }
+
+        if searching_projects {
+            match key.code {
+                KeyCode::Esc => {
+                    self.project_search_active = false;
+                    self.clear_project_search();
+                }
+                KeyCode::Enter => {
+                    self.project_search_active = false;
+                }
+                KeyCode::Backspace => {
+                    if let Some((idx, _)) =
+                        self.project_search_query.grapheme_indices(true).next_back()
+                    {
+                        self.project_search_query.truncate(idx);
+                    }
+                    self.selected_index = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Up => self.move_selection_up(),
+                KeyCode::Down => self.move_selection_down(),
+                KeyCode::PageUp => self.move_page_up(),
+                KeyCode::PageDown => self.move_page_down(),
+                KeyCode::Tab => {
+                    let next = self.next_visible_tab();
+                    self.navigate_to_tab(next);
+                }
+                KeyCode::BackTab => {
+                    let prev = self.prev_visible_tab();
+                    self.navigate_to_tab(prev);
+                }
+                KeyCode::Char(c) if !control_shortcut => {
+                    self.project_search_query.push(c);
+                    self.selected_index = 0;
+                    self.scroll_offset = 0;
+                }
+                _ => {}
+            }
             return false;
         }
 
@@ -1241,6 +1299,14 @@ impl App {
                 if self.current_tab == Tab::Models && self.is_model_trend_active() =>
             {
                 self.close_model_trend();
+            }
+            KeyCode::Char('/') if self.current_tab == Tab::Projects => {
+                self.project_search_active = true;
+            }
+            KeyCode::Esc
+                if self.current_tab == Tab::Projects && self.is_project_search_filtered() =>
+            {
+                self.clear_project_search();
             }
             KeyCode::Esc if self.selected_graph_cell.is_some() => {
                 self.selected_graph_cell = None;
@@ -1949,6 +2015,9 @@ impl App {
     }
 
     fn navigate_to_tab(&mut self, target: Tab) {
+        if self.current_tab == Tab::Projects && target != Tab::Projects {
+            self.project_search_active = false;
+        }
         if self.is_hourly_table() {
             self.saved_hourly_viewport = self.hourly_viewport();
         }
@@ -2256,7 +2325,7 @@ impl App {
             }
             Tab::Monthly => self.data.monthly.len(),
             Tab::Sessions => self.active_sessions().len(),
-            Tab::Projects => self.data.projects.len(),
+            Tab::Projects => self.get_filtered_projects().len(),
             Tab::Stats => {
                 if self.selected_graph_cell.is_some() {
                     self.stats_breakdown_total_lines
@@ -2766,8 +2835,8 @@ impl App {
         }
     }
 
-    fn copy_selected_to_clipboard(&mut self) {
-        let text = match self.current_tab {
+    fn selected_copy_text(&self) -> Option<String> {
+        match self.current_tab {
             Tab::Models if self.is_model_trend_active() => self
                 .get_sorted_model_trend_rows()
                 .get(self.selected_index)
@@ -2858,12 +2927,14 @@ impl App {
                 }),
             Tab::Stats | Tab::Usage => None,
             Tab::Projects => self
-                .get_sorted_projects()
+                .get_filtered_projects()
                 .get(self.selected_index)
-                .map(|p| format!("{}: {} tokens, ${:.4}", p.label, p.tokens.total(), p.cost)),
-        };
+                .map(|(_, p)| format!("{}: {} tokens, ${:.4}", p.label, p.tokens.total(), p.cost)),
+        }
+    }
 
-        if let Some(text) = text {
+    fn copy_selected_to_clipboard(&mut self) {
+        if let Some(text) = self.selected_copy_text() {
             #[cfg(not(target_os = "android"))]
             match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text)) {
                 Ok(_) => self.set_status("Copied to clipboard"),
@@ -3338,20 +3409,109 @@ impl App {
         sessions
     }
 
-    pub fn get_sorted_projects(&self) -> Vec<&ProjectUsage> {
-        let mut projects: Vec<&ProjectUsage> = self.data.projects.iter().collect();
-        sort_usage_rows(
-            &mut projects,
-            self.sort_field,
-            self.sort_direction,
-            |a, b| {
-                a.label
-                    .cmp(&b.label)
-                    .then_with(|| a.workspace_key.cmp(&b.workspace_key))
-                    .then_with(|| a.group_key.cmp(&b.group_key))
-            },
-        );
-        projects
+    fn clear_project_search(&mut self) {
+        self.project_search_query.clear();
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn is_project_search_filtered(&self) -> bool {
+        !self.project_search_query.trim().is_empty()
+    }
+
+    pub fn get_filtered_projects(&self) -> Vec<(usize, &ProjectUsage)> {
+        let sort_field = self.sort_field;
+        let sort_direction = self.sort_direction;
+        let data_version = self.data_version;
+        let data_len = self.data.projects.len();
+
+        let cached_entries = {
+            let cache = self.project_filter_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.sort_field == sort_field
+                        && cache.sort_direction == sort_direction
+                        && cache.data_version == data_version
+                        && cache.data_len == data_len
+                        && cache.query == self.project_search_query
+                })
+                .map(|cache| cache.entries.clone())
+        };
+
+        let entries = if let Some(entries) = cached_entries {
+            entries
+        } else {
+            struct IndexedProject<'a>(usize, &'a ProjectUsage);
+            impl SortableUsage for IndexedProject<'_> {
+                fn cost(&self) -> f64 {
+                    self.1.cost
+                }
+                fn token_total(&self) -> u64 {
+                    self.1.tokens.total()
+                }
+                fn last_active_ms(&self) -> i64 {
+                    self.1.last_active_ms
+                }
+            }
+
+            let indexed: Vec<IndexedProject<'_>> = self
+                .data
+                .projects
+                .iter()
+                .enumerate()
+                .map(|(idx, project)| IndexedProject(idx, project))
+                .collect();
+            let mut sorted: Vec<&IndexedProject<'_>> = indexed.iter().collect();
+            sort_usage_rows(&mut sorted, sort_field, sort_direction, |a, b| {
+                a.1.label
+                    .cmp(&b.1.label)
+                    .then_with(|| a.1.workspace_key.cmp(&b.1.workspace_key))
+                    .then_with(|| a.1.group_key.cmp(&b.1.group_key))
+            });
+
+            let tokens = crate::tui::fuzzy::prepare_tokens(&self.project_search_query);
+            let entries: Vec<(usize, usize)> = if tokens.is_empty() {
+                sorted
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, item)| (idx + 1, item.0))
+                    .collect()
+            } else {
+                sorted
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| {
+                        let matched = match item.1.path.as_deref() {
+                            Some(path) => crate::tui::fuzzy::fuzzy_match_prepared(
+                                &tokens,
+                                &[item.1.label.as_str(), path],
+                            ),
+                            None => crate::tui::fuzzy::fuzzy_match_prepared(
+                                &tokens,
+                                &[item.1.label.as_str()],
+                            ),
+                        };
+                        matched.then_some((idx + 1, item.0))
+                    })
+                    .collect()
+            };
+
+            *self.project_filter_cache.borrow_mut() = Some(ProjectFilterCache {
+                sort_field,
+                sort_direction,
+                data_version,
+                data_len,
+                query: self.project_search_query.clone(),
+                entries: entries.clone(),
+            });
+            entries
+        };
+
+        entries
+            .into_iter()
+            .map(|(rank, idx)| (rank, &self.data.projects[idx]))
+            .collect()
     }
 }
 
@@ -7008,5 +7168,200 @@ mod tests {
         app.on_tick();
         assert!(app.needs_redraw);
         assert!(app.usage_rx.is_none());
+    }
+
+    fn make_project_usage(label: &str, path: Option<&str>, cost: f64) -> ProjectUsage {
+        ProjectUsage {
+            group_key: label.to_string(),
+            workspace_key: Some(label.to_string()),
+            label: label.to_string(),
+            path: path.map(str::to_string),
+            clients: vec!["opencode".to_string()],
+            models: Vec::new(),
+            tokens: TokenBreakdown {
+                input: 100,
+                output: 50,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                cache_hit_rate_incomplete: false,
+            },
+            cost,
+            message_count: 1,
+            session_count: 1,
+            first_active_ms: 1_000,
+            last_active_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn test_projects_search_filters_and_preserves_global_rank() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.sort_field = SortField::Cost;
+        app.sort_direction = SortDirection::Descending;
+        app.data.projects = vec![
+            make_project_usage("a-threejs", Some("/work/a-threejs"), 30.0),
+            make_project_usage("b-other", Some("/work/b-other"), 20.0),
+            make_project_usage("c-threejs", Some("/work/c-threejs"), 10.0),
+        ];
+
+        app.project_search_query = "threejs".to_string();
+        let filtered = app.get_filtered_projects();
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].0, 1);
+        assert_eq!(filtered[0].1.label, "a-threejs");
+        assert_eq!(filtered[1].0, 3);
+        assert_eq!(filtered[1].1.label, "c-threejs");
+    }
+
+    #[test]
+    fn test_projects_search_key_handling_and_non_latin_input() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.data.projects = vec![
+            make_project_usage("alpha", None, 10.0),
+            make_project_usage("beta", None, 5.0),
+        ];
+
+        app.handle_key_event(key(KeyCode::Char('/')));
+        assert!(app.project_search_active);
+
+        // Cyrillic 'й' maps to QWERTY 'q' in normalize_hotkey; must append 'й' and not quit.
+        app.handle_key_event(key(KeyCode::Char('й')));
+        assert_eq!(app.project_search_query, "й");
+        assert!(!app.should_quit);
+
+        app.handle_key_event(key(KeyCode::Backspace));
+        assert_eq!(app.project_search_query, "");
+
+        app.handle_key_event(key(KeyCode::Char('a')));
+        app.handle_key_event(key(KeyCode::Enter));
+        assert!(!app.project_search_active);
+        assert_eq!(app.project_search_query, "a");
+
+        app.selected_index = 1;
+        app.scroll_offset = 1;
+        app.handle_key_event(key(KeyCode::Esc));
+        assert_eq!(app.project_search_query, "");
+        assert_eq!(app.selected_index, 0);
+        assert_eq!(app.scroll_offset, 0);
+    }
+
+    #[test]
+    fn test_projects_search_esc_while_active_clears_and_exits() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+
+        app.handle_key_event(key(KeyCode::Char('/')));
+        app.handle_key_event(key(KeyCode::Char('t')));
+        assert!(app.project_search_active);
+        assert_eq!(app.project_search_query, "t");
+
+        app.handle_key_event(key(KeyCode::Esc));
+        assert!(!app.project_search_active);
+        assert!(app.project_search_query.is_empty());
+    }
+
+    #[test]
+    fn test_projects_search_tab_switch_exits_input_and_preserves_query() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+
+        app.handle_key_event(key(KeyCode::Char('/')));
+        app.handle_key_event(key(KeyCode::Char('t')));
+        app.handle_key_event(key(KeyCode::Tab));
+
+        assert_ne!(app.current_tab, Tab::Projects);
+        assert!(!app.project_search_active);
+        assert_eq!(app.project_search_query, "t");
+    }
+
+    #[test]
+    fn test_projects_search_zero_matches_safe_navigation_and_refresh_clamp() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.sort_field = SortField::Cost;
+        app.sort_direction = SortDirection::Descending;
+        app.data.projects = vec![
+            make_project_usage("threejs-1", None, 30.0),
+            make_project_usage("threejs-2", None, 20.0),
+            make_project_usage("other", None, 10.0),
+        ];
+
+        app.project_search_query = "zzz-nomatch".to_string();
+        assert_eq!(app.get_current_list_len(), 0);
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Up));
+        assert_eq!(app.selected_index, 0);
+
+        app.project_search_query = "threejs".to_string();
+        app.selected_index = 1;
+        app.update_data(UsageData {
+            projects: vec![make_project_usage("threejs-1", None, 30.0)],
+            ..Default::default()
+        });
+
+        assert_eq!(app.project_search_query, "threejs");
+        assert_eq!(app.get_current_list_len(), 1);
+        assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn test_projects_search_ctrl_c_quits_even_while_active() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.handle_key_event(key(KeyCode::Char('/')));
+        assert!(app.project_search_active);
+
+        let quit = app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(quit);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_projects_search_copy_text_uses_filtered_row() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.sort_field = SortField::Cost;
+        app.sort_direction = SortDirection::Descending;
+        app.data.projects = vec![
+            make_project_usage("a-threejs", None, 30.0),
+            make_project_usage("b-other", None, 20.0),
+            make_project_usage("c-threejs", None, 10.0),
+        ];
+        app.project_search_query = "threejs".to_string();
+        app.selected_index = 1;
+
+        assert_eq!(
+            app.selected_copy_text().as_deref(),
+            Some("c-threejs: 150 tokens, $10.0000")
+        );
+    }
+
+    #[test]
+    fn test_projects_search_accepts_altgr_and_removes_full_grapheme() {
+        let mut app = make_app();
+        app.current_tab = Tab::Projects;
+        app.handle_key_event(key(KeyCode::Char('/')));
+
+        // Windows AltGr (CONTROL | ALT) should insert characters, while plain CONTROL is ignored.
+        app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.project_search_query, "\\");
+        app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(app.project_search_query, "\\c");
+        assert!(!app.should_quit);
+
+        // Backspace should remove a decomposed grapheme cluster (e + combining acute) as one unit.
+        app.project_search_query = "cafe\u{301}".to_string();
+        app.handle_key_event(key(KeyCode::Backspace));
+        assert_eq!(app.project_search_query, "caf");
     }
 }

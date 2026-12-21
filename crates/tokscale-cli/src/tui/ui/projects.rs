@@ -4,8 +4,8 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use super::widgets::{
     display_width, fit_workspace_label_to_width_with_marker, format_cost, format_tokens,
-    get_compact_client_display_name, prefix_to_width, truncate_text, truncate_to_width,
-    viewport_scrollbar_state,
+    get_compact_client_display_name, prefix_to_width, suffix_to_width, truncate_text,
+    truncate_to_width, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::data::{ProjectUsage, SessionModel};
@@ -319,15 +319,29 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let visible_height = inner.height.saturating_sub(1) as usize;
+    let [search_area, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+
+    let visible_height = table_area.height.saturating_sub(1) as usize;
     app.set_max_visible_items(visible_height);
 
-    let projects = app.get_sorted_projects();
-    if projects.is_empty() {
+    let total_projects_len = app.data.projects.len();
+    let projects = app.get_filtered_projects();
+    render_search_bar(frame, app, search_area, projects.len(), total_projects_len);
+
+    if app.data.projects.is_empty() {
         let empty_msg = Paragraph::new(tr(lang, MessageKey::EmptyNoProjectData))
             .style(Style::default().fg(app.theme.muted))
             .alignment(Alignment::Center);
-        frame.render_widget(empty_msg, inner);
+        frame.render_widget(empty_msg, table_area);
+        return;
+    }
+
+    if projects.is_empty() {
+        let empty_msg = Paragraph::new(tr(lang, MessageKey::EmptyNoMatchingProjects))
+            .style(Style::default().fg(app.theme.muted))
+            .alignment(Alignment::Center);
+        frame.render_widget(empty_msg, table_area);
         return;
     }
 
@@ -406,7 +420,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let rows: Vec<Row> = projects[start..end]
         .iter()
         .enumerate()
-        .map(|(i, usage)| {
+        .map(|(i, &(global_rank, usage))| {
             let idx = i + start;
             let is_selected = idx == selected_index;
             let is_striped = idx % 2 == 1;
@@ -415,7 +429,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                 layout
                     .chosen
                     .iter()
-                    .map(|c| c.cell(idx + 1, usage, app, layout))
+                    .map(|c| c.cell(global_rank, usage, app, layout))
                     .collect()
             } else {
                 vec![
@@ -451,7 +465,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         .header(header)
         .row_highlight_style(selection_style);
 
-    frame.render_widget(table, inner);
+    frame.render_widget(table, table_area);
 
     if projects_len > visible_height {
         let scrollbar = app.glyphs.scrollbar();
@@ -459,15 +473,116 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         let mut scrollbar_state =
             viewport_scrollbar_state(projects_len, scroll_offset, visible_height);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = Rect {
+            x: area.x,
+            y: table_area.y,
+            width: area.width,
+            height: table_area.height,
+        };
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
     }
+}
+
+fn render_search_bar(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    filtered_len: usize,
+    total_len: usize,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let lang = app.settings.tui_language;
+    let total_width = area.width as usize;
+
+    if !app.project_search_active && !app.is_project_search_filtered() {
+        let idle = format!("[/] {}", tr(lang, MessageKey::ProjectSearchPlaceholder));
+        let fitted = truncate_to_width(&idle, total_width);
+        let line = Paragraph::new(Line::from(Span::styled(
+            fitted,
+            Style::default().fg(app.theme.muted),
+        )));
+        frame.render_widget(line, area);
+        return;
+    }
+
+    // Keep enough room on the left for `/ ` plus at least a few query cells
+    // before showing the right-aligned match count or `[Esc]` hint.
+    const MIN_QUERY_BUDGET_WITH_HINT: usize = 6;
+    const MIN_QUERY_BUDGET_COMPACT: usize = 4;
+
+    let right_full = if !app.project_search_active && app.is_project_search_filtered() {
+        format!("{filtered_len}/{total_len} [Esc]")
+    } else {
+        format!("{filtered_len}/{total_len}")
+    };
+    let right_compact = format!("{filtered_len}/{total_len}");
+    let right_text = if display_width(&right_full) + MIN_QUERY_BUDGET_WITH_HINT <= total_width {
+        right_full
+    } else if display_width(&right_compact) + MIN_QUERY_BUDGET_COMPACT <= total_width {
+        right_compact
+    } else {
+        String::new()
+    };
+    let right_width = display_width(&right_text);
+
+    let prefix = "/ ";
+    let cursor = if app.project_search_active { "_" } else { "" };
+    let fixed_left_width = display_width(prefix) + display_width(cursor);
+    let min_gap = usize::from(!right_text.is_empty());
+    let query_budget = total_width.saturating_sub(fixed_left_width + right_width + min_gap);
+    let fitted_query =
+        tail_fit_to_width(&app.project_search_query, query_budget, app.glyphs.ellipsis);
+
+    let left_width = fixed_left_width + display_width(&fitted_query);
+    let gap = total_width.saturating_sub(left_width + right_width);
+
+    let mut spans = vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(fitted_query, Style::default().fg(app.theme.foreground)),
+    ];
+    if !cursor.is_empty() {
+        spans.push(Span::styled(
+            cursor,
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !right_text.is_empty() {
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+        spans.push(Span::styled(
+            right_text,
+            Style::default().fg(app.theme.muted),
+        ));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn tail_fit_to_width(text: &str, max_width: usize, ellipsis: &str) -> String {
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let ellipsis_width = display_width(ellipsis);
+    if max_width <= ellipsis_width {
+        return prefix_to_width(ellipsis, max_width).to_string();
+    }
+
+    let budget = max_width - ellipsis_width;
+    format!("{ellipsis}{}", suffix_to_width(text, budget))
 }
 
 /// Build a table cell for the Models column with each model name colored by the
@@ -642,9 +757,9 @@ mod tests {
     }
 
     fn header_line(app: &mut App, width: u16) -> String {
-        render_body(app, width, 6)
+        render_body(app, width, 7)
             .lines()
-            .nth(1)
+            .nth(2)
             .unwrap_or_default()
             .to_string()
     }
@@ -795,8 +910,8 @@ mod tests {
     fn wide_row_renders_full_values_when_the_row_fits() {
         let mut app = make_app(200);
         app.data.projects = vec![project("tokscale", 12.3456, 1_736_000_000_000)];
-        let body = render_body(&mut app, 200, 6);
-        let row = body.lines().nth(2).unwrap_or_default();
+        let body = render_body(&mut app, 200, 7);
+        let row = body.lines().nth(3).unwrap_or_default();
         for expected in [
             "tokscale", "3", "1.2M", "234K", "45.7M", "2.3M", "12.8x", "49.5M", "$12.35",
         ] {
@@ -810,9 +925,9 @@ mod tests {
         let mut app = make_app(160);
         let last_ms = 1_736_000_000_000;
         app.data.projects = vec![project("tokscale", 12.3456, last_ms)];
-        let body = render_body(&mut app, 160, 6);
-        let header = body.lines().nth(1).unwrap();
-        let row = body.lines().nth(2).unwrap();
+        let body = render_body(&mut app, 160, 7);
+        let header = body.lines().nth(2).unwrap();
+        let row = body.lines().nth(3).unwrap();
         for column in WIDE_ORDER {
             assert!(
                 header.contains(column.header(TuiLanguage::En, Default::default())),
@@ -1048,5 +1163,101 @@ mod tests {
         }
         assert_eq!(render_models(&["a", "🇺🇸x"], 5), "a, ⋯");
         assert_eq!(render_models(&["a", "🇺🇸x"], 6), "a, 🇺🇸x");
+    }
+
+    #[test]
+    fn render_shows_idle_search_bar_permanently() {
+        let mut app = make_app(100);
+        app.data.projects = vec![project("alpha", 10.0, 2_000)];
+        let body = render_body(&mut app, 100, 8);
+        let search_line = body.lines().nth(1).unwrap_or_default();
+        assert!(search_line.contains("[/]"));
+        assert!(search_line.contains("Type to filter (label or path)..."));
+    }
+
+    #[test]
+    fn render_whitespace_only_query_shows_idle_search_bar_when_locked() {
+        let mut app = make_app(100);
+        app.data.projects = vec![project("alpha", 10.0, 2_000)];
+        app.project_search_query = "   ".to_string();
+        app.project_search_active = false;
+        let body = render_body(&mut app, 100, 8);
+        let search_line = body.lines().nth(1).unwrap_or_default();
+        assert!(search_line.contains("Type to filter (label or path)..."));
+        assert!(!search_line.contains("[Esc]"));
+    }
+
+    #[test]
+    fn render_filtered_projects_shows_query_counts_and_global_rank() {
+        let mut app = make_app(100);
+        app.data.projects = vec![
+            project("alpha-threejs", 30.0, 3_000),
+            project("beta", 20.0, 2_000),
+            project("gamma-threejs", 10.0, 1_000),
+        ];
+        app.project_search_query = "threejs".to_string();
+        app.project_search_active = true;
+
+        let body = render_body(&mut app, 100, 8);
+        let search_line = body.lines().nth(1).unwrap_or_default();
+        assert!(search_line.contains("/ threejs"));
+        assert!(search_line.contains("2/3"));
+        assert!(body.contains("alpha-threejs"));
+        assert!(body.contains("gamma-threejs"));
+        assert!(!body.contains("beta"));
+
+        let row_lines: Vec<&str> = body.lines().skip(3).collect();
+        let ranks: Vec<&str> = row_lines
+            .iter()
+            .filter(|l| l.contains("threejs"))
+            .filter_map(|l| {
+                let trimmed = l.trim_start();
+                trimmed
+                    .strip_prefix('│')
+                    .or_else(|| trimmed.strip_prefix('|'))
+                    .and_then(|rest| rest.split_whitespace().next())
+            })
+            .collect();
+        assert_eq!(ranks, vec!["1", "3"]);
+    }
+
+    #[test]
+    fn render_zero_matches_shows_empty_matching_message() {
+        let mut app = make_app(100);
+        app.data.projects = vec![project("alpha", 10.0, 2_000)];
+        app.project_search_query = "zzzz".to_string();
+
+        let body = render_body(&mut app, 100, 8);
+        assert!(body.contains("No matching projects"));
+        assert!(!body.contains("No project usage data"));
+    }
+
+    #[test]
+    fn render_narrow_terminal_with_long_cjk_query_does_not_panic() {
+        let mut app = make_app(40);
+        app.data.projects = vec![project("alpha", 10.0, 2_000)];
+        app.project_search_query = "測試專案名稱很長".repeat(6);
+        app.project_search_active = true;
+
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, &mut app, Rect::new(0, 0, 40, 12)))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut search_line = String::new();
+        let mut x = 0u16;
+        while x < 40 {
+            let symbol = buffer[(x, 1)].symbol();
+            search_line.push_str(symbol);
+            x += display_width(symbol).max(1) as u16;
+        }
+        assert!(display_width(&search_line) <= 40);
+        assert!(search_line.contains("0/1"));
+    }
+
+    #[test]
+    fn tail_fit_to_width_preserves_grapheme_clusters() {
+        assert_eq!(tail_fit_to_width("ab\u{0301}漢", 3, "⋯"), "⋯漢");
     }
 }
