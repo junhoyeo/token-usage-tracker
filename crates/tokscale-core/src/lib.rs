@@ -2280,7 +2280,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
         is_headless: bool,
     ) -> CodexSourceOutcome {
         let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
-        let parsed = sessions::codex::parse_full_rollout(path);
+        let parsed = sessions::codex::parse_codex_file_incremental(
+            path,
+            0,
+            sessions::codex::CodexParseState::default(),
+        );
         let turn_coverage = parsed.state.turn_coverage.clone();
         let missing_usage = (
             parsed.is_missing_usage(),
@@ -4095,14 +4099,6 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // synthetic gateway served, whether or not codex was asked for by name.
     let mut recorded_codex_turns = RecordedCodexTurns::default();
     let codex_paths = scan_result.get(ClientId::Codex);
-    #[cfg(target_os = "linux")]
-    if tui_signal::is_tui_active() {
-        sessions::codex::retain_partial_rollouts(
-            codex_paths
-                .iter()
-                .chain(scan_result.get(ClientId::OpenClaw)),
-        );
-    }
     source_cache.preload_namespace(ClientId::Codex.as_str(), codex_paths);
     let codex_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = codex_paths
         .par_iter()
