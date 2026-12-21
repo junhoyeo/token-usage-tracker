@@ -32,7 +32,9 @@ hold() {
 }
 case "$1:$2:$3" in
     threads:list:*)
-        if [ -f "$HOME/hold-list" ]; then hold list; else exec /bin/cat "$HOME/list.json"; fi ;;
+        if [ -f "$HOME/hold-list" ]; then hold list
+        elif [ -f "$HOME/hold-list-running" ]; then hold list-running
+        else exec /bin/cat "$HOME/list.json"; fi ;;
     threads:export:T-timeout|threads:export:T-interrupt-*)
         printf '{"id":"%s","messages":[{"content":"synthetic partial output' "$3"
         hold "$3" ;;
@@ -284,14 +286,25 @@ fn foreground_interrupt_stops_concurrent_export_process_groups() {
     let amp = FakeAmp::new(&ids);
     let mut command = amp.command();
     command.args(["amp", "sync", "--json", "--timeout", "10"]);
-    assert_interrupt_stops_processes(&amp, command, &ids);
+    assert_signal_stops_processes(&amp, command, &ids, libc::SIGINT);
     for id in ids {
         assert!(!amp.cache().join(format!("threads/{id}.json")).exists());
     }
 }
 
 #[test]
-fn foreground_interrupt_stops_usage_process_group() {
+fn foreground_termination_stops_listing_process_group() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let amp = FakeAmp::new(&[]);
+        File::create(amp.home.path().join("hold-list-running")).unwrap();
+        let mut command = amp.command();
+        command.args(["amp", "sync", "--json", "--timeout", "10"]);
+        assert_signal_stops_processes(&amp, command, &["list-running"], signal);
+    }
+}
+
+#[test]
+fn foreground_termination_stops_usage_process_group() {
     let amp = FakeAmp::new(&[]);
     // Detect Amp without supplying a key that could enable the API fallback.
     let secrets_dir = amp.home.path().join(".local/share/amp");
@@ -311,10 +324,15 @@ fn foreground_interrupt_stops_usage_process_group() {
     .unwrap();
     let mut command = amp.command();
     command.args(["usage", "--json"]);
-    assert_interrupt_stops_processes(&amp, command, &["usage"]);
+    assert_signal_stops_processes(&amp, command, &["usage"], libc::SIGTERM);
 }
 
-fn assert_interrupt_stops_processes(amp: &FakeAmp, mut command: Command, stems: &[&str]) {
+fn assert_signal_stops_processes(
+    amp: &FakeAmp,
+    mut command: Command,
+    stems: &[&str],
+    signal: libc::c_int,
+) {
     let mut child = command
         .process_group(0)
         .stdout(Stdio::null())
@@ -336,15 +354,15 @@ fn assert_interrupt_stops_processes(amp: &FakeAmp, mut command: Command, stems: 
         }
         std::thread::park_timeout(Duration::from_millis(10));
     }
-    // A terminal sends Ctrl-C to the foreground process group, not to each
-    // PID separately. Give the test child its own foreground-equivalent group.
+    // The terminal (or a shell's job control) signals the foreground group.
+    // Give the test child its own foreground-equivalent group.
     assert_eq!(
-        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGINT) },
+        unsafe { libc::killpg(child.id() as libc::pid_t, signal) },
         0
     );
     let start = Instant::now();
     let status = child.wait().unwrap();
     assert_processes_stopped(amp, stems);
-    assert_eq!(status.signal(), Some(libc::SIGINT));
+    assert_eq!(status.signal(), Some(signal));
     assert!(start.elapsed() < Duration::from_secs(5));
 }

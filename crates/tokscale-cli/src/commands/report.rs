@@ -1220,6 +1220,11 @@ where
     let capture = async {
         let (stdout, stderr) =
             tokio::try_join!(drain_stdout(stdout), drain_subprocess_pipe(stderr))?;
+        // The pipes can close before the next cancellation timer tick. Keep
+        // the leader unreaped if a signal has already requested cleanup.
+        if interrupted.is_some_and(|check| check()) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let status = child.wait().await?;
         std::io::Result::Ok((status, stdout, stderr))
     };
