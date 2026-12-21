@@ -2507,7 +2507,7 @@ fn parser_version(client: ClientId) -> u32 {
         // change shape; cached aggregates from before the split must miss.
         // v3->v4: parser-owned key markers distinguish logged evidence from a
         // residual start-day share and from user-controlled date-like suffixes.
-        // v4->v5: distinguish SQLite actual charges and stored estimates.
+        // v4->v5: keep priced and unpriced SQLite usage separate.
         ClientId::Hermes => 5,
         // v1->v2: Unsloth Studio now reads the responding model and provider
         // route from scalar responseDetails fields. Reparse cached rows so
@@ -9112,7 +9112,7 @@ mod tests {
             },
             0.01,
         );
-        rebuilt.cost_source = crate::CostSource::Mixed;
+        rebuilt.mark_provider_reported_cost();
         rebuilt.dedup_key =
             Some("hermes:session:glm-5.2:zai:__hermes_logged_day_v1__:2026-04-01".to_string());
         current_cache.insert(CachedSourceEntry::new(

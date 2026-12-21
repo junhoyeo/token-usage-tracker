@@ -14432,6 +14432,126 @@ mod tests {
     }
 
     #[test]
+    fn hermes_unpriced_task_keeps_actual_cost_and_marks_day_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let model = "audit-unpriced-hermes-model";
+        insert_hermes_session(&conn, "partial", model, 2, 1_500, 150, 1.25);
+        conn.execute(
+            "INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task, input_tokens,
+                 output_tokens, actual_cost_usd, estimated_cost_usd
+             ) VALUES ('partial', ?1, 'anthropic', 'aux', 1500, 150, 0, 0)",
+            [model],
+        )
+        .unwrap();
+        drop(conn);
+        let tz = crate::bucket_tz::BucketTimezone::from_pinned_name(Some("UTC"));
+        let unrelated = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+        let calculate = |pricing: &pricing::PricingService| {
+            let messages = super::parse_hermes_sqlite_with_pricing(&db_path, Some(pricing), &tz);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages.iter().map(|row| row.message_count).sum::<i32>(), 2);
+            build_graph_from_messages(
+                messages,
+                Some(pricing),
+                GraphPricingRequirement::Submission,
+                std::time::Instant::now(),
+                &tz,
+            )
+            .unwrap()
+        };
+        let partial = calculate(&unrelated);
+        assert_eq!(partial.summary.total_tokens, 3_300);
+        assert_eq!(partial.summary.total_cost, 1.25);
+        assert_eq!(
+            partial.summary.cost_provenance().kind,
+            crate::CostProvenanceKind::Mixed
+        );
+        assert_eq!(partial.unpriced_submission_usage.len(), 1);
+        assert_eq!(partial.unpriced_submission_usage[0].total_tokens, 1_650);
+        assert_eq!(
+            partial.incomplete_cost_dates,
+            BTreeSet::from([partial.contributions[0].date.clone()])
+        );
+
+        let custom = pricing::custom::CustomPricing::from_models(HashMap::from([(
+            model.to_string(),
+            pricing::ModelPricing {
+                input_cost_per_token: Some(0.001),
+                output_cost_per_token: Some(0.001),
+                ..Default::default()
+            },
+        )]));
+        let covered =
+            pricing::PricingService::new_with_custom(custom, HashMap::new(), HashMap::new());
+        let complete = calculate(&covered);
+        assert_eq!(complete.summary.total_tokens, 3_300);
+        assert!((complete.summary.total_cost - 2.90).abs() < 1e-12);
+        assert!(complete.incomplete_cost_dates.is_empty());
+    }
+
+    #[test]
+    fn hermes_split_days_keep_task_sources_and_group_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let session = "cross-day-cost-sources";
+        insert_hermes_session(&conn, session, "claude-sonnet-4", 6, 100, 25, 1.25);
+        conn.execute_batch(
+            "INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task, input_tokens,
+                 output_tokens, estimated_cost_usd
+             ) VALUES ('cross-day-cost-sources', 'claude-sonnet-4', 'anthropic', 'aux', 60, 15, 0.75),
+                      ('cross-day-cost-sources', 'claude-sonnet-4', 'anthropic', 'title', 40, 10, 0);",
+        ).unwrap();
+        drop(conn);
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("agent.log"),
+            format!(
+                "{}\n{}\n",
+                hermes_api_call_log_line(session, 1, "2026-04-05 12:00:00,000", 120),
+                hermes_api_call_log_line(session, 2, "2026-04-06 12:00:00,000", 80),
+            ),
+        )
+        .unwrap();
+        let messages = sessions::hermes::parse_hermes_sqlite(&db_path);
+        assert_eq!(messages.len(), 6);
+        let keys: HashSet<_> = messages
+            .iter()
+            .map(|msg| msg.dedup_key.as_deref())
+            .collect();
+        assert_eq!(keys.len(), messages.len());
+        assert_eq!(messages.iter().map(|msg| msg.message_count).sum::<i32>(), 6);
+        let mut by_source = BTreeMap::new();
+        for msg in &messages {
+            let source = match msg.cost_source {
+                crate::CostSource::Unknown => "unknown",
+                crate::CostSource::Estimated => "estimated",
+                crate::CostSource::ProviderReported => "reported",
+            };
+            let totals = by_source.entry(source).or_insert((0, 0.0));
+            totals.0 += msg.tokens.total();
+            totals.1 += msg.cost;
+            assert_eq!(
+                sessions::hermes::message_logged_day(msg),
+                Some(msg.date.as_str())
+            );
+        }
+        assert_eq!(by_source["unknown"], (50, 0.0));
+        assert_eq!(by_source["estimated"], (75, 0.75));
+        assert_eq!(by_source["reported"], (125, 1.25));
+        let days = aggregate_by_date_v2(messages);
+        assert_eq!(
+            days.iter().map(|day| day.totals.tokens).collect::<Vec<_>>(),
+            [150, 100]
+        );
+    }
+
+    #[test]
     fn test_normalize_model_for_grouping() {
         assert_eq!(
             normalize_model_for_grouping("claude-opus-4-5-20251101"),
