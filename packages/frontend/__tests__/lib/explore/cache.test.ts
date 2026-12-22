@@ -149,8 +149,9 @@ afterEach(() => vi.restoreAllMocks());
 beforeEach(async () => {
   // Millisecond-granularity expiration must be after prior writes. Advance
   // the cache clock deterministically, without sleeping or changing TTLs.
+  // Next stamps writes and expirations with the monotonic clock, so both tick.
   vi.spyOn(Date, "now").mockImplementation(() => ++cacheTime);
-  vi.spyOn(performance, "now").mockImplementation(() => cacheTime - performance.timeOrigin);
+  vi.spyOn(performance, "now").mockImplementation(() => ++cacheTime - performance.timeOrigin);
   state.hidden = false;
   state.deleted = false;
   state.revision = 0;
