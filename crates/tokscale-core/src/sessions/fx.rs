@@ -22,7 +22,7 @@
 //! are never silently lost.
 //!
 //! Both formats count cached tokens inside the input total and reasoning inside
-//! the output total. See [`FxTokens`].
+//! the output total. See `FxTokens`.
 //!
 //! The global `~/.fx/usage.jsonl` stream also exists (one `generation` record
 //! per request) but carries no session id or workspace, so it is intentionally
@@ -606,10 +606,10 @@ fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
 
 /// Parse a legacy usage snapshot or native log (a single fx session).
 ///
-/// A native log yields [`native_messages`]. A legacy snapshot yields one
-/// message per model with non-zero recorded usage, or one synthetic
-/// `fx-unknown` message from the session aggregates when no per-model entry
-/// produced one.
+/// A native log yields one message per call, plus an `fx-unknown` one for usage
+/// no call accounts for. A legacy snapshot yields one message per model with
+/// non-zero recorded usage, or one synthetic `fx-unknown` message from the
+/// session aggregates when no per-model entry produced one.
 pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
     if is_native_log(path) {
         return read_native_log(path)
