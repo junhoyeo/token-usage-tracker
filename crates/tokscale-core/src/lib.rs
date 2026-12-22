@@ -5744,7 +5744,6 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
-    sessions::fx::prefer_native_sessions(&mut fx_lane);
     sessions::fx::apply_session_titles(&mut fx_lane);
     for (_, messages) in fx_lane {
         all_messages.extend(messages);
@@ -9781,15 +9780,10 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     // here: `ParsedMessage` has no title field, so the shared
     // `sessions/index.json` lookup the submit lane runs would have nothing to
     // write to.
-    let mut fx_sources: Vec<_> = scan_result
+    let fx_msgs: Vec<ParsedMessage> = scan_result
         .get(ClientId::Fx)
         .par_iter()
-        .map(|path| (path.clone(), sessions::fx::parse_fx_file(path)))
-        .collect();
-    sessions::fx::prefer_native_sessions(&mut fx_sources);
-    let fx_msgs: Vec<ParsedMessage> = fx_sources
-        .into_iter()
-        .flat_map(|(_, messages)| messages)
+        .flat_map(|path| sessions::fx::parse_fx_file(path))
         .map(|mut msg| {
             msg.refresh_derived_fields();
             unified_to_parsed(&msg)
@@ -20079,8 +20073,8 @@ mod tests {
                 .map(|m| &m.client)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(fx[0].input, 1539);
-        assert_eq!(fx[0].output, 441);
+        assert_eq!(fx[0].input, 463);
+        assert_eq!(fx[0].output, 438);
         assert_eq!(fx[0].workspace_key.as_deref(), Some("/Users/alice/repo"));
         // fx records `request_count` as the row's message count, so the client
         // count is the summed count and not the row count.
@@ -20089,7 +20083,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn local_fx_report_prefers_native_store_without_double_counting() {
+    fn local_fx_report_counts_a_converted_session_in_both_stores() {
         let cache_home = tempfile::TempDir::new().unwrap();
         let home = tempfile::TempDir::new().unwrap();
         let _cache_env = redirect_cache_home(cache_home.path());
@@ -20127,11 +20121,14 @@ mod tests {
             scanner_settings: scanner::ScannerSettings::default(),
         })
         .unwrap();
-        assert_eq!(parsed.messages.len(), 1);
-        let message = &parsed.messages[0];
-        assert_eq!(message.client, "fx");
-        assert_eq!(message.input, 11);
-        assert_eq!(message.output, 5);
+        let mut rows: Vec<_> = parsed
+            .messages
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.input, m.output))
+            .collect();
+        rows.sort_unstable();
+        // fx converts a session without its usage, so each store holds its own.
+        assert_eq!(rows, [("fx-unknown", 4, 3), ("legacy-model", 3, 0)]);
     }
 
     #[test]
