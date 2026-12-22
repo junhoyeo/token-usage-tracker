@@ -539,6 +539,17 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
     })
 }
 
+/// The provider behind a connection. fx labels its built-in ones by product;
+/// a custom connection has whatever name its user gave it.
+fn connection_provider(label: &str) -> String {
+    match label {
+        "gateway" => "vercel".to_string(),
+        "codex" => "openai".to_string(),
+        "grok" => "xai".to_string(),
+        _ => provider_identity::canonical_provider(label).unwrap_or_else(|| label.to_string()),
+    }
+}
+
 fn session_dir_name(path: &Path) -> Option<String> {
     path.parent()?.file_name()?.to_str().map(str::to_string)
 }
@@ -583,8 +594,7 @@ fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
         let provider_id = call
             .provider
             .as_deref()
-            .and_then(provider_identity::canonical_provider)
-            .unwrap_or_else(|| "unknown".to_string());
+            .map_or_else(|| "unknown".to_string(), connection_provider);
         let mut attributed = message(
             format!("seq:{}", call.seq),
             call.timestamp,
@@ -1726,6 +1736,33 @@ mod tests {
             rows,
             [("call-4".into(), 100, 10), ("call-5".into(), 150, 20)]
         );
+    }
+
+    #[test]
+    fn built_in_connections_resolve_to_the_provider_that_bills_them() {
+        for (label, provider) in [
+            ("gateway", "vercel"),
+            ("codex", "openai"),
+            ("grok", "xai"),
+            ("google", "google"),
+            ("my-proxy", "my_proxy"),
+        ] {
+            let (_dir, session) = fixture();
+            let call = native_call(2, "turn", "completed", 100, 10).replace(
+                r#""provider":"openai""#,
+                &format!(r#""provider":"{label}""#),
+            );
+            let log = write_file(
+                &session,
+                "log.jsonl",
+                &format!("{}\n{call}\n", native_usage(1, 100, 10)),
+            );
+            let messages = parse_fx_file(&log);
+            assert_eq!(messages.len(), 1, "{label}");
+            assert_eq!(messages[0].provider_id, provider);
+            // Custom pricing overrides match the label the log declares.
+            assert_eq!(messages[0].billing_identity.id(), Some(label));
+        }
     }
 
     #[test]
