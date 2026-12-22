@@ -34,9 +34,6 @@ export const Container = styled.div`
   }
 `;
 
-/* The shared eyebrow (Title Case, no letter-spacing). */
-export { Eyebrow } from "@/components/ui/Eyebrow";
-
 export const DisplayTitle = styled.h1`
   margin: 0;
   color: var(--v2-text);
@@ -165,6 +162,57 @@ export const SectionHeader = styled.header<{ $center?: boolean }>`
       margin: 0 auto;
       text-align: center;
     `}
+`;
+
+/* A section's headline and lead, with its link on the right. */
+export const SectionHead = styled.header`
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px 48px;
+  margin-bottom: 40px;
+
+  > a {
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 720px) {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 20px;
+    margin-bottom: 28px;
+  }
+`;
+
+/* A headline, lead and link on the centre line, above something lit. */
+export const CenteredHead = styled.header`
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 64px;
+  text-align: center;
+
+  > p {
+    max-width: 48ch;
+    text-wrap: balance;
+  }
+
+  @media (max-width: 720px) {
+    margin-bottom: 40px;
+  }
+`;
+
+export const SectionCopy = styled.div`
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+
+  > p {
+    max-width: 62ch;
+    text-wrap: balance;
+  }
 `;
 
 export const VisuallyHidden = styled.span`

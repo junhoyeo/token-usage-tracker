@@ -1,701 +1,300 @@
 "use client";
 
 import Link from "next/link";
-import styled, { css } from "styled-components";
-import { ModelMark } from "@/components/explore/ModelMark";
-import type { HomeCapital, HomeCapitalLab } from "@/lib/capital/ledger/home";
-import { coverageRangeLabel, wholeNumber } from "./format";
-import { Arrow, Container, Eyebrow, focusRing, Lead, Section, SectionHeader, SectionTitle, TextLink, VisuallyHidden } from "./primitives";
-import { titleCase } from "@/lib/text/titleCase";
+import styled from "styled-components";
+import { displayType } from "@/components/ui/displayType";
+import type { HomeCapital, HomeOrg, HomeRound } from "@/lib/capital/ledger/home";
+import { LogoMosaic } from "./LogoMosaic";
+import { Arrow, CenteredHead, Container, focusRing, Lead, Section, SectionTitle, TextLink, VisuallyHidden } from "./primitives";
 
-interface CapitalPreviewProps {
-  data: HomeCapital | null;
-}
-
-function sharePercent(share: number): string {
-  if (!Number.isFinite(share) || share <= 0) return "0%";
-  if (share < 0.001) return "<0.1%";
-  return `${(share * 100).toFixed(1)}%`;
-}
-
-export function CapitalPreview({ data }: CapitalPreviewProps) {
+export function CapitalPreview({ data }: { data: HomeCapital | null }) {
+  if (!data) return null;
   return (
     <Section aria-labelledby="home-capital-title">
       <Container>
-        <Head>
-          <SectionHeader>
-            <Eyebrow>Capital</Eyebrow>
-            <SectionTitle id="home-capital-title">The money behind the models you use.</SectionTitle>
-            <Lead>
-              Funding rounds, compute contracts and capital spending across AI labs, clouds and chips. Every number comes
-              from a filing or a company announcement.
-            </Lead>
-          </SectionHeader>
-          <TextLink href="/capital">
-            Explore capital <Arrow />
+        <CenteredHead>
+          <SectionTitle id="home-capital-title">
+            AI labs raised {data.total} in {data.year}.
+          </SectionTitle>
+          <Lead>
+            Closed equity rounds, newest first. Each square is {data.billionsPerCell} billion in the round&apos;s currency.
+          </Lead>
+          <TextLink href="/capital/rounds">
+            All funding rounds <Arrow />
           </TextLink>
-        </Head>
+        </CenteredHead>
 
-        {data ? (
-          <>
-            <Stats aria-label="Four money types">
-              {data.stats.map((stat) => (
-                <Stat key={stat.label}>
-                  <StatLabel>{titleCase(stat.label)}</StatLabel>
-                  <StatValue>{stat.value}</StatValue>
-                  <StatDetail>{stat.detail}</StatDetail>
-                  <StatLink href={stat.href}>
-                    {stat.linkLabel} <Arrow />
-                  </StatLink>
-                </Stat>
-              ))}
-            </Stats>
-            <StatsNote>
-              These are four different money types. They are never added together.{" "}
-              <InlineLink href="/capital/methodology">How we count</InlineLink>
-            </StatsNote>
-
-            <Panels>
-              <Panel aria-labelledby="home-capital-labs-title">
-                <PanelHead>
-                  <PanelTitle id="home-capital-labs-title">Labs behind the models you use</PanelTitle>
-                  <PanelLink href="/capital/companies">
-                    All companies <Arrow />
-                  </PanelLink>
-                </PanelHead>
-                {data.labs.length > 0 ? (
-                  <>
-                    <LabHeader aria-hidden="true">
-                      <span>Lab</span>
-                      <Right>Tokscale tokens</Right>
-                      <span>Top model</span>
-                      <span>Last round</span>
-                      <span>Largest compute deal</span>
-                    </LabHeader>
-                    <LabList>
-                      {data.labs.map((lab) => (
-                        <LabRow key={lab.slug} lab={lab} />
-                      ))}
-                    </LabList>
-                    <PanelNote>
-                      Tokscale tokens: share of tokens from identified models among{" "}
-                      {data.labsWindow ? `${wholeNumber(data.labsWindow.accounts)} Tokscale accounts, ${coverageRangeLabel(data.labsWindow) ?? "last 30 days"}` : "Tokscale accounts, last 30 days"}
-                      . Not market share. Valuations and contracts are company-stated or from filings.
-                    </PanelNote>
-                  </>
-                ) : (
-                  <Empty>Tokscale usage data is not available right now.</Empty>
-                )}
-              </Panel>
-
-              <Panel aria-labelledby="home-capital-moves-title">
-                <PanelHead>
-                  <PanelTitle id="home-capital-moves-title">Latest moves</PanelTitle>
-                  <PanelLink href="/capital/rounds">
-                    All rounds <Arrow />
-                  </PanelLink>
-                </PanelHead>
-                <MoveList>
-                  {data.events.map((event) => (
-                    <li key={event.id} data-row-link="">
-                      <MoveMeta>
-                        <span>{event.date}</span>
-                        <Tag>{event.tag}</Tag>
-                      </MoveMeta>
-                      <MoveBody>
-                        <MoveTitle href={event.href} data-row-primary="">
-                          {event.title}
-                        </MoveTitle>
-                        <MoveSub>{event.parties}</MoveSub>
-                      </MoveBody>
-                      <MoveValue>
-                        <span>{event.value ?? "—"}</span>
-                        {event.valuation ? <MoveSub>at {event.valuation} post</MoveSub> : null}
-                        {event.source ? (
-                          <SourceLink href={event.source.url} target="_blank" rel="noopener noreferrer">
-                            {event.source.label} ↗
-                          </SourceLink>
-                        ) : null}
-                      </MoveValue>
-                    </li>
-                  ))}
-                </MoveList>
-              </Panel>
-            </Panels>
-
-          </>
-        ) : (
-          <Empty>Capital data is not available right now.</Empty>
-        )}
+        <Header aria-hidden="true">
+          <span>Lab</span>
+          <span>Raised</span>
+          <span>Valuation</span>
+          <span>Investors</span>
+        </Header>
+        <Rounds>
+          {data.rounds.map((round) => (
+            <Round key={round.id} round={round} />
+          ))}
+        </Rounds>
+        <Note>
+          Every number comes from a filing or a company announcement. Valuations are post‑money.
+          {data.otherTotals.length > 0
+            ? ` The total leaves out ${data.otherTotals.join(" and ")}, because currencies are never converted.`
+            : null}{" "}
+          <Link href="/capital/methodology">How we count</Link>
+        </Note>
       </Container>
     </Section>
   );
 }
 
-function LabRow({ lab }: { lab: HomeCapitalLab }) {
+function Round({ round }: { round: HomeRound }) {
   return (
-    <LabItem data-row-link={lab.href ? "" : undefined}>
-      <LabName>
-        <OrgTile aria-hidden="true">
-          {lab.logo ? (
-            <OrgLogo src={lab.logo} alt="" width={16} height={16} loading="lazy" />
-          ) : lab.avatar ? (
-            <OrgAvatar src={lab.avatar} alt="" width={26} height={26} loading="lazy" />
-          ) : (
-            lab.monogram
-          )}
-        </OrgTile>
-        {lab.href ? (
-          <CellLink href={lab.href} data-row-primary="">
-            {lab.name}
-          </CellLink>
-        ) : (
-          <span>{lab.name}</span>
-        )}
-      </LabName>
-      <Share>
-        <VisuallyHidden>Share of Tokscale tokens: </VisuallyHidden>
-        <ShareValue>{sharePercent(lab.share)}</ShareValue>
-        <ShareTrack aria-hidden="true">
-          <ShareFill style={{ width: `${Math.max(2, Math.min(100, lab.share * 100))}%` }} />
-        </ShareTrack>
-      </Share>
-      <Cell>
-        <VisuallyHidden>Top model: </VisuallyHidden>
-        {lab.topModel ? (
-          <ModelCell>
-            <ModelMark model={lab.topModel} size={18} />
-            <CellLink href={lab.topModel.href} prefetch={false}>{lab.topModel.name}</CellLink>
-          </ModelCell>
-        ) : (
-          "—"
-        )}
-      </Cell>
-      <Cell>
-        <VisuallyHidden>Last round: </VisuallyHidden>
-        <MobileLabel aria-hidden="true">Last round</MobileLabel>
-        {lab.round ? (
+    <Row data-row-link="">
+      <Lab>
+        <OrgTile org={round.lab} size={40} />
+        <span>
+          <Link href={round.href} data-row-primary="">
+            {round.lab.name}
+          </Link>
+          <small>{round.label}</small>
+        </span>
+      </Lab>
+      <Amount>
+        <VisuallyHidden>Raised </VisuallyHidden>
+        {round.amount}
+      </Amount>
+      <Bar>
+        <LogoMosaic mosaic={round.bar} />
+      </Bar>
+      <Valuation>
+        {round.valuation ? (
           <>
-            <CellLink href={lab.round.href}>{lab.round.label}</CellLink>
-            <CellSub>
-              {lab.round.valuation ? `${lab.round.valuation} post · ` : ""}
-              {lab.round.date}
-            </CellSub>
+            <At>at </At>
+            {round.valuation}
+            <VisuallyHidden> valuation</VisuallyHidden>
           </>
         ) : (
-          <CellSub>{lab.status}</CellSub>
+          <NotStated aria-hidden="true">—</NotStated>
         )}
-      </Cell>
-      <Cell>
-        <VisuallyHidden>Largest compute deal: </VisuallyHidden>
-        <MobileLabel aria-hidden="true">Largest compute deal</MobileLabel>
-        {lab.compute ? (
-          <>
-            {lab.compute.href ? <CellLink href={lab.compute.href}>{lab.compute.value}</CellLink> : <span>{lab.compute.value}</span>}
-            {lab.compute.with ? <CellSub>with {lab.compute.with}</CellSub> : null}
-          </>
-        ) : (
-          <CellSub>None tracked</CellSub>
-        )}
-      </Cell>
-    </LabItem>
+      </Valuation>
+      <Investors>
+        <span aria-hidden="true">
+          {round.investors.map((org) => (
+            <OrgTile key={org.id} org={org} size={24} />
+          ))}
+        </span>
+        <span>
+          <VisuallyHidden>Investors: </VisuallyHidden>
+          {investorNames(round)}
+        </span>
+      </Investors>
+    </Row>
   );
 }
 
-const Head = styled.div`
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 24px;
-  margin-bottom: 32px;
-`;
+/** "SoftBank Group, a16z and 11 more". */
+function investorNames({ investors, investorCount }: HomeRound): string {
+  const names = investors.map((org) => org.name);
+  if (investorCount <= 3) return names.join(", ");
+  return `${names.slice(0, 2).join(", ")} and ${investorCount - 2} more`;
+}
 
-const Stats = styled.div`
+function OrgTile({ org, size }: { org: HomeOrg; size: number }) {
+  const src = org.logo ?? org.avatar;
+  const side = org.logo ? Math.round(size * 0.62) : size;
+  return (
+    <Tile $size={size} aria-hidden="true">
+      {/* eslint-disable-next-line @next/next/no-img-element -- small vendored marks */}
+      {src ? <img src={src} alt="" width={side} height={side} loading="lazy" /> : org.monogram}
+    </Tile>
+  );
+}
+
+/* Narrow screens put the investors under the round; phones also stack the bar. */
+const NARROW = "(max-width: 1040px)";
+const PHONE = "(max-width: 640px)";
+const COLUMNS = "200px 68px 246px 88px minmax(0, 1fr)";
+
+const Header = styled.div`
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border: 1px solid var(--v2-rule-strong);
-  border-radius: 12px;
-  background: rgba(4, 5, 8, 0.86);
-
-  @media (max-width: 900px) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-`;
-
-const Stat = styled.div`
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  padding: 18px 20px;
-
-  & + & {
-    border-left: 1px solid var(--v2-rule);
-  }
-
-  @media (max-width: 900px) {
-    &:nth-child(3) {
-      border-left: 0;
-    }
-
-    &:nth-child(n + 3) {
-      border-top: 1px solid var(--v2-rule);
-    }
-  }
-
-  @media (max-width: 520px) {
-    padding: 14px 16px;
-  }
-`;
-
-/* The shared eyebrow above each number. */
-const StatLabel = styled(Eyebrow)``
-
-const StatValue = styled.p`
-  margin: 0;
-  color: var(--v2-numeric);
-  font-size: 28px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.15;
-
-  @media (max-width: 520px) {
-    font-size: 24px;
-  }
-`;
-
-const StatDetail = styled.p`
-  margin: 0;
-  color: var(--v2-text-muted);
-  font-size: 13px;
-  line-height: 1.45;
-`;
-
-const StatLink = styled(Link)`
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  align-self: flex-start;
-  min-height: 32px;
-  margin-top: auto;
-  border-radius: 4px;
-  color: var(--v2-text);
-  font-size: 13px;
-  font-weight: 500;
-  text-decoration: none;
-  ${focusRing}
-
-  span[aria-hidden] {
-    color: var(--v2-accent);
-  }
-`;
-
-const StatsNote = styled.p`
-  margin: 10px 0 0;
+  grid-template-columns: ${COLUMNS};
+  gap: 0 24px;
+  padding: 0 16px 12px;
   color: var(--v2-text-subtle);
-  font-size: 12px;
-`;
-
-const InlineLink = styled(Link)`
-  border-radius: 3px;
-  color: var(--v2-text-muted);
-  text-decoration: underline;
-  text-decoration-color: var(--v2-rule-strong);
-  text-underline-offset: 3px;
-  ${focusRing}
-
-  &:hover {
-    color: var(--v2-text);
-  }
-`;
-
-const Panels = styled.div`
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 20px;
-  margin-top: 28px;
-`;
-
-/* Clips the row hover backgrounds to the rounded corners; row focus rings sit inside. */
-const Panel = styled.section`
-  --row-focus-offset: -2px;
-
-  min-width: 0;
-  overflow: hidden;
-  border: 1px solid var(--v2-rule-strong);
-  border-radius: 12px;
-  background: rgba(4, 5, 8, 0.86);
-`;
-
-const PanelHead = styled.div`
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 20px;
-  border-bottom: 1px solid var(--v2-rule);
-
-  @media (max-width: 520px) {
-    padding: 12px 16px;
-  }
-`;
-
-const PanelTitle = styled.h3`
-  margin: 0;
-  color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: 20px;
-  font-weight: 400;
-  line-height: 1.2;
-`;
-
-const PanelLink = styled(Link)`
-  display: inline-flex;
-  flex-shrink: 0;
-  gap: 6px;
-  align-items: center;
-  min-height: 32px;
-  border-radius: 4px;
-  color: var(--v2-text-muted);
   font-size: 13px;
-  font-weight: 500;
-  text-decoration: none;
-  ${focusRing}
 
-  span[aria-hidden] {
-    color: var(--v2-accent);
+  span:nth-child(2) {
+    grid-column: span 2;
   }
 
-  &:hover {
-    color: var(--v2-text);
-  }
-`;
-
-const labGrid = css`
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 120px minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 1.1fr);
-  gap: 20px;
-  align-items: center;
-`;
-
-const LabHeader = styled.div`
-  ${labGrid}
-  padding: 10px 20px 4px;
-  color: var(--v2-text-subtle);
-  font-size: 12px;
-  font-weight: 500;
-
-  @media (max-width: 760px) {
+  @media ${NARROW} {
     display: none;
   }
 `;
 
-const Right = styled.span`
-  text-align: right;
-`;
-
-const LabList = styled.ol`
-  margin: 0;
-  padding: 0 0 4px;
-  list-style: none;
-`;
-
-const LabItem = styled.li`
-  ${labGrid}
-  min-height: 56px;
-  padding: 8px 20px;
-
-  & + & {
-    border-top: 1px solid var(--v2-rule);
-  }
-
-  @media (max-width: 760px) {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 6px 12px;
-    padding: 12px 16px;
-
-    & > :nth-child(n + 3) {
-      grid-column: 1 / -1;
-    }
-
-    /* Phones show the top three labs; All companies lists the rest. */
-    &:nth-child(n + 4) {
-      display: none;
-    }
-  }
-`;
-
-const LabName = styled.span`
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 10px;
-  font-size: 15px;
-  font-weight: 500;
-`;
-
-const OrgTile = styled.span`
-  display: inline-grid;
-  flex: 0 0 auto;
-  width: 26px;
-  height: 26px;
-  place-items: center;
-  overflow: hidden;
-  border: 1px solid var(--v2-rule-strong);
-  border-radius: 6px;
-  background: var(--v2-surface-raised);
-  color: var(--v2-text-muted);
-  font-size: 11px;
-  font-weight: 600;
-`;
-
-const OrgLogo = styled.img`
-  display: block;
-  width: 16px;
-  height: 16px;
-`;
-
-/* The company's own square picture fills the tile. */
-const OrgAvatar = styled.img`
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-`;
-
-const CellLink = styled(Link)`
-  overflow: hidden;
-  border-radius: 3px;
-  color: var(--v2-text);
-  text-decoration: none;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  ${focusRing}
-
-  &:hover {
-    color: #8cc2ff;
-  }
-`;
-
-const Share = styled.span`
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-
-  @media (max-width: 760px) {
-    flex-direction: row;
-    align-items: center;
-    gap: 8px;
-  }
-`;
-
-const ShareValue = styled.span`
-  color: var(--v2-text);
-  font-size: 14px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-`;
-
-const ShareTrack = styled.span`
-  display: block;
-  width: 72px;
-  height: 3px;
-  overflow: hidden;
-  border-radius: 2px;
-  background: var(--v2-rule);
-
-  @media (max-width: 760px) {
-    width: 48px;
-  }
-`;
-
-const ShareFill = styled.span`
-  display: block;
-  height: 100%;
-  background: var(--v2-accent);
-`;
-
-const Cell = styled.span`
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  color: var(--v2-text);
-  font-size: 14px;
-
-  @media (max-width: 760px) {
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 2px 8px;
-  }
-`;
-
-/* Column names for the stacked phone rows (the header row is hidden there). */
-const MobileLabel = styled.span`
-  display: none;
-  color: var(--v2-text-subtle);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-
-  @media (max-width: 760px) {
-    display: block;
-    flex-basis: 100%;
-  }
-`;
-
-const ModelCell = styled.span`
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 8px;
-`;
-
-const CellSub = styled.span`
-  overflow: hidden;
-  color: var(--v2-text-subtle);
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-`;
-
-const PanelNote = styled.p`
-  margin: 0;
-  padding: 10px 20px 14px;
-  border-top: 1px solid var(--v2-rule);
-  color: var(--v2-text-subtle);
-  font-size: 12px;
-  line-height: 1.5;
-
-  @media (max-width: 520px) {
-    padding: 10px 16px 14px;
-  }
-`;
-
-const MoveList = styled.ol`
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+const Rounds = styled.ol`
   margin: 0;
   padding: 0;
   list-style: none;
+`;
 
-  li {
-    display: flex;
-    min-width: 0;
-    flex-direction: column;
-    gap: 8px;
-    padding: 14px 20px 16px;
+/* Hairlines fade out at both ends, like the horizon under the models. */
+const Row = styled.li`
+  display: grid;
+  grid-template-areas: "lab amount bar valuation investors";
+  grid-template-columns: ${COLUMNS};
+  gap: 12px 24px;
+  align-items: center;
+  min-height: 76px;
+  padding: 12px 16px;
+  background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2) 25% 75%, transparent);
+  background-repeat: no-repeat;
+  background-size: 100% 1px;
+
+  @media ${NARROW} {
+    grid-template-areas: "lab amount bar valuation" "lab investors investors investors";
+    grid-template-columns: minmax(0, 1fr) 68px 246px 88px;
+    gap: 8px 16px;
+    padding: 20px 0;
   }
 
-  li + li {
-    border-left: 1px solid var(--v2-rule);
-  }
-
-  @media (max-width: 1100px) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-
-    li:nth-child(3) {
-      border-left: 0;
-    }
-
-    li:nth-child(n + 3) {
-      border-top: 1px solid var(--v2-rule);
-    }
-  }
-
-  @media (max-width: 600px) {
-    grid-template-columns: minmax(0, 1fr);
-
-    li {
-      padding: 12px 16px 14px;
-    }
-
-    li + li {
-      border-left: 0;
-      border-top: 1px solid var(--v2-rule);
-    }
+  @media ${PHONE} {
+    grid-template-areas: "lab amount" "lab valuation" "bar bar" "investors investors";
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 16px;
   }
 `;
 
-const MoveMeta = styled.span`
+const Lab = styled.div`
   display: flex;
-  gap: 10px;
-  align-items: baseline;
-  color: var(--v2-text-subtle);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-`;
-
-const Tag = styled.span`
-  color: var(--v2-text-muted);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-`;
-
-const MoveBody = styled.span`
-  display: flex;
+  grid-area: lab;
+  gap: 12px;
+  align-items: center;
   min-width: 0;
-  flex-direction: column;
-  gap: 2px;
-`;
 
-const MoveTitle = styled(Link)`
-  display: -webkit-box;
-  overflow: hidden;
-  border-radius: 3px;
-  color: var(--v2-text);
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.35;
-  text-decoration: none;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  ${focusRing}
+  a {
+    display: block;
+    color: var(--v2-text);
+    font-size: 16px;
+    font-weight: 600;
+    text-decoration: none;
+  }
 
-  &:hover {
-    color: #8cc2ff;
+  small {
+    color: var(--v2-text-muted);
+    font-size: 13px;
   }
 `;
 
-const MoveSub = styled.span`
-  color: var(--v2-text-subtle);
-  font-size: 12px;
+const Amount = styled.div`
+  grid-area: amount;
+  color: var(--v2-text);
+  font-size: 20px;
+  line-height: 24px;
+  ${displayType}
+
+  @media ${PHONE} {
+    text-align: right;
+  }
 `;
 
-const MoveValue = styled.span`
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 10px;
-  margin-top: auto;
+const Bar = styled.div`
+  --cell: 6px;
+
+  grid-area: bar;
+
+  @media ${PHONE} {
+    margin-top: 16px;
+  }
+`;
+
+const Valuation = styled.div`
+  grid-area: valuation;
   color: var(--v2-text);
   font-size: 15px;
-  font-weight: 500;
   font-variant-numeric: tabular-nums;
-`;
 
-const SourceLink = styled.a`
-  margin-left: auto;
-  border-radius: 3px;
-  color: var(--v2-text-muted);
-  font-size: 12px;
-  font-weight: 400;
-  text-decoration: none;
-  ${focusRing}
-
-  &:hover {
-    color: var(--v2-text);
+  @media ${PHONE} {
+    color: var(--v2-text-muted);
+    font-size: 13px;
+    text-align: right;
   }
 `;
 
-const Empty = styled.p`
-  margin: 0;
-  padding: 20px;
+/* Stands in for the column heading, which phones and tablets do not have. */
+const At = styled.span`
+  display: none;
+
+  @media ${NARROW} {
+    display: inline;
+  }
+`;
+
+const NotStated = styled.span`
+  color: var(--v2-text-subtle);
+
+  @media ${NARROW} {
+    display: none;
+  }
+`;
+
+const Investors = styled.div`
+  display: flex;
+  grid-area: investors;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
   color: var(--v2-text-muted);
   font-size: 14px;
+  line-height: 20px;
+
+  > span:first-child {
+    display: flex;
+    flex-shrink: 0;
+    gap: 4px;
+  }
+
+  @media ${PHONE} {
+    margin-top: 12px;
+  }
+`;
+
+const Tile = styled.span<{ $size: number }>`
+  display: inline-grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: ${({ $size }) => $size}px;
+  height: ${({ $size }) => $size}px;
+  overflow: hidden;
+  border-radius: ${({ $size }) => ($size >= 32 ? 9 : 6)}px;
+  background: #141922;
+  color: var(--v2-text-muted);
+  font-size: ${({ $size }) => Math.round($size * 0.4)}px;
+  font-weight: 600;
+  line-height: 1;
+  outline: 1px solid var(--v2-rule);
+  outline-offset: -1px;
+`;
+
+const Note = styled.p`
+  max-width: 72ch;
+  margin: 24px auto 0;
+  color: var(--v2-text-subtle);
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+  text-wrap: balance;
+
+  a {
+    border-radius: 3px;
+    color: var(--v2-text-muted);
+    text-decoration: underline;
+    text-decoration-color: var(--v2-rule-strong);
+    text-underline-offset: 3px;
+    ${focusRing}
+  }
+
+  a:hover {
+    color: var(--v2-text);
+  }
 `;

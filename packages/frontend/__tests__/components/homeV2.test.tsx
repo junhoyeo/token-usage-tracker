@@ -2,19 +2,20 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { listSupportedAgents, agentLogoUrl } from "../../src/components/home/agents";
+import { agentLogoUrl } from "../../src/components/explore/ExploreUI";
+import { listSupportedAgents } from "../../src/components/home/agents";
 import { AGENT_ICONS } from "../../src/lib/agentIcons";
 import { SOURCE_DISPLAY_NAMES } from "../../src/lib/constants";
 import { CapitalPreview } from "../../src/components/home/CapitalPreview";
-import { buildHomeCapital } from "../../src/lib/capital/ledger/home";
-import { modelRef } from "../../src/lib/explore/modelMeta";
+import { HumansSection } from "../../src/components/home/HumansSection";
+import { ModelsSection } from "../../src/components/home/ModelsSection";
+import { getHomeCapital } from "../../src/lib/capital/ledger/home";
+import { buildHomeModels } from "../../src/lib/explore/home";
 import { CommunitySnapshot } from "../../src/components/home/CommunitySnapshot";
 import { TrustedBy } from "../../src/components/home/TrustedBy";
 import {
-  coverageDays,
-  coverageRangeLabel,
+  dateLabel,
   percent,
-  uniqueByKey,
   uniqueNames,
   updatedLabel,
   userChange,
@@ -24,9 +25,14 @@ import { NAV_ITEMS, isNavItemActive } from "../../src/components/layout/Navigati
 import { PublicFooter, SPONSOR_URL } from "../../src/components/layout/PublicFooter";
 import { embedImageUrl, embedMarkdown, EMBED_SHOWCASE_TEMPLATES } from "../../src/app/(main)/tracker/EmbedShowcase";
 import { EMBED_TEMPLATES } from "../../src/lib/embed/embedShared";
-import { fixtureSnapshot } from "../../src/lib/explore/fixtures";
+import {
+  fixtureCoverage,
+  fixtureDailyTokens,
+  fixtureHumans,
+  fixtureModels,
+  fixtureSnapshot,
+} from "../../src/lib/explore/fixtures";
 import { TOKSCALE_DISCORD_URL, TOKSCALE_X_URL } from "../../src/lib/community";
-import { titleCase } from "../../src/lib/text/titleCase";
 
 describe("home format helpers", () => {
   it("shows no price instead of $0 when there is usage but no cost", () => {
@@ -36,10 +42,8 @@ describe("home format helpers", () => {
   });
 
 
-  it("labels the coverage window in UTC", () => {
-    expect(coverageRangeLabel({ start: "2026-09-19", end: "2026-10-18" })).toBe("Sep 19 – Oct 18, 2026");
-    expect(coverageRangeLabel({ start: "2025-12-20", end: "2026-01-18" })).toBe("Dec 20, 2025 – Jan 18, 2026");
-    expect(coverageDays({ start: "2026-09-19", end: "2026-10-18" })).toBe(30);
+  it("labels dates in UTC", () => {
+    expect(dateLabel("2025-12-20")).toBe("Dec 20, 2025");
     expect(updatedLabel("2026-10-19T04:12:00.000Z")).toBe("Oct 19, 2026, 04:12 UTC");
     expect(updatedLabel(null)).toBeNull();
   });
@@ -64,7 +68,6 @@ describe("home format helpers", () => {
       { key: "codex", name: "Codex CLI" },
     ];
     expect(uniqueNames(items)).toEqual(["Claude Code", "Codex CLI"]);
-    expect(uniqueByKey(items)).toHaveLength(2);
   });
 });
 
@@ -179,41 +182,50 @@ describe("trusted by", () => {
   });
 });
 
+describe("featured human", () => {
+  const human = fixtureHumans("30d")[1];
+  const daily = fixtureDailyTokens();
+  const coverage = fixtureCoverage("30d");
+
+  it("says on how many days they used AI and links to their profile", () => {
+    const used = daily.tokens.filter((tokens) => tokens > 0).length;
+    const markup = renderToStaticMarkup(<HumansSection human={human} daily={daily} coverage={coverage} />);
+    expect(markup).toContain(`${human.displayName} used AI on ${used} of the last ${daily.tokens.length} days.`);
+    expect(markup).toContain(`href="/u/${human.username}"`);
+  });
+
+  it("is left out without daily usage", () => {
+    expect(renderToStaticMarkup(<HumansSection human={human} daily={null} coverage={coverage} />)).toBe("");
+  });
+});
+
+describe("models section", () => {
+  it("links the most used model of each lab and names its users", () => {
+    const data = buildHomeModels(fixtureModels("30d"), fixtureCoverage("30d"))!;
+    const markup = renderToStaticMarkup(<ModelsSection data={data} />);
+    expect(markup).toContain(`36% of Tokscale users run ${data.models[0].name}.`);
+    for (const model of data.models) {
+      expect(markup).toContain(`href="/models/${model.key}"`);
+      expect(markup).toContain(`${model.activeUsers} people`);
+    }
+  });
+});
+
 describe("capital preview", () => {
-  const data = buildHomeCapital({
-    snapshot: {
-      rows: [
-        { ...modelRef("claude-opus-5-5"), rank: 1, activeUsers: 165, previousActiveUsers: null, adoption: 0.66, tokens: 800, estimatedCost: 0, isNew: false, topAgents: [] },
-        { ...modelRef("gpt-6.1-sol"), rank: 2, activeUsers: 141, previousActiveUsers: null, adoption: 0.56, tokens: 200, estimatedCost: 0, isNew: false, topAgents: [] },
-      ],
-      coverage: { period: "30d", start: "2026-09-20", end: "2026-10-19", accounts: 250, modelIdentifiedShare: 1, lastDataAt: null },
-      totalTokens: 1000,
-    },
-  });
-
-  it("shows the four money types and says they are never added together", () => {
+  it("lists each round with its lab, amount and page", () => {
+    const data = getHomeCapital()!;
     const markup = renderToStaticMarkup(<CapitalPreview data={data} />);
-    for (const stat of data.stats) expect(markup).toContain(titleCase(stat.label));
-    expect(markup).toContain("They are never added together.");
+    expect(markup).toContain(`AI labs raised ${data.total} in ${data.year}.`);
+    for (const round of data.rounds) {
+      expect(markup).toContain(`href="${round.href}"`);
+      expect(markup).toContain(round.lab.name);
+      expect(markup).toContain(round.amount);
+    }
+    for (const total of data.otherTotals) expect(markup).toContain(`The total leaves out ${total}`);
   });
 
-  it("links each lab to its profile and top model and labels usage as Tokscale usage", () => {
-    const markup = renderToStaticMarkup(<CapitalPreview data={data} />);
-    expect(markup).toContain('href="/capital/companies/anthropic"');
-    expect(markup).toContain('href="/models/claude-opus-5-5"');
-    expect(markup).toContain("80.0%");
-    expect(markup).toContain("Not market share.");
-  });
-
-  it("lists the latest events and no 13F line", () => {
-    const markup = renderToStaticMarkup(<CapitalPreview data={data} />);
-    for (const event of data.events) expect(markup).toContain(`href="${event.href}"`);
-    expect(markup).not.toContain("Inside the 13F");
-  });
-
-  it("renders an empty state without capital data", () => {
-    const markup = renderToStaticMarkup(<CapitalPreview data={null} />);
-    expect(markup).toContain("Capital data is not available right now.");
+  it("is left out without rounds", () => {
+    expect(renderToStaticMarkup(<CapitalPreview data={null} />)).toBe("");
   });
 });
 

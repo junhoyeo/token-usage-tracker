@@ -1,8 +1,7 @@
-import { AGENT_ICONS, agentIconUrl } from "@/lib/agentIcons";
+import { AGENT_ICONS } from "@/lib/agentIcons";
 import { SOURCE_DISPLAY_NAMES, SOURCE_LOGOS } from "@/lib/constants";
 import { ownValue } from "@/lib/safeRecord";
 import type { ClientType } from "@/lib/types";
-import type { AgentRef } from "@/lib/explore";
 
 export interface SupportedAgent {
   /** First client id that maps to this name and logo. */
@@ -60,13 +59,4 @@ export function listSupportedAgents(
     if (ra !== undefined || rb !== undefined) return (ra ?? Infinity) - (rb ?? Infinity);
     return a.name.localeCompare(b.name, "en", { sensitivity: "base" });
   });
-}
-
-/** Logo for an agent row: the row's own logo, then the README icon, then the client registry, then none. */
-export function agentLogoUrl(agent: Pick<AgentRef, "key" | "logoUrl">): string | null {
-  if (agent.logoUrl) return agent.logoUrl;
-  const key = agent.key.toLowerCase();
-  const icon = agentIconUrl(key);
-  if (icon) return icon;
-  return Object.prototype.hasOwnProperty.call(SOURCE_LOGOS, key) ? SOURCE_LOGOS[key as ClientType] : null;
 }

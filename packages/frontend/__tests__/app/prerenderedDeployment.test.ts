@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const connection = vi.fn(async () => undefined);
 const getCommunitySnapshot = vi.fn();
 const getFeaturedHuman = vi.fn();
-const getModelLeaderboard = vi.fn();
+const getHomeModels = vi.fn();
 const getHomeCapital = vi.fn();
 
 const font = () => ({ variable: "font", className: "font" });
@@ -17,7 +17,8 @@ vi.mock("@/components/analytics/WebAnalytics", () => ({ WebAnalytics: () => null
 vi.mock("@/lib/providers", () => ({ Providers: () => null }));
 vi.mock("@/components/layout/Navigation", () => ({ Navigation: () => null }));
 vi.mock("@/components/home/HomePage", () => ({ HomePage: () => null }));
-vi.mock("@/lib/explore", () => ({ getCommunitySnapshot, getFeaturedHuman, getModelLeaderboard }));
+vi.mock("@/lib/explore", () => ({ getCommunitySnapshot, getFeaturedHuman }));
+vi.mock("@/lib/explore/home", () => ({ getHomeModels }));
 vi.mock("@/lib/capital/ledger/home", () => ({ getHomeCapital }));
 
 const coverage = { start: "2026-10-13", end: "2026-11-11" };
@@ -25,9 +26,9 @@ const coverage = { start: "2026-10-13", end: "2026-11-11" };
 beforeEach(() => {
   vi.clearAllMocks();
   getCommunitySnapshot.mockResolvedValue({ humans: [], models: [], agents: [], coverage });
-  getFeaturedHuman.mockResolvedValue({ human: null, coverage });
-  getModelLeaderboard.mockResolvedValue({ rows: [], coverage });
-  getHomeCapital.mockResolvedValue(null);
+  getFeaturedHuman.mockResolvedValue({ human: null, daily: null, coverage });
+  getHomeModels.mockResolvedValue(null);
+  getHomeCapital.mockReturnValue(null);
 });
 
 afterEach(() => vi.unstubAllEnvs());
@@ -61,7 +62,7 @@ describe("home page", () => {
     getCommunitySnapshot.mockRejectedValue(new Error("database unavailable"));
     const props = await renderHome();
     expect(props.snapshot).toBeNull();
-    expect(props.modelsCoverage).toEqual(coverage);
+    expect(props.humansCoverage).toEqual(coverage);
   });
 
   it("fails the rebuild of a prerendered page instead of publishing it without a section", async () => {
