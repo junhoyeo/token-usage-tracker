@@ -11,6 +11,9 @@
 //! provider and model get their tokens. Usage no call matches, such as a
 //! prompt-cache ping, stays under `fx-unknown`.
 //!
+//! fx converts a legacy session without its usage, so a session with both files
+//! counts both: what it used before the conversion, and what it used since.
+//!
 //! The legacy snapshot aggregates a whole session, so it yields one
 //! `UnifiedMessage` per (session × model) entry — the same session-level shape
 //! as other aggregate integrations (Kilo, Goose, Mux). A session whose snapshot
@@ -48,7 +51,7 @@ use super::{
 };
 use crate::{provider_identity, TokenBreakdown};
 use serde::{Deserialize, Deserializer};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -336,29 +339,6 @@ fn sessions_root(path: &Path) -> Option<&Path> {
     } else {
         Some(root)
     }
-}
-
-/// Prefer a parsed native log over a legacy snapshot of the same session
-/// in the same store. A log that yielded no usage leaves the legacy row intact.
-pub(crate) fn prefer_native_sessions(sources: &mut Vec<(PathBuf, Vec<UnifiedMessage>)>) {
-    let native: HashSet<_> = sources
-        .iter()
-        .filter(|(path, _)| is_native_log(path))
-        .filter_map(|(path, messages)| {
-            Some((
-                sessions_root(path)?.to_path_buf(),
-                messages.first()?.session_id.to_string(),
-            ))
-        })
-        .collect();
-    sources.retain(|(path, messages)| {
-        is_native_log(path)
-            || !messages.first().is_some_and(|message| {
-                sessions_root(path).is_some_and(|root| {
-                    native.contains(&(root.to_path_buf(), message.session_id.to_string()))
-                })
-            })
-    });
 }
 
 #[derive(Deserialize)]
@@ -1420,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn native_usage_keeps_its_title_or_falls_back_within_the_same_store() {
+    fn converted_session_keeps_its_legacy_usage_and_title_within_the_same_store() {
         let (dir, legacy_session) = fixture();
         let sessions = legacy_session.parent().unwrap();
         write_file(
@@ -1455,12 +1435,18 @@ mod tests {
                 (own_log.clone(), parse_fx_file(&own_log)),
                 (other_log.clone(), parse_fx_file(&other_log)),
             ];
-            prefer_native_sessions(&mut sources);
             apply_session_titles(&mut sources);
-            assert_eq!(sources.len(), 2, "only the migrated legacy row is dropped");
-            assert_eq!(sources[0].1[0].tokens.input, 7);
-            assert_eq!(sources[0].1[0].session_title.as_deref(), Some(expected));
-            assert_eq!(sources[1].1[0].session_title, None);
+            // fx converts a session without its usage, so the log's totals
+            // start from zero and both files count.
+            let rows: Vec<_> = sources
+                .iter()
+                .flat_map(|(_, messages)| messages)
+                .map(|m| (m.tokens.input, m.session_title.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [(99, Some("Legacy title")), (7, Some(expected)), (7, None)]
+            );
         }
     }
 
