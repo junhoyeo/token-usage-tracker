@@ -6,13 +6,13 @@
 # Only this computer can connect
 tokscale serve
 
-# Pair a phone over Tailscale and home Wi-Fi, and show a QR code
-tokscale serve --bind 100.64.0.1:17425 --bind 192.168.1.9:17425 --qr
+# Pair a phone: find this computer's Tailscale and private network addresses, and show a QR code
+tokscale serve --qr
 ```
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--bind <IP:PORT>` | `127.0.0.1:17425` | Address to listen on. Repeat it to add another. |
+| `--bind <IP:PORT>` | `127.0.0.1:17425`, or found automatically with `--qr` | Address to listen on. Repeat it to add another. |
 | `--interval <SECONDS>` | `30` | Time between usage checks, from 5 to 3600. |
 | `--client <CLIENTS>` | your default clients | Share only these clients. |
 | `--qr` | off | Show the addresses and access token as a QR code. |
@@ -23,6 +23,7 @@ tokscale serve --bind 100.64.0.1:17425 --bind 192.168.1.9:17425 --qr
 - Every usage route needs the access token. It is created on first use and saved as `serve-token.json` in the [configuration directory](../README.md#configuration). It cannot sign in to Tokscale, submit usage, or delete it.
 - Every route is read-only.
 - The server accepts loopback, private network, and Tailscale addresses. It refuses public addresses and `0.0.0.0`.
+- `--qr` without `--bind` listens on this computer's Tailscale address and private network address, whichever it finds. Pass `--bind` to choose only one.
 - Traffic is plain HTTP. Tailscale encrypts it between devices. On a local network, use it only where you trust the other devices.
 - For HTTPS, keep the default address and put a reverse proxy with a valid certificate in front of it.
 

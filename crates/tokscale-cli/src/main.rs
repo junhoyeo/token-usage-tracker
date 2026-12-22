@@ -283,9 +283,8 @@ enum Commands {
         #[arg(
             long,
             value_name = "IP:PORT",
-            default_value = commands::serve::DEFAULT_BIND,
             value_parser = commands::serve::parse_bind,
-            help = "Loopback, private network, or Tailscale address to listen on. Repeat to add another"
+            help = "Address to listen on. Repeat to add another [default: this computer only, or its Tailscale and private network addresses with --qr]"
         )]
         bind: Vec<std::net::SocketAddr>,
         #[arg(

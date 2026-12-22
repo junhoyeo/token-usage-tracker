@@ -8,7 +8,7 @@
 //! submit and delete usage, which a device that only displays it must not hold.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-pub const DEFAULT_BIND: &str = "127.0.0.1:17425";
+const DEFAULT_PORT: u16 = 17425;
 pub const DEFAULT_INTERVAL_SECS: u64 = 30;
 /// Every check rescans the session sources, so a shorter interval mostly costs
 /// CPU on the machine that is doing the work being measured.
@@ -51,6 +51,7 @@ pub struct Report {
 }
 
 pub struct ServeOptions {
+    /// Empty picks the addresses: see [`default_addresses`].
     pub bind: Vec<SocketAddr>,
     pub interval: Duration,
     pub qr: bool,
@@ -304,6 +305,49 @@ pub fn parse_bind(value: &str) -> Result<SocketAddr, String> {
     Ok(address)
 }
 
+/// The address this computer uses to reach `target`. Connecting a UDP socket only
+/// asks the system for a route; it sends nothing.
+fn address_towards(target: Ipv4Addr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((target, DEFAULT_PORT)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// This computer's Tailscale address, then its private network address. The order
+/// matters: a paired device tries them in turn, and Tailscale also works away.
+fn shareable_addresses(route: impl Fn(Ipv4Addr) -> Option<IpAddr>) -> Vec<IpAddr> {
+    // Tailscale's own resolver, then a documentation address that only the
+    // default route can serve (RFC 5737).
+    let tailscale = Ipv4Addr::new(100, 100, 100, 100);
+    let elsewhere = Ipv4Addr::new(192, 0, 2, 1);
+    let is_tailscale = |ip: &IpAddr| matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 100);
+    let mut addresses: Vec<_> = route(tailscale).filter(is_tailscale).into_iter().collect();
+    addresses.extend(route(elsewhere));
+    addresses.dedup();
+    addresses.retain(|ip| is_private_address(*ip) && !ip.is_loopback());
+    addresses
+}
+
+/// A QR code is for another device, so it needs an address that device can reach.
+/// Without one, stay on this computer until `--bind` says otherwise.
+fn default_addresses(
+    qr: bool,
+    route: impl Fn(Ipv4Addr) -> Option<IpAddr>,
+) -> Result<Vec<SocketAddr>> {
+    if !qr {
+        return Ok(vec![(Ipv4Addr::LOCALHOST, DEFAULT_PORT).into()]);
+    }
+    let addresses = shareable_addresses(route);
+    anyhow::ensure!(
+        !addresses.is_empty(),
+        "No Tailscale or private network address found. Connect to one of them, or pass --bind with an address"
+    );
+    Ok(addresses
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, DEFAULT_PORT))
+        .collect())
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredToken {
     token: String,
@@ -382,8 +426,7 @@ fn print_pairing(addresses: &[SocketAddr], token: &str, qr: bool) -> Result<()> 
     if addresses.iter().all(|address| address.ip().is_loopback()) {
         println!(
             "  {}",
-            "Only this computer can connect. To pair a phone, pass --bind with this computer's Tailscale or private network address."
-                .bright_black()
+            "Only this computer can connect. To pair a phone, pass --qr.".bright_black()
         );
     }
     if qr {
@@ -443,10 +486,15 @@ pub fn run(
     options: ServeOptions,
     build: impl Fn() -> Result<Report> + Send + Sync + 'static,
 ) -> Result<()> {
+    let bind = if options.bind.is_empty() {
+        default_addresses(options.qr, address_towards)?
+    } else {
+        options.bind
+    };
     let token = load_or_create_token(&token_path(), options.reset_token)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
-        let mut listeners = Vec::with_capacity(options.bind.len());
-        for address in &options.bind {
+        let mut listeners = Vec::with_capacity(bind.len());
+        for address in &bind {
             listeners.push(
                 TcpListener::bind(address)
                     .await
@@ -536,6 +584,43 @@ mod tests {
         ] {
             assert!(parse_bind(address).is_err(), "{address}");
         }
+    }
+
+    #[test]
+    fn a_pairing_code_uses_addresses_another_device_can_reach() {
+        let ip = |value: &str| Some(value.parse::<IpAddr>().unwrap());
+        let found = |tailscale: Option<IpAddr>, elsewhere: Option<IpAddr>| {
+            default_addresses(true, |target| {
+                if target.octets()[0] == 100 {
+                    tailscale
+                } else {
+                    elsewhere
+                }
+            })
+            .map(|addresses| {
+                let shown: Vec<_> = addresses.iter().map(ToString::to_string).collect();
+                shown.join(" ")
+            })
+        };
+        let (tailnet, lan) = (ip("100.101.2.3"), ip("192.168.1.9"));
+        assert_eq!(
+            found(tailnet, lan).unwrap(),
+            "100.101.2.3:17425 192.168.1.9:17425"
+        );
+        // Without Tailscale, its resolver is reached through the default route.
+        assert_eq!(found(lan, lan).unwrap(), "192.168.1.9:17425");
+        // A Tailscale exit node carries the default route as well.
+        assert_eq!(found(tailnet, tailnet).unwrap(), "100.101.2.3:17425");
+        assert_eq!(found(tailnet, None).unwrap(), "100.101.2.3:17425");
+        for unusable in [None, ip("203.0.113.7"), ip("127.0.0.1")] {
+            assert!(found(None, unusable).is_err());
+        }
+    }
+
+    #[test]
+    fn without_a_pairing_code_only_this_computer_can_connect() {
+        let addresses = default_addresses(false, |_| panic!("no route is needed")).unwrap();
+        assert_eq!(addresses, ["127.0.0.1:17425".parse().unwrap()]);
     }
 
     #[tokio::test]

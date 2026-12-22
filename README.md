@@ -688,8 +688,8 @@ On macOS, enable autosubmit from a shell that can run `amp`. The LaunchAgent inc
 Share your usage with a phone or another device you pair, directly from your computer. Nothing is uploaded, and no Tokscale account is needed.
 
 ```bash
-# Pair over Tailscale and show a QR code. Use this computer's own address.
-tokscale serve --bind 100.64.0.1:17425 --qr
+# Pair a phone over Tailscale or your home network
+tokscale serve --qr
 ```
 
 The server is read-only, needs its own access token, and accepts only loopback, private network, and Tailscale addresses. See [Serve](docs/serve.md) for options, HTTPS, and the routes a client can use.
