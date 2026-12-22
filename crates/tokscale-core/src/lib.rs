@@ -5436,6 +5436,19 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::empryo::parse_empryo_file,
     );
 
+    // Sable's usage log is a single append-only file; rows carry a stable
+    // event id, so the dedup pass collapses copies of the log synced between
+    // machines.
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::Sable,
+        sessions::sable::parse_sable_file,
+    );
+
     // Muse Code `model_completed` records carry usage but never a cost, so
     // every message leaves the parser at 0.0 and pricing is its only cost
     // source. That makes the generic source cache safe here — unlike Junie
@@ -9596,6 +9609,21 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let empryo_count = summed_parsed_message_count(&empryo_msgs);
     counts.set(ClientId::Empryo, empryo_count);
     messages.extend(empryo_msgs);
+
+    let sable_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::Sable)
+        .par_iter()
+        .flat_map(|path| sessions::sable::parse_sable_file(path))
+        .collect();
+    let mut sable_seen: HashSet<String> = HashSet::new();
+    let sable_msgs: Vec<ParsedMessage> = sable_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut sable_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let sable_count = summed_parsed_message_count(&sable_msgs);
+    counts.set(ClientId::Sable, sable_count);
+    messages.extend(sable_msgs);
 
     let muse_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Muse)

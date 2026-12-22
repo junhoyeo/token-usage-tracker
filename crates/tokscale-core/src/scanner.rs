@@ -956,6 +956,14 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                                 .is_some_and(|dir| dir.join("updates.jsonl").is_file()))
                 }
                 "unified.jsonl" => file_name == "unified.jsonl",
+                // Sable: one append-only usage log as a direct child of its
+                // config directory (`~/.sable` or `$SABLE_HOME`). Requiring
+                // the direct parent keeps copies nested under session or
+                // backup directories out of the scan; the parser dedupes by
+                // event id across any copies that do get scanned.
+                "usage.jsonl" => {
+                    file_name == "usage.jsonl" && path.parent() == Some(Path::new(root))
+                }
                 "events.jsonl" => file_name == "events.jsonl",
                 // Muse Code: one `session.jsonl` per session directory at any
                 // depth under `muse/sessions/`, including `subagent/<uuid>/`.

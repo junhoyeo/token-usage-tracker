@@ -2750,6 +2750,7 @@ fn parser_version(client: ClientId) -> u32 {
         // carried midnight hour does not suppress its residual daily row.
         ClientId::Capy => 2,
         ClientId::FactoryCloud => 1,
+        ClientId::Sable => 1,
         // v2 retains calls with an explicit zero cost and no token counts.
         // v2->v3: delegated sub-agent rows that repeat another record are
         // skipped, and rows written before `schema_version` are counted.
