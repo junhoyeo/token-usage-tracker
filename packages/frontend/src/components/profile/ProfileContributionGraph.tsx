@@ -1476,8 +1476,6 @@ const TooltipSectionLabel = styled.span`
   color: var(--service-text-muted);
   font-size: 0.625rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
 `;
 
 const DetailPanel = styled.section<{ $standalone: boolean }>`

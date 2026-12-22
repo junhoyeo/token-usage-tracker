@@ -8,7 +8,6 @@ import { CopyCommand } from "@/components/home/CopyCommand";
 import {
   Container,
   DisplayTitle,
-  Eyebrow,
   focusRing,
   Lead,
   PageShell,
@@ -74,7 +73,6 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
         <Hero aria-labelledby="tracker-title">
           <Container>
             <HeroCopy>
-              <Eyebrow>Tracker</Eyebrow>
               <DisplayTitle id="tracker-title">
                 Track your AI usage <Line>from the terminal.</Line>
               </DisplayTitle>
@@ -148,7 +146,6 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
         <Section aria-labelledby="tracker-flow-title">
           <Container>
             <Header>
-              <Eyebrow>How It Works</Eyebrow>
               <SectionTitle id="tracker-flow-title">From your logs to your profile.</SectionTitle>
               <Lead>Tokscale runs on your machine. Only counts cross to tokscale.ai, and only when you submit.</Lead>
             </Header>
@@ -161,7 +158,6 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
             <TuiShowcase
               intro={
                 <SectionHeader>
-                  <Eyebrow>Terminal UI</Eyebrow>
                   <SectionTitle id="tracker-tui-title">Your usage, in your terminal.</SectionTitle>
                   <Lead>Six of its views. In the app, switch views with the arrow keys or Tab.</Lead>
                 </SectionHeader>
@@ -173,7 +169,6 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
         <Section aria-labelledby="tracker-agents-title">
           <Container>
             <Header>
-              <Eyebrow>Supported Agents</Eyebrow>
               <SectionTitle id="tracker-agents-title">Works with the agents you already use.</SectionTitle>
               <Lead>
                 Tokscale reads local logs from {agents.length} coding agents and AI clients.
@@ -189,7 +184,6 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
             <EmbedShowcase
               intro={
                 <SectionHeader>
-                  <Eyebrow>README Embed</Eyebrow>
                   <SectionTitle id="tracker-embed-title">Put your usage in your README.</SectionTitle>
                   <Lead>
                     Pick one of eight cards. Each card renders from your latest submitted data. More options, like
@@ -205,7 +199,6 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
         <Section aria-labelledby="tracker-data-title">
           <Container>
             <Header>
-              <Eyebrow>Your Data</Eyebrow>
               <SectionTitle id="tracker-data-title">Counts leave your machine. Content does not.</SectionTitle>
             </Header>
             <Ledger>
@@ -264,7 +257,6 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
           <Container>
             <FaqLayout>
               <Header>
-                <Eyebrow>FAQ</Eyebrow>
                 <SectionTitle id="tracker-faq-title">Questions</SectionTitle>
               </Header>
               <Faq>

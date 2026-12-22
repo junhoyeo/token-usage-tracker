@@ -553,11 +553,9 @@
   border-bottom: 1px solid var(--cap-rule-strong);
   background: var(--service-canvas, #000);
   color: var(--cap-muted);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-size: 0.75rem;
+  font-weight: 500;
   text-align: left;
-  text-transform: uppercase;
   white-space: nowrap;
 }
 
@@ -691,10 +689,8 @@
   display: inline-block;
   min-width: 64px;
   color: var(--cap-muted);
-  font-size: 0.6875rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .statusText {
@@ -1029,10 +1025,8 @@
   gap: 4px;
   min-width: 0;
   color: var(--cap-muted);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .input {

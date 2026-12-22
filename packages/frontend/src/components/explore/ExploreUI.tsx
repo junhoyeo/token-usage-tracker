@@ -269,8 +269,6 @@ export const NewBadge = styled.span`
   color: var(--service-accent-hover);
   font-size: 0.6875rem;
   font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
   white-space: nowrap;
 `;
 
