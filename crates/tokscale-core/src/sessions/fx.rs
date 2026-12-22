@@ -375,6 +375,8 @@ struct FxNativeFrame {
     state: Option<FxNativeState>,
     #[serde(default)]
     workspace: Option<String>,
+    #[serde(default)]
+    forked_from: Option<FxForkOrigin>,
     #[serde(default, rename = "type")]
     item_type: Option<String>,
     #[serde(default)]
@@ -385,6 +387,12 @@ struct FxNativeFrame {
 struct FxNativeState {
     usage: Option<FxSnapshot>,
     title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FxForkOrigin {
+    /// The last line a fork copied from its source session.
+    seq: u64,
 }
 
 #[derive(Deserialize)]
@@ -424,6 +432,7 @@ struct FxNativeLog {
     workspace: Option<String>,
     timestamp: i64,
     title: Option<String>,
+    /// Usage this session added itself, without what a fork copied.
     usage: FxTokens,
     calls: Vec<FxAttributedCall>,
 }
@@ -434,6 +443,8 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
     let mut title = None;
     let mut last_seq = 0;
     let mut timestamp = 0;
+    let mut forked_at = 0;
+    let mut copied = FxTokens::default();
     // Usage no call has claimed yet, oldest first. fx saves usage as each reply
     // settles and the call records of a step together afterwards.
     let mut unclaimed: Vec<FxTokens> = Vec::new();
@@ -467,6 +478,7 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
         let next = match frame.kind.as_str() {
             "session_created" => {
                 workspace = frame.workspace;
+                forked_at = frame.forked_from.map_or(0, |origin| origin.seq);
                 None
             }
             "snapshot" => frame.state.and_then(|state| {
@@ -505,19 +517,24 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
         };
         if let Some(next) = next {
             let next = next.tokens;
-            unclaimed.extend(
-                next.since(total.unwrap_or_default())
-                    .filter(|added| *added != FxTokens::default()),
-            );
+            if frame.seq <= forked_at {
+                copied = next;
+            } else {
+                unclaimed.extend(
+                    next.since(total.unwrap_or_default())
+                        .filter(|added| *added != FxTokens::default()),
+                );
+            }
             total = Some(next);
             timestamp = frame.ts;
         }
     }
+    let total = total?;
     Some(FxNativeLog {
         workspace,
         timestamp,
         title,
-        usage: total?,
+        usage: total.since(copied).unwrap_or(total),
         calls,
     })
 }
@@ -1709,6 +1726,23 @@ mod tests {
             rows,
             [("call-4".into(), 100, 10), ("call-5".into(), 150, 20)]
         );
+    }
+
+    #[test]
+    fn a_fork_counts_only_the_usage_it_added() {
+        // Lines through `forked_from.seq` are copies of the source session's,
+        // and the fork's totals keep counting up from them.
+        let copied = [
+            r#"{"v":1,"seq":1,"ts":1,"kind":"session_created","id":"fork","workspace":"/w","forked_from":{"id":"source","seq":3}}"#.to_string(),
+            native_usage(2, 100, 10),
+            native_call(3, "turn", "completed", 100, 10),
+        ];
+        assert!(native_rows(&copied).is_empty());
+
+        let mut continued = copied.to_vec();
+        continued.push(native_usage(4, 160, 15));
+        continued.push(native_call(5, "turn", "completed", 60, 5));
+        assert_eq!(native_rows(&continued), [("call-5".into(), 60, 5)]);
     }
 
     #[test]

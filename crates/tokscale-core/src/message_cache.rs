@@ -2666,7 +2666,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v3->v4: tolerate explicit JSON `null` in fx token counters so cached
         // empty parses from fx 0.0.21+ native v2 logs are reparsed.
         // v4->v5: attribute native usage to its `model_call` records instead of
-        // `fx-unknown`, and count cached and reasoning tokens once in both formats.
+        // `fx-unknown`, count cached and reasoning tokens once in both formats,
+        // and leave usage a fork copied to its source session.
         ClientId::Fx => 5,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
