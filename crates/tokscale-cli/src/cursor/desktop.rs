@@ -13,7 +13,10 @@
 //! Anything decrypted here is the user's own credential and must never be
 //! logged; every error in this module names a mechanism, never a value.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::Result;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use anyhow::{ensure, Context};
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 use base64::Engine;
 use std::path::Path;
 
@@ -25,7 +28,9 @@ const MACOS_ITERATIONS: u32 = 1003;
 #[cfg(target_os = "macos")]
 const MACOS_IV: [u8; 16] = [b' '; 16];
 /// `v10` + 12-byte GCM nonce.
+#[cfg(any(target_os = "windows", test))]
 const WINDOWS_PREFIX_LEN: usize = 3 + 12;
+#[cfg(any(target_os = "windows", test))]
 const WINDOWS_TAG_LEN: usize = 16;
 /// The DPAPI-wrapped key in `Local State` carries this marker before the blob.
 #[cfg(target_os = "windows")]
@@ -105,6 +110,7 @@ fn decrypt_macos(encoded: &str, password: &[u8]) -> Result<String> {
         .to_owned())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn decode_envelope(encoded: &str) -> Result<Vec<u8>> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(encoded)
