@@ -775,6 +775,8 @@ Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pen
 
 Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, a V2 request fails, or V2 returns no rows or only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
 
+Cursor answers `availability=missing_team_id` when it has no billing team to read. Tokscale then reads the account's plan information and team list, and if the account has no billing team, the warning says that this is why the Billing V2 rows are missing. Usage keeps coming from the legacy endpoint, the sync still exits nonzero, and the requested backfill stays pending.
+
 ### Antigravity Commands
 
 Antigravity sync currently works on macOS and Linux only. The Antigravity-enabled editor must be running and its local language server available; tokscale reads usage from that local language server and caches normalized artifacts locally.

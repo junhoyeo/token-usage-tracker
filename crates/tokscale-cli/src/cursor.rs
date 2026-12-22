@@ -1,4 +1,3 @@
-#[cfg(target_os = "macos")]
 mod desktop;
 
 use anyhow::{Context, Result};
@@ -792,8 +791,7 @@ pub fn read_access_token_from_state_vscdb(db_path: &Path) -> Result<String> {
     if token.trim().is_empty() {
         anyhow::bail!("cursorAuth/accessToken is empty");
     }
-    #[cfg(target_os = "macos")]
-    let token = desktop::decode(token)?;
+    let token = desktop::decode(token, db_path)?;
     Ok(token)
 }
 
@@ -939,11 +937,54 @@ fn upsert_credentials_in_home(home: &Path, token: &str, label: Option<&str>) -> 
 ///
 /// Used before sync so tokscale picks up tokens refreshed by the Cursor app
 /// without requiring a manual cookie paste.
+///
+/// A desktop token is only persisted once it is known to work. A token whose
+/// JWT `exp` is already past is not saved: it would overwrite a working cookie
+/// for the same account, and sync would then authenticate with a credential the
+/// server rejects instead of the one that was working. An unreadable `exp` is
+/// left to the server, which is what a desktop session always relied on before.
 fn ensure_credentials_from_local_cursor() -> Result<Option<String>> {
-    match read_local_cursor_session_token() {
-        Ok(token) => Ok(Some(upsert_credentials(&token, None)?)),
-        Err(_) => Ok(None),
+    let token = match read_local_cursor_session_token() {
+        Ok(token) => token,
+        Err(_) => return Ok(None),
+    };
+    if access_token_expired(&token) {
+        return Ok(None);
     }
+    Ok(Some(upsert_credentials(&token, None)?))
+}
+
+/// Whether the access token inside a session token carries a JWT `exp` that has
+/// already passed. Opaque or unparseable tokens are not treated as expired.
+fn access_token_expired(session_token: &str) -> bool {
+    let access = session_token
+        .split("%3A%3A")
+        .nth(1)
+        .or_else(|| session_token.split("::").nth(1))
+        .unwrap_or(session_token)
+        .trim();
+    let Some(payload) = access.split('.').nth(1) else {
+        return false;
+    };
+    use base64::Engine;
+    let padded = match payload.len() % 4 {
+        2 => format!("{payload}=="),
+        3 => format!("{payload}="),
+        _ => payload.to_string(),
+    };
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(padded.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.as_bytes()));
+    let Ok(bytes) = bytes else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = value.get("exp").and_then(serde_json::Value::as_i64) else {
+        return false;
+    };
+    exp <= chrono::Utc::now().timestamp()
 }
 
 fn derive_account_id(session_token: &str) -> String {
@@ -2896,6 +2937,26 @@ fn archive_cache_file_in_dir(
     Ok(())
 }
 
+/// Ask for a browser session cookie. `None` means the user entered nothing and
+/// the command should stop without an error.
+fn prompt_for_session_cookie() -> Result<Option<String>> {
+    use colored::Colorize;
+
+    println!(
+        "{}",
+        "  Paste the WorkosCursorSessionToken cookie from cursor.com instead.".bright_black()
+    );
+    print!("  Enter Cursor WorkosCursorSessionToken value: ");
+    std::io::stdout().flush()?;
+    let pasted = rpassword::read_password().context("Failed to read session token")?;
+    let pasted = pasted.trim().to_string();
+    if pasted.is_empty() {
+        println!("\n  {}\n", "No token provided.".yellow());
+        return Ok(None);
+    }
+    Ok(Some(pasted))
+}
+
 pub fn run_cursor_login(name: Option<String>) -> Result<()> {
     use colored::Colorize;
     use tokio::runtime::Runtime;
@@ -2924,7 +2985,7 @@ pub fn run_cursor_login(name: Option<String>) -> Result<()> {
         "{}",
         "  Checking local Cursor desktop login...".bright_black()
     );
-    let token = match read_local_cursor_session_token() {
+    let local = match read_local_cursor_session_token() {
         Ok(token) => {
             if let Some(user_id) = extract_user_id_from_session_token(&token) {
                 println!(
@@ -2934,39 +2995,58 @@ pub fn run_cursor_login(name: Option<String>) -> Result<()> {
             } else {
                 println!("{}", "  Found local Cursor session.".bright_black());
             }
-            token
+            Some(token)
         }
         Err(local_err) => {
             println!(
                 "{}",
                 format!("  Local desktop login unavailable: {local_err}").bright_black()
             );
-            print!("  Enter Cursor WorkosCursorSessionToken value: ");
-            std::io::stdout().flush()?;
-            let pasted = rpassword::read_password().context("Failed to read session token")?;
-            let pasted = pasted.trim().to_string();
-            if pasted.is_empty() {
-                println!("\n  {}\n", "No token provided.".yellow());
-                return Ok(());
-            }
-            pasted
+            None
         }
     };
 
-    println!();
-    println!("{}", "  Validating session token...".bright_black());
+    // A local session that Cursor rejects must not end the login: the desktop
+    // token can be stale or expired while the browser session is fine. Fall
+    // back to the cookie prompt instead of exiting, which is what the encrypted
+    // envelope did before it could be read at all.
+    let mut rejection = None;
+    let mut token = match local {
+        Some(token) => token,
+        None => match prompt_for_session_cookie()? {
+            Some(token) => token,
+            None => return Ok(()),
+        },
+    };
 
-    let result = rt.block_on(async { validate_cursor_session(&token).await });
-
-    if !result.valid {
+    loop {
+        println!();
+        println!("{}", "  Validating session token...".bright_black());
+        let result = rt.block_on(async { validate_cursor_session(&token).await });
+        if result.valid {
+            break;
+        }
         let msg = result
             .error
             .unwrap_or_else(|| "Invalid session token".to_string());
+        if rejection.is_some() {
+            println!(
+                "\n  {}\n",
+                format!("{}. Please check and try again.", msg).red()
+            );
+            std::process::exit(1);
+        }
+        println!("\n  {}", format!("{}.", msg).red());
         println!(
-            "\n  {}\n",
-            format!("{}. Please check and try again.", msg).red()
+            "{}",
+            "  The local desktop session was rejected. Paste the WorkosCursorSessionToken cookie instead."
+                .bright_black()
         );
-        std::process::exit(1);
+        rejection = Some(msg);
+        match prompt_for_session_cookie()? {
+            Some(pasted) => token = pasted,
+            None => return Ok(()),
+        }
     }
 
     let account_id = save_credentials(&token, name.as_deref())?;
@@ -3488,6 +3568,94 @@ mod tests {
         format!("{header}.{payload}.sig")
     }
 
+    fn jwt_with_exp(sub: &str, exp: i64) -> String {
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}");
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#).as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    /// A desktop session whose JWT has already expired must not be written over
+    /// a saved cookie: sync would then authenticate with a credential the server
+    /// rejects instead of the working one.
+    #[test]
+    fn expired_desktop_session_is_not_persisted_over_a_saved_cookie() -> Result<()> {
+        let home = TempDir::new()?;
+        let now = chrono::Utc::now().timestamp();
+        let working = format!(
+            "user_SAVED%3A%3A{}",
+            jwt_with_exp("auth0|user_SAVED", now + 3600)
+        );
+        upsert_credentials_in_home(home.path(), &working, None)?;
+
+        // The desktop DB holds an expired envelope-decoded token for the account.
+        let expired_access = jwt_with_exp("auth0|user_SAVED", now - 60);
+        let expired_session = format!("user_SAVED%3A%3A{expired_access}");
+        assert!(access_token_expired(&expired_session));
+
+        // A live token for the same account is still accepted.
+        let live_access = jwt_with_exp("auth0|user_SAVED", now + 3600);
+        let live_session = format!("user_SAVED%3A%3A{live_access}");
+        assert!(!access_token_expired(&live_session));
+
+        // Opaque values are left to the server rather than guessed at.
+        assert!(!access_token_expired("opaque-token"));
+        assert!(!access_token_expired("user_X%3A%3Anot-a-jwt"));
+        Ok(())
+    }
+
+    /// The desktop refresh is what writes a token over the saved one, so an
+    /// expired local session must leave the stored credential untouched.
+    #[test]
+    #[serial]
+    fn local_desktop_refresh_skips_an_expired_session() -> Result<()> {
+        let home = TempDir::new()?;
+        let now = chrono::Utc::now().timestamp();
+        let working_access = jwt_with_exp("auth0|user_SAVED", now + 3600);
+        let working = format!("user_SAVED%3A%3A{working_access}");
+        upsert_credentials_in_home(home.path(), &working, None)?;
+
+        // Every root the desktop lookup consults must point at the fixture, or
+        // the test reads the developer's real Cursor login.
+        let _home = EnvVarGuard::set("HOME", home.path().to_str().unwrap());
+        let _appdata = EnvVarGuard::set(
+            "APPDATA",
+            home.path().join("AppData/Roaming").to_str().unwrap(),
+        );
+        let _xdg = EnvVarGuard::set(
+            "XDG_CONFIG_HOME",
+            home.path().join(".config").to_str().unwrap(),
+        );
+        let db_path = cursor_state_vscdb_candidates(home.path()).remove(0);
+        std::fs::create_dir_all(db_path.parent().unwrap())?;
+        let expired_access = jwt_with_exp("auth0|user_SAVED", now - 60);
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["cursorAuth/accessToken", expired_access],
+            )?;
+        }
+
+        assert_eq!(
+            read_local_cursor_session_token()?,
+            format!("user_SAVED%3A%3A{expired_access}")
+        );
+        assert_eq!(
+            ensure_credentials_from_local_cursor()?,
+            None,
+            "an expired desktop session must not be persisted"
+        );
+        let store = load_credentials_store_from_home(home.path()).unwrap();
+        assert_eq!(store.accounts["user_SAVED"].session_token, working);
+        Ok(())
+    }
+
     #[test]
     fn test_session_token_from_access_token_builds_cookie_value() {
         let access = make_access_token_jwt("auth0|user_01ABCXYZ");
@@ -3534,6 +3702,46 @@ mod tests {
 
         let read = read_access_token_from_state_vscdb(&db_path)?;
         assert_eq!(read, access);
+        Ok(())
+    }
+
+    /// An encrypted envelope that cannot be unwrapped must fail the read with a
+    /// message naming the mechanism, never echo the envelope or its plaintext,
+    /// so `cursor login` can fall back to the cookie prompt with a clear reason.
+    #[test]
+    fn test_read_access_token_reports_unreadable_envelope_without_leaking() -> Result<()> {
+        // Windows looks for `Local State` three levels above the DB, so the
+        // fixture needs the real profile depth to stay inside the temp dir.
+        let temp_dir = TempDir::new()?;
+        let db_dir = temp_dir.path().join("User/globalStorage");
+        std::fs::create_dir_all(&db_dir)?;
+        let db_path = db_dir.join("state.vscdb");
+        let envelope = "cursor-safe-storage:v1:djEwZml4dHVyZS1lbnZlbG9wZQ==";
+
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["cursorAuth/accessToken", envelope],
+            )?;
+        }
+
+        let error = read_access_token_from_state_vscdb(&db_path)
+            .expect_err("an unwrappable envelope must not read as a token");
+        let rendered = format!("{error:#}");
+        assert!(!rendered.contains("djEw"), "{rendered}");
+        assert!(!rendered.contains("fixture-envelope"), "{rendered}");
+        assert!(
+            rendered.contains("Safe Storage")
+                || rendered.contains("SafeStorage")
+                || rendered.contains("DPAPI")
+                || rendered.contains("not supported on this platform"),
+            "{rendered}"
+        );
         Ok(())
     }
 
