@@ -16,6 +16,7 @@ tokscale serve --qr
 | `--interval <SECONDS>` | `30` | Time between usage checks, from 5 to 3600. |
 | `--client <CLIENTS>` | your default clients | Share only these clients. |
 | `--qr` | off | Show the addresses and access token as a QR code. |
+| `--titles` | off | Include session titles. They can quote your prompts. |
 | `--reset-token` | off | Replace the access token. Existing devices must pair again. |
 
 ## Access
@@ -31,9 +32,11 @@ tokscale serve --qr
 
 | Route | Token | Response |
 | --- | --- | --- |
-| `GET /v1/health` | No | `name`, `schemaVersion`, and `version`. It never includes usage. |
+| `GET /v1/health` | No | `name`, `schemaVersion`, `version`, and `routes`. It never includes usage. |
 | `GET /v1/graph` | Yes | The same JSON as `tokscale graph`. |
 | `GET /v1/events` | Yes | Server-sent events that report each usage check. |
+| `GET /v1/usage` | Yes | Subscription limits, as in `tokscale usage --json`, without emails or account IDs. |
+| `GET /v1/sessions` | Yes | The newest 500 sessions and all project totals. |
 
 Send the token as `Authorization: Bearer <token>`.
 
@@ -47,6 +50,10 @@ data: {"revision":"9de7f0ab…","checkedAt":"2026-12-21T19:00:00+00:00","stale":
 ```
 
 Request `/v1/graph` again when `revision` changes. `stale` means the last check failed and the revision is from an earlier one. Usage is checked on the interval only while a device is connected here.
+
+`/v1/usage` and `/v1/sessions` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, and sessions are scanned at most once a minute. Both use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. `routes` in `/v1/health` lists what this version can share.
+
+Session rows match `tokscale sessions --json`, except that `workspacePath` is always `null` and `title` is `null` unless you pass `--titles`.
 
 `schemaVersion` changes only when an existing field or route changes meaning. Ignore fields and events you don't recognize.
 

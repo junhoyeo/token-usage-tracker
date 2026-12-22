@@ -1,8 +1,9 @@
 //! `tokscale serve`: share the local graph report with a paired device.
 //!
-//! The server is read-only and answers three `GET` routes. `/v1/graph` returns
-//! the same JSON as `tokscale graph`, so a paired device never needs a second
-//! accounting path. See `docs/serve.md` for the wire contract.
+//! The server is read-only and answers `GET` routes only. `/v1/graph` returns the
+//! same JSON as `tokscale graph`, so a paired device never needs a second
+//! accounting path. `/v1/usage` and `/v1/sessions` are built only when a device
+//! asks for them. See `docs/serve.md` for the wire contract.
 //!
 //! The access token is unrelated to the `tt_` account token: that one can
 //! submit and delete usage, which a device that only displays it must not hold.
@@ -38,6 +39,12 @@ const TOKEN_FILE: &str = "serve-token.json";
 const MAX_CONNECTIONS: usize = 32;
 const MAX_STREAMS: usize = 8;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Subscription quotas come from each provider, so ask them far less often than
+/// the local session files are scanned. Some pause requests for an hour when asked
+/// every few minutes.
+const QUOTA_INTERVAL: Duration = Duration::from_secs(900);
+const SESSIONS_INTERVAL: Duration = Duration::from_secs(60);
+const STALE_HEADER: &str = "tokscale-stale";
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -55,6 +62,7 @@ pub struct ServeOptions {
     pub bind: Vec<SocketAddr>,
     pub interval: Duration,
     pub qr: bool,
+    pub titles: bool,
     pub reset_token: bool,
 }
 
@@ -76,8 +84,93 @@ struct Snapshot {
 
 type Build = dyn Fn() -> Result<Report> + Send + Sync;
 
+/// Builders for the reports the server can share.
+pub struct Reports {
+    pub graph: Arc<Build>,
+    pub usage: Arc<Build>,
+    pub sessions: Arc<Build>,
+}
+
+async fn run_build(build: &Arc<Build>) -> Result<Report> {
+    let build = Arc::clone(build);
+    tokio::task::spawn_blocking(move || build())
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|report| report)
+}
+
+/// A report built on request and reused until it is older than its interval.
+struct OnDemand {
+    name: &'static str,
+    build: Arc<Build>,
+    interval: Duration,
+    latest: Mutex<Option<Built>>,
+}
+
+#[derive(Clone)]
+struct Built {
+    revision: String,
+    body: Bytes,
+    stale: bool,
+    checked: Instant,
+}
+
+impl OnDemand {
+    fn new(name: &'static str, build: Arc<Build>, interval: Duration) -> Self {
+        Self {
+            name,
+            build,
+            interval,
+            latest: Mutex::new(None),
+        }
+    }
+
+    /// Holding the lock while building lets concurrent requests share one result.
+    async fn current(&self) -> Option<Built> {
+        let mut latest = self.latest.lock().await;
+        if let Some(built) = latest.as_ref() {
+            if built.checked.elapsed() < self.interval {
+                return Some(built.clone());
+            }
+        }
+        match run_build(&self.build).await {
+            Ok(report) => {
+                *latest = Some(Built {
+                    revision: report.revision,
+                    body: report.body.into(),
+                    stale: false,
+                    checked: Instant::now(),
+                });
+            }
+            Err(error) => {
+                eprintln!("  Could not read {}: {error}", self.name);
+                if let Some(built) = latest.as_mut() {
+                    built.stale = true;
+                    built.checked = Instant::now();
+                }
+            }
+        }
+        latest.clone()
+    }
+
+    async fn respond(&self, headers: &HeaderMap) -> Response<Body> {
+        let Some(built) = self.current().await else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
+        };
+        let mut response = tagged(headers, &built.revision, built.body);
+        if built.stale {
+            response
+                .headers_mut()
+                .insert(STALE_HEADER, HeaderValue::from_static("true"));
+        }
+        response
+    }
+}
+
 struct Server {
     build: Arc<Build>,
+    usage: OnDemand,
+    sessions: OnDemand,
     interval: Duration,
     token: String,
     latest: watch::Sender<Option<Snapshot>>,
@@ -86,13 +179,19 @@ struct Server {
 }
 
 impl Server {
-    fn new(
-        build: impl Fn() -> Result<Report> + Send + Sync + 'static,
-        interval: Duration,
-        token: String,
-    ) -> Arc<Self> {
+    fn new(reports: Reports, interval: Duration, token: String) -> Arc<Self> {
         Arc::new(Self {
-            build: Arc::new(build),
+            build: reports.graph,
+            usage: OnDemand::new(
+                "subscription usage",
+                reports.usage,
+                interval.max(QUOTA_INTERVAL),
+            ),
+            sessions: OnDemand::new(
+                "sessions",
+                reports.sessions,
+                interval.max(SESSIONS_INTERVAL),
+            ),
             interval,
             token,
             latest: watch::Sender::new(None),
@@ -113,11 +212,7 @@ impl Server {
             return previous;
         }
 
-        let build = Arc::clone(&self.build);
-        let built = tokio::task::spawn_blocking(move || build())
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|report| report);
+        let built = run_build(&self.build).await;
         let checked_at = chrono::Utc::now().to_rfc3339();
         let snapshot = match (built, previous) {
             (Ok(report), _) => Snapshot {
@@ -172,7 +267,10 @@ impl Server {
 
     async fn respond<B>(self: Arc<Self>, request: Request<B>) -> Response<Body> {
         let path = request.uri().path();
-        if !matches!(path, "/v1/health" | "/v1/graph" | "/v1/events") {
+        if !matches!(
+            path,
+            "/v1/health" | "/v1/graph" | "/v1/events" | "/v1/usage" | "/v1/sessions"
+        ) {
             return error(StatusCode::NOT_FOUND, "not_found");
         }
         if request.method() != Method::GET {
@@ -189,6 +287,7 @@ impl Server {
                     "name": "tokscale",
                     "schemaVersion": SCHEMA_VERSION,
                     "version": env!("CARGO_PKG_VERSION"),
+                    "routes": ["graph", "events", "usage", "sessions"],
                 }),
             );
         }
@@ -199,10 +298,11 @@ impl Server {
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             return response;
         }
-        if path == "/v1/graph" {
-            self.graph(request.headers()).await
-        } else {
-            self.events().await
+        match path {
+            "/v1/graph" => self.graph(request.headers()).await,
+            "/v1/usage" => self.usage.respond(request.headers()).await,
+            "/v1/sessions" => self.sessions.respond(request.headers()).await,
+            _ => self.events().await,
         }
     }
 
@@ -210,19 +310,7 @@ impl Server {
         let Some(snapshot) = self.current().await else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
         };
-        let etag = format!("\"{}\"", snapshot.status.revision);
-        let unchanged = headers
-            .get(header::IF_NONE_MATCH)
-            .is_some_and(|value| value.as_bytes() == etag.as_bytes());
-        let mut response = if unchanged {
-            reply(StatusCode::NOT_MODIFIED, Bytes::new())
-        } else {
-            reply(StatusCode::OK, snapshot.body)
-        };
-        if let Ok(etag) = HeaderValue::from_str(&etag) {
-            response.headers_mut().insert(header::ETAG, etag);
-        }
-        response
+        tagged(headers, &snapshot.status.revision, snapshot.body)
     }
 
     async fn events(self: Arc<Self>) -> Response<Body> {
@@ -260,6 +348,23 @@ fn event_stream(receiver: watch::Receiver<Option<Snapshot>>, permit: OwnedSemaph
         Some((Frame::data(Bytes::from(text)), (receiver, permit)))
     });
     StreamBody::new(events.map(Ok::<_, Infallible>)).boxed_unsync()
+}
+
+/// Send a body with its revision as the `ETag`, or `304` when the device has it.
+fn tagged(headers: &HeaderMap, revision: &str, body: Bytes) -> Response<Body> {
+    let etag = format!("\"{revision}\"");
+    let unchanged = headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|value| value.as_bytes() == etag.as_bytes());
+    let mut response = if unchanged {
+        reply(StatusCode::NOT_MODIFIED, Bytes::new())
+    } else {
+        reply(StatusCode::OK, body)
+    };
+    if let Ok(etag) = HeaderValue::from_str(&etag) {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    response
 }
 
 fn reply(status: StatusCode, body: Bytes) -> Response<Body> {
@@ -482,10 +587,7 @@ async fn accept(listener: TcpListener, server: Arc<Server>, connections: Arc<Sem
     }
 }
 
-pub fn run(
-    options: ServeOptions,
-    build: impl Fn() -> Result<Report> + Send + Sync + 'static,
-) -> Result<()> {
+pub fn run(options: ServeOptions, reports: Reports) -> Result<()> {
     let bind = if options.bind.is_empty() {
         default_addresses(options.qr, address_towards)?
     } else {
@@ -506,7 +608,7 @@ pub fn run(
             .map(TcpListener::local_addr)
             .collect::<std::io::Result<Vec<_>>>()?;
         print_pairing(&addresses, &token, options.qr)?;
-        let server = Server::new(build, options.interval, token);
+        let server = Server::new(reports, options.interval, token);
         tokio::spawn(Arc::clone(&server).keep_fresh());
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         futures::future::join_all(
@@ -531,6 +633,23 @@ mod tests {
             revision: revision.to_owned(),
             body: format!(r#"{{"revision":"{revision}"}}"#).into_bytes(),
         }
+    }
+
+    fn unused(name: &'static str) -> Arc<Build> {
+        Arc::new(move || panic!("{name} was not requested"))
+    }
+
+    fn graph_server(
+        graph: impl Fn() -> Result<Report> + Send + Sync + 'static,
+        interval: Duration,
+        token: String,
+    ) -> Arc<Server> {
+        let reports = Reports {
+            graph: Arc::new(graph),
+            usage: unused("usage"),
+            sessions: unused("sessions"),
+        };
+        Server::new(reports, interval, token)
     }
 
     fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request<()> {
@@ -627,7 +746,7 @@ mod tests {
     async fn usage_requires_the_exact_token() {
         let scans = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&scans);
-        let server = Server::new(
+        let server = graph_server(
             move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Ok(report("a"))
@@ -637,7 +756,7 @@ mod tests {
         );
         let wrong = ("authorization", "Bearer 0123456789abcdef0123456789abcdeg");
         let basic = ("authorization", "Basic 0123456789abcdef0123456789abcdef");
-        for path in ["/v1/graph", "/v1/events"] {
+        for path in ["/v1/graph", "/v1/events", "/v1/usage", "/v1/sessions"] {
             for headers in [&[][..], &[wrong], &[basic], &[bearer(), bearer()]] {
                 let response = Arc::clone(&server)
                     .respond(request("GET", path, headers))
@@ -658,7 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_is_public_and_every_route_is_read_only() {
-        let server = Server::new(
+        let server = graph_server(
             || panic!("health must not scan"),
             Duration::from_secs(30),
             TOKEN.to_owned(),
@@ -671,7 +790,13 @@ mod tests {
         assert_eq!(health["schemaVersion"], SCHEMA_VERSION);
 
         for method in ["POST", "PUT", "PATCH", "DELETE"] {
-            for path in ["/v1/health", "/v1/graph", "/v1/events"] {
+            for path in [
+                "/v1/health",
+                "/v1/graph",
+                "/v1/events",
+                "/v1/usage",
+                "/v1/sessions",
+            ] {
                 let response = Arc::clone(&server)
                     .respond(request(method, path, &[bearer()]))
                     .await;
@@ -679,14 +804,14 @@ mod tests {
             }
         }
         let missing = server
-            .respond(request("GET", "/v1/sessions", &[bearer()]))
+            .respond(request("GET", "/v1/settings", &[bearer()]))
             .await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn unchanged_usage_is_not_sent_again() {
-        let server = Server::new(
+        let server = graph_server(
             || Ok(report("a")),
             Duration::from_secs(30),
             TOKEN.to_owned(),
@@ -710,7 +835,7 @@ mod tests {
     async fn simultaneous_requests_share_one_scan() {
         let scans = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&scans);
-        let server = Server::new(
+        let server = graph_server(
             move || {
                 std::thread::sleep(Duration::from_millis(50));
                 Ok(report(&counter.fetch_add(1, Ordering::SeqCst).to_string()))
@@ -727,7 +852,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_scan_keeps_the_last_usage_and_marks_it_stale() {
         let scans = AtomicUsize::new(0);
-        let server = Server::new(
+        let server = graph_server(
             move || match scans.fetch_add(1, Ordering::SeqCst) {
                 0 => Ok(report("a")),
                 1 => anyhow::bail!("unreadable"),
@@ -750,7 +875,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_scan_failure_is_not_reported_as_empty_usage() {
-        let server = Server::new(
+        let server = graph_server(
             || anyhow::bail!("unreadable"),
             Duration::from_secs(30),
             TOKEN.to_owned(),
@@ -767,7 +892,7 @@ mod tests {
     async fn events_report_each_check_and_stop_scanning_when_nobody_listens() {
         let scans = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&scans);
-        let server = Server::new(
+        let server = graph_server(
             move || Ok(report(&counter.fetch_add(1, Ordering::SeqCst).to_string())),
             Duration::from_millis(20),
             TOKEN.to_owned(),
@@ -800,7 +925,7 @@ mod tests {
 
     #[tokio::test]
     async fn event_streams_are_limited() {
-        let server = Server::new(
+        let server = graph_server(
             || Ok(report("a")),
             Duration::from_secs(30),
             TOKEN.to_owned(),
@@ -822,6 +947,41 @@ mod tests {
             .respond(request("GET", "/v1/events", &[bearer()]))
             .await;
         assert_eq!(accepted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn usage_and_sessions_are_built_only_when_asked_and_survive_a_failure() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut server = Server::new(
+            Reports {
+                graph: unused("graph"),
+                usage: Arc::new(move || match counter.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(report("limits")),
+                    _ => anyhow::bail!("provider is offline"),
+                }),
+                sessions: Arc::new(|| anyhow::bail!("unreadable")),
+            },
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let get = |server: &Arc<Server>, path: &'static str| {
+            Arc::clone(server).respond(request("GET", path, &[bearer()]))
+        };
+
+        let (first, second) = tokio::join!(get(&server, "/v1/usage"), get(&server, "/v1/usage"));
+        assert!(first.headers().get(STALE_HEADER).is_none());
+        assert_eq!(text(first).await, text(second).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        Arc::get_mut(&mut server).unwrap().usage.interval = Duration::ZERO;
+        let kept = get(&server, "/v1/usage").await;
+        assert_eq!(kept.headers()[STALE_HEADER], "true");
+        assert_eq!(text(kept).await, r#"{"revision":"limits"}"#);
+
+        let failed = get(&server, "/v1/sessions").await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

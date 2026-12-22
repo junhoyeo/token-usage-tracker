@@ -300,6 +300,8 @@ enum Commands {
         clients: ClientFlags,
         #[arg(long, help = "Display the address and access token as a QR code")]
         qr: bool,
+        #[arg(long, help = "Include session titles, which can quote your prompts")]
+        titles: bool,
         #[arg(long, help = "Replace the access token and unpair existing devices")]
         reset_token: bool,
     },
@@ -1096,6 +1098,7 @@ fn main() -> Result<()> {
             interval,
             clients,
             qr,
+            titles,
             reset_token,
         }) => {
             let clients = build_client_filter(clients, &cli.home);
@@ -1104,6 +1107,7 @@ fn main() -> Result<()> {
                     bind,
                     interval: std::time::Duration::from_secs(interval),
                     qr,
+                    titles,
                     reset_token,
                 },
                 cli.home.clone(),
@@ -6922,18 +6926,156 @@ fn run_serve_command(
     home_dir: Option<String>,
     clients: Option<Vec<String>>,
 ) -> Result<()> {
-    commands::serve::run(options, move || {
-        let context = LocalReportContext::new(
-            home_dir.clone(),
-            clients.clone(),
-            &DateRangeFlags::default(),
-            None,
-        );
-        let graph = tokio::runtime::Runtime::new()?
-            .block_on(context.report().graph())
-            .map_err(|e| anyhow::anyhow!(e))?;
-        serve_report(to_ts_token_contribution_data(&graph, None, None))
-    })
+    let titles = options.titles;
+    let graph = {
+        let (home_dir, clients) = (home_dir.clone(), clients.clone());
+        move || {
+            let context = LocalReportContext::new(
+                home_dir.clone(),
+                clients.clone(),
+                &DateRangeFlags::default(),
+                None,
+            );
+            let graph = tokio::runtime::Runtime::new()?
+                .block_on(context.report().graph())
+                .map_err(|e| anyhow::anyhow!(e))?;
+            serve_report(to_ts_token_contribution_data(&graph, None, None))
+        }
+    };
+    let sessions = move || {
+        // The session loader reads the real home only, like `tokscale sessions`.
+        anyhow::ensure!(home_dir.is_none(), "sessions do not support --home");
+        serve_sessions(clients.clone(), titles)
+    };
+    commands::serve::run(
+        options,
+        commands::serve::Reports {
+            graph: std::sync::Arc::new(graph),
+            usage: std::sync::Arc::new(serve_usage),
+            sessions: std::sync::Arc::new(sessions),
+        },
+    )
+}
+
+fn serve_body(body: Vec<u8>) -> commands::serve::Report {
+    use sha2::{Digest, Sha256};
+
+    commands::serve::Report {
+        revision: format!("{:x}", Sha256::digest(&body)),
+        body,
+    }
+}
+
+/// The `tokscale usage --json` array without what identifies the account holder:
+/// a paired device needs to tell accounts apart, not know whose they are.
+fn serve_usage() -> Result<commands::serve::Report> {
+    use commands::usage::{fetch_all_report_with_intent, UsageFetchIntent};
+    use sha2::{Digest, Sha256};
+
+    let report = fetch_all_report_with_intent(UsageFetchIntent::CliReadOnly);
+    anyhow::ensure!(
+        !report.outputs.is_empty() || report.diagnostics.is_empty(),
+        "no provider returned its limits"
+    );
+    let mut outputs = report.outputs;
+    for output in &mut outputs {
+        output.email = None;
+        output.credential_source = None;
+        if let Some(account) = &mut output.account {
+            let digest = format!("{:x}", Sha256::digest(account.id.as_bytes()));
+            account.id = digest[..12].to_owned();
+            account.label = account.label.take().filter(|label| !label.contains('@'));
+        }
+    }
+    Ok(serve_body(serde_json::to_vec(&outputs)?))
+}
+
+/// The newest sessions and every project total. Titles can quote a prompt, so they
+/// are left out unless `--titles` asks for them; full paths are never sent.
+fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands::serve::Report> {
+    use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
+
+    const MAX_SESSIONS: usize = 500;
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Project<'a> {
+        label: &'a str,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: u64,
+        cost: f64,
+        session_count: u32,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Sessions<'a> {
+        total_sessions: usize,
+        sessions: Vec<SessionReportRow<'a>>,
+        projects: Vec<Project<'a>>,
+    }
+
+    let factory_session = auto_sync_factory_cloud_for_local_report(&None, &clients);
+    let sources = clients.unwrap_or_else(|| {
+        ClientFilter::default_set()
+            .into_iter()
+            .map(|filter| filter.as_filter_str().to_string())
+            .collect()
+    });
+    let data = DataLoader::with_filters(None, None, None, None)
+        .with_projects_enabled(true)
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY, factory_session.as_deref())?;
+
+    let by_key: std::collections::HashMap<_, _> = data
+        .projects
+        .iter()
+        .map(|project| (project.group_key.as_str(), project))
+        .collect();
+    let mut rolled: Vec<_> = data.sessions_rolled.iter().collect();
+    rolled.sort_by(|a, b| {
+        (b.last_active_ms, &a.client, &a.session_id).cmp(&(
+            a.last_active_ms,
+            &b.client,
+            &b.session_id,
+        ))
+    });
+    let total_sessions = rolled.len();
+    let sessions = rolled
+        .into_iter()
+        .take(MAX_SESSIONS)
+        .map(|session| {
+            let project = session
+                .project_group_key
+                .as_deref()
+                .and_then(|key| by_key.get(key).copied());
+            let mut row = SessionReportRow::new(session, project);
+            row.workspace_path = None;
+            row.title = row.title.filter(|_| titles);
+            row
+        })
+        .collect();
+    let mut projects: Vec<_> = data
+        .projects
+        .iter()
+        .map(|project| Project {
+            label: &project.label,
+            input: project.tokens.input,
+            output: project.tokens.output,
+            cache_read: project.tokens.cache_read,
+            cache_write: project.tokens.cache_write,
+            reasoning: project.tokens.reasoning,
+            cost: project.cost,
+            session_count: project.session_count,
+        })
+        .collect();
+    projects.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(a.label.cmp(b.label)));
+    Ok(serve_body(serde_json::to_vec(&Sessions {
+        total_sessions,
+        sessions,
+        projects,
+    })?))
 }
 
 /// Hash the report without its generation time, and with each day's rows in a
