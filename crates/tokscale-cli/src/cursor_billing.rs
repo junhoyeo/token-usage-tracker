@@ -304,6 +304,23 @@ pub(super) async fn sync_account(
     };
 
     if !pending_only && billing.events.events.is_empty() && billing.completed_windows.is_empty() {
+        // A walk that answered for every window but served none is not the same
+        // as a walk that returned nothing: the provider answered, the answer was
+        // "no rows for this range". Route it through the failure path so the
+        // warning and the explicit retry target survive instead of being
+        // dropped, and so an established ledger keeps its cached usage.
+        if let Some(reason) = billing.walk_error {
+            return finish_failed_billing_sync(
+                &reason,
+                existing,
+                fetch.billing_since,
+                end,
+                meta,
+                legacy_fetch,
+                &cached,
+            )
+            .await;
+        }
         return if has_v2_progress {
             // No new windows committed: drop stale operational text, but keep a
             // structured unfinished manual backfill hint when history still gaps.
@@ -2261,6 +2278,109 @@ mod tests {
         );
         assert!(
             !warning.contains("Invalid Cursor Billing V2 page"),
+            "{warning}"
+        );
+        Ok(())
+    }
+
+    /// When *every* window answers an envelope there is no completed window and
+    /// no row, which used to take the no-progress branch and silently drop both
+    /// the provider diagnostic and the requested retry target. It must be
+    /// reported as an incomplete sync instead of a successful no-op.
+    #[test]
+    fn all_windows_unserved_is_reported_not_a_successful_no_op() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let envelope = serde_json::to_vec(&json!({"availability": "missing_team_id"}))?;
+        let since = end - DateDuration::days(8);
+        // Two windows, both unserved.
+        let (_url, _requests, _guard) =
+            serve_billing_pages(vec![(200, envelope.clone()), (200, envelope)]);
+        LEGACY_JSON_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(
+                json!({
+                    "usageEventsDisplay": [legacy_row("legacy-1", AT - 10_000, "default", 11)],
+                    "totalUsageEventsCount": 1
+                })
+                .to_string(),
+            );
+        });
+        let cached = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: None,
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(10)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+
+        // Legacy rows survive and the request to retry the range is recorded.
+        assert_eq!(cached_usage_events(Some(&cached)).len(), 1);
+        let meta = read_billing_meta(Some(&cached));
+        assert!(
+            meta.pending_backfill.is_some(),
+            "an all-unserved walk must keep its retry target: {meta:?}"
+        );
+        let warning = sync_warning_from_cache(&cached).expect("the diagnostic must survive");
+        assert!(
+            warning.contains("availability=missing_team_id"),
+            "{warning}"
+        );
+        Ok(())
+    }
+
+    /// The same all-unserved walk on an established Billing V2 ledger must keep
+    /// the cached rows and still report the diagnostic rather than clearing it.
+    #[test]
+    fn all_windows_unserved_keeps_an_established_ledger_and_warns() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        // Seed a cache that already holds a completed Billing V2 row and coverage.
+        let seeded = event("seeded", "session", AT - 3 * 86_400_000, 9);
+        let mut billing = BillingEvents::default();
+        collect_event(
+            &mut billing,
+            &seeded,
+            Some("session"),
+            AT - 7 * 86_400_000,
+            AT,
+        )?;
+        let mut meta = BillingMeta::default();
+        meta.history.checked_from_ms = Some(AT - 7 * 86_400_000);
+        meta.history.checked_to_ms = Some(AT);
+        let established = merge_billing(Vec::new(), billing, meta)?;
+        assert_eq!(cached_usage_events(Some(&established)).len(), 1);
+
+        let envelope = serde_json::to_vec(&json!({"availability": "missing_team_id"}))?;
+        // The walk requests a forward window plus a correction window for the
+        // newest cached event, so serve one envelope per requested window.
+        let (_url, _requests, _guard) =
+            serve_billing_pages(vec![(200, envelope.clone()), (200, envelope)]);
+        let since = end - DateDuration::days(2);
+        let cached = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(established),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(10)),
+            true,
+        ))?;
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+
+        assert_eq!(
+            cached_usage_events(Some(&cached)).len(),
+            1,
+            "the established ledger must survive an all-unserved walk"
+        );
+        let warning = sync_warning_from_cache(&cached).expect("the diagnostic must survive");
+        assert!(
+            warning.contains("availability=missing_team_id"),
             "{warning}"
         );
         Ok(())
