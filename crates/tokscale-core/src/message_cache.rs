@@ -2665,7 +2665,9 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: preserve prefixed raw model identities for custom pricing.
         // v3->v4: tolerate explicit JSON `null` in fx token counters so cached
         // empty parses from fx 0.0.21+ native v2 logs are reparsed.
-        ClientId::Fx => 4,
+        // v4->v5: attribute native fx v2 log usage deltas to paired
+        // `model_call` records instead of collapsing all usage into `fx-unknown`.
+        ClientId::Fx => 5,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
@@ -13030,7 +13032,7 @@ mod tests {
             SourceFingerprint::check_fx_path_samples_only(&usage_path, Some(&legacy)),
             Some(FingerprintStatus::Changed(_))
         ));
-        assert_eq!(parser_version(ClientId::Fx), 4);
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]
@@ -13040,9 +13042,10 @@ mod tests {
         // provider-reported $0.00, so the fingerprint keeps matching and only
         // this bump discards the v1 rows still holding the authoritative zero.
         // Generation 3 also rebuilds v2 rows missing the prefixed raw model key,
-        // and generation 4 reparses native logs that previously failed on `null`
-        // token fields.
-        assert_eq!(parser_version(ClientId::Fx), 4);
+        // generation 4 reparses native logs that previously failed on `null`
+        // token fields, and generation 5 attributes native logs to paired
+        // `model_call` models instead of `fx-unknown`.
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]

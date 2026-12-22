@@ -5,9 +5,12 @@
 //! `session.json` (workspace root + authoritative timestamps) and the shared
 //! `~/.fx/sessions/index.json` (human-readable session title).
 //!
-//! fx 0.0.20 also writes `sessions/v2/<sessionId>/log.jsonl`. Its durable
-//! state records cumulative tokens without a per-model split or cost, so
-//! native log totals are reported under `fx-unknown`.
+//! fx 0.0.20+ also writes `sessions/v2/<sessionId>/log.jsonl`. Completed
+//! `model_call` items pair 1:1 with the preceding `set/usage` cumulative
+//! snapshot update so each request's token delta (including cache and
+//! reasoning tokens) is attributed to its recorded provider and model. Any
+//! unattributed remainder (for example logs without `model_call` frames or a
+//! trailing `set/usage` before a crash) falls back to `fx-unknown`.
 //!
 //! fx aggregates per-request token usage into one snapshot per session, so this
 //! parser emits one `UnifiedMessage` per (session × model) entry — the same
@@ -37,7 +40,10 @@
 //! cost must not be submitted as an authoritative $0.00. See `reported_cost`.
 
 use super::utils::{file_modified_timestamp_ms, read_file_or_none};
-use super::{normalize_workspace_key, workspace_label_from_key, CostSource, UnifiedMessage};
+use super::{
+    normalize_workspace_key, workspace_label_from_key, BillingIdentity, BillingIdentityOrigin,
+    CostSource, UnifiedMessage,
+};
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -316,6 +322,10 @@ struct FxNativeFrame {
     state: Option<FxNativeState>,
     #[serde(default)]
     workspace: Option<String>,
+    #[serde(default, rename = "type")]
+    item_type: Option<String>,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -324,12 +334,106 @@ struct FxNativeState {
     title: Option<String>,
 }
 
-fn read_native_log(path: &Path) -> Option<(FxSnapshot, Option<String>, i64, Option<String>)> {
+#[derive(Deserialize)]
+struct FxModelCallData {
+    #[serde(default)]
+    at_ms: Option<i64>,
+    #[serde(default)]
+    elapsed_ms: Option<i64>,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    served_by: Option<String>,
+    #[serde(default)]
+    served_model: Option<String>,
+    #[serde(default)]
+    routed_model: Option<String>,
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    output_tokens: Option<i64>,
+}
+
+struct FxNativeModelCall {
+    seq: u64,
+    timestamp: i64,
+    duration_ms: Option<i64>,
+    provider: Option<String>,
+    served_by: Option<String>,
+    raw_model: String,
+    tokens: TokenBreakdown,
+}
+
+struct FxNativeLog {
+    snapshot: FxSnapshot,
+    workspace: Option<String>,
+    timestamp: i64,
+    title: Option<String>,
+    calls: Vec<FxNativeModelCall>,
+    attributed_total: TokenBreakdown,
+}
+
+fn first_non_empty(candidates: &[Option<&str>]) -> Option<String> {
+    candidates
+        .iter()
+        .flatten()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn snapshot_tokens(snapshot: &FxSnapshot) -> TokenBreakdown {
+    TokenBreakdown {
+        input: snapshot.input_tokens.unwrap_or(0).max(0),
+        output: snapshot.output_tokens.unwrap_or(0).max(0),
+        cache_read: snapshot.cache_read_tokens.unwrap_or(0).max(0),
+        cache_write: snapshot.cache_write_tokens.unwrap_or(0).max(0),
+        cache_write_1h: 0,
+        reasoning: snapshot.reasoning_tokens.unwrap_or(0).max(0),
+    }
+}
+
+fn sub_tokens(cur: &TokenBreakdown, prev: &TokenBreakdown) -> Option<TokenBreakdown> {
+    if cur.input < prev.input
+        || cur.output < prev.output
+        || cur.cache_read < prev.cache_read
+        || cur.cache_write < prev.cache_write
+        || cur.reasoning < prev.reasoning
+    {
+        return None;
+    }
+    Some(TokenBreakdown {
+        input: cur.input - prev.input,
+        output: cur.output - prev.output,
+        cache_read: cur.cache_read - prev.cache_read,
+        cache_write: cur.cache_write - prev.cache_write,
+        cache_write_1h: 0,
+        reasoning: cur.reasoning - prev.reasoning,
+    })
+}
+
+fn add_tokens(acc: &mut TokenBreakdown, delta: &TokenBreakdown) {
+    acc.input = acc.input.saturating_add(delta.input);
+    acc.output = acc.output.saturating_add(delta.output);
+    acc.cache_read = acc.cache_read.saturating_add(delta.cache_read);
+    acc.cache_write = acc.cache_write.saturating_add(delta.cache_write);
+    acc.reasoning = acc.reasoning.saturating_add(delta.reasoning);
+}
+
+fn read_native_log(path: &Path) -> Option<FxNativeLog> {
     let mut usage = None;
     let mut workspace = None;
     let mut title = None;
     let mut last_seq = 0;
     let mut timestamp = 0;
+    let mut prev_tokens = TokenBreakdown::default();
+    let mut pending_delta: Option<TokenBreakdown> = None;
+    let mut calls = Vec::new();
+    let mut attributed_total = TokenBreakdown::default();
     let mut reader = BufReader::new(File::open(path).ok()?);
     let mut line = Vec::new();
     loop {
@@ -356,66 +460,254 @@ fn read_native_log(path: &Path) -> Option<(FxSnapshot, Option<String>, i64, Opti
             continue;
         }
         last_seq = frame.seq;
-        let next = match frame.kind.as_str() {
+        match frame.kind.as_str() {
             "session_created" => {
                 workspace = frame.workspace;
-                None
             }
-            "snapshot" => frame.state.and_then(|state| {
-                title = state.title;
-                state.usage
-            }),
+            "snapshot" => {
+                if let Some(state) = frame.state {
+                    title = state.title;
+                    if let Some(snap) = state.usage {
+                        let cur = snapshot_tokens(&snap);
+                        if cur != prev_tokens {
+                            pending_delta = None;
+                            prev_tokens = cur;
+                        }
+                        usage = Some(snap);
+                        timestamp = frame.ts;
+                    }
+                }
+            }
             "set" if frame.key.as_deref() == Some("title") => {
                 title = frame
                     .value
                     .and_then(|value| value.as_str().map(str::to_owned));
-                None
             }
-            "set" if frame.key.as_deref() == Some("usage") => frame
-                .value
-                .and_then(|value| serde_json::from_value::<FxSnapshot>(value).ok()),
-            _ => None,
-        };
-        if let Some(next) = next {
-            usage = Some(next);
-            timestamp = frame.ts;
+            "set" if frame.key.as_deref() == Some("usage") => {
+                if let Some(next) = frame
+                    .value
+                    .and_then(|value| serde_json::from_value::<FxSnapshot>(value).ok())
+                {
+                    let cur = snapshot_tokens(&next);
+                    pending_delta = sub_tokens(&cur, &prev_tokens);
+                    prev_tokens = cur;
+                    usage = Some(next);
+                    timestamp = frame.ts;
+                }
+            }
+            "item" if frame.item_type.as_deref() == Some("model_call") => {
+                let Some(data) = frame
+                    .data
+                    .and_then(|value| serde_json::from_value::<FxModelCallData>(value).ok())
+                else {
+                    continue;
+                };
+                if data.outcome.as_deref() != Some("completed") {
+                    continue;
+                }
+                let Some(delta) = pending_delta.take() else {
+                    continue;
+                };
+                if data.input_tokens != Some(delta.input)
+                    || data.output_tokens != Some(delta.output)
+                {
+                    continue;
+                }
+                let Some(raw_model) = first_non_empty(&[
+                    data.served_model.as_deref(),
+                    data.routed_model.as_deref(),
+                    data.model.as_deref(),
+                ]) else {
+                    continue;
+                };
+                if delta.total() == 0 {
+                    continue;
+                }
+                add_tokens(&mut attributed_total, &delta);
+                calls.push(FxNativeModelCall {
+                    seq: frame.seq,
+                    timestamp: data.at_ms.unwrap_or(frame.ts),
+                    duration_ms: data.elapsed_ms.filter(|&ms| ms > 0),
+                    provider: first_non_empty(&[data.provider.as_deref()]),
+                    served_by: first_non_empty(&[data.served_by.as_deref()]),
+                    raw_model,
+                    tokens: delta,
+                });
+            }
+            _ => {}
         }
     }
-    Some((usage?, workspace, timestamp, title))
+    Some(FxNativeLog {
+        snapshot: usage?,
+        workspace,
+        timestamp,
+        title,
+        calls,
+        attributed_total,
+    })
 }
 
 /// Parse a legacy usage snapshot or native log (a single fx session).
-/// Returns one `UnifiedMessage` per model with non-zero recorded usage, or one
-/// synthetic `fx-unknown` message from the top-level session aggregates when
-/// no per-model entry produced a message.
+/// For native `v2` logs, emits one `UnifiedMessage` per matched `model_call`
+/// delta (plus an `fx-unknown` remainder if unattributed cumulative tokens
+/// remain). For legacy snapshots, returns one `UnifiedMessage` per model with
+/// non-zero recorded usage, or one synthetic `fx-unknown` message from the
+/// top-level session aggregates when no per-model entry produced a message.
 pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
     let session_dir = path.parent();
-    let (snapshot, recorded_id, workspace_root, timestamp, title) = if is_native_log(path) {
-        let Some((snapshot, workspace, timestamp, title)) = read_native_log(path) else {
+    if is_native_log(path) {
+        let Some(native) = read_native_log(path) else {
             return Vec::new();
         };
-        let title = title.filter(|value| !value.trim().is_empty());
-        (snapshot, None, workspace, timestamp, title)
-    } else {
-        let Some(file) = read_json::<FxUsageFile>(path) else {
-            return Vec::new();
+        let session_id = session_dir
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_default();
+        let workspace_key = native
+            .workspace
+            .as_deref()
+            .and_then(normalize_workspace_key);
+        let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
+        let title = native.title.filter(|value| !value.trim().is_empty());
+
+        let final_tokens = snapshot_tokens(&native.snapshot);
+        let (calls, fallback_tokens) = match sub_tokens(&final_tokens, &native.attributed_total) {
+            Some(remainder) if !native.calls.is_empty() => (native.calls, remainder),
+            _ => (Vec::new(), final_tokens),
         };
-        let Some(snapshot) = file.snapshot else {
-            return Vec::new();
+
+        let mut messages = Vec::with_capacity(calls.len() + 1);
+        for call in calls {
+            let (model_prefix_provider, model_id) = split_model(&call.raw_model);
+            let pricing_model_id = (call.raw_model != model_id).then_some(call.raw_model);
+            let explicit_provider = call.provider.as_deref();
+            let provider_id = explicit_provider
+                .and_then(provider_identity::canonical_provider)
+                .or_else(|| {
+                    model_prefix_provider
+                        .as_deref()
+                        .and_then(provider_identity::canonical_provider)
+                })
+                .or_else(|| {
+                    call.served_by
+                        .as_deref()
+                        .and_then(provider_identity::canonical_provider)
+                })
+                .or_else(|| explicit_provider.map(str::to_string))
+                .or_else(|| {
+                    provider_identity::inferred_provider_from_model(&model_id).map(str::to_string)
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+
+            messages.push(UnifiedMessage {
+                client: CLIENT_ID.into(),
+                model_id: model_id.as_str().into(),
+                provider_id: provider_id.as_str().into(),
+                session_id: session_id.as_str().into(),
+                workspace_key: workspace_key
+                    .as_deref()
+                    .map(crate::sessions::SharedStr::from),
+                workspace_label: workspace_label
+                    .as_deref()
+                    .map(crate::sessions::SharedStr::from),
+                timestamp: call.timestamp,
+                date: String::new().into(),
+                tokens: call.tokens,
+                cost: 0.0,
+                cost_source: CostSource::Unknown,
+                service_tier: None,
+                duration_ms: call.duration_ms,
+                message_count: 1,
+                agent: None,
+                dedup_key: Some(format!("fx:{session_id}:seq:{}", call.seq)),
+                session_title: title.as_deref().map(crate::sessions::SharedStr::from),
+                parent_session_id: None,
+                is_turn_start: false,
+                model_attribution_conflicted: false,
+                billing_identity: BillingIdentity::from_explicit(
+                    explicit_provider,
+                    BillingIdentityOrigin::ExplicitRecord,
+                ),
+                pricing_model_id: pricing_model_id.map(crate::sessions::SharedStr::from),
+                estimate_status: crate::sessions::EstimateStatus::Unpriced,
+                copilot_context: None,
+                claude_entry_uuid: Default::default(),
+                codex_response_id: None,
+                grok_snapshot_updated_at: None,
+                gemini_stats_aggregate: false,
+                cache_hit_rate_incomplete: false,
+                machine_label: None,
+            });
+        }
+
+        let request_count = native.snapshot.request_count.unwrap_or(0).max(0);
+        let (cost, cost_source) = reported_cost(native.snapshot.total_cost);
+        let fallback_needed = if messages.is_empty() {
+            fallback_tokens.total() > 0 || request_count > 0 || cost > 0.0
+        } else {
+            fallback_tokens.total() > 0
         };
-        let meta: Option<FxSessionMeta> = read_json(&fx_session_meta_path(path));
-        let timestamp = meta
-            .as_ref()
-            .and_then(|m| m.updated_at_ms.or(m.created_at_ms))
-            .unwrap_or_else(|| file_modified_timestamp_ms(path));
-        (
-            snapshot,
-            file.session_id,
-            meta.and_then(|m| m.workspace_root),
-            timestamp,
-            None,
-        )
+        if fallback_needed {
+            let (fallback_cost, fallback_cost_source, fallback_requests) = if messages.is_empty() {
+                (cost, cost_source, request_count as i32)
+            } else {
+                (0.0, CostSource::Unknown, 0)
+            };
+            messages.push(UnifiedMessage {
+                client: CLIENT_ID.into(),
+                model_id: UNKNOWN_MODEL.into(),
+                provider_id: "unknown".into(),
+                session_id: session_id.as_str().into(),
+                workspace_key: workspace_key
+                    .as_deref()
+                    .map(crate::sessions::SharedStr::from),
+                workspace_label: workspace_label
+                    .as_deref()
+                    .map(crate::sessions::SharedStr::from),
+                timestamp: native.timestamp,
+                date: String::new().into(),
+                tokens: fallback_tokens,
+                cost: fallback_cost,
+                cost_source: fallback_cost_source,
+                service_tier: None,
+                duration_ms: None,
+                message_count: fallback_requests,
+                agent: None,
+                dedup_key: Some(format!("fx:{session_id}:{UNKNOWN_MODEL}")),
+                session_title: title.as_deref().map(crate::sessions::SharedStr::from),
+                parent_session_id: None,
+                is_turn_start: false,
+                model_attribution_conflicted: false,
+                billing_identity: BillingIdentity::Unknown,
+                pricing_model_id: None,
+                estimate_status: crate::sessions::EstimateStatus::Unpriced,
+                copilot_context: None,
+                claude_entry_uuid: Default::default(),
+                codex_response_id: None,
+                grok_snapshot_updated_at: None,
+                gemini_stats_aggregate: false,
+                cache_hit_rate_incomplete: false,
+                machine_label: None,
+            });
+        }
+        return messages;
+    }
+
+    let Some(file) = read_json::<FxUsageFile>(path) else {
+        return Vec::new();
     };
+    let Some(snapshot) = file.snapshot else {
+        return Vec::new();
+    };
+    let meta: Option<FxSessionMeta> = read_json(&fx_session_meta_path(path));
+    let timestamp = meta
+        .as_ref()
+        .and_then(|m| m.updated_at_ms.or(m.created_at_ms))
+        .unwrap_or_else(|| file_modified_timestamp_ms(path));
+    let recorded_id = file.session_id;
+    let workspace_root = meta.and_then(|m| m.workspace_root);
+    let title: Option<String> = None;
     let session_id = recorded_id
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -1356,6 +1648,160 @@ mod tests {
                 reasoning: 0,
             }
         );
+    }
+
+    #[test]
+    fn native_log_attributes_usage_deltas_to_paired_model_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_session = dir.path().join("sessions/v2/sess-models");
+        std::fs::create_dir_all(&native_session).unwrap();
+        let log = write_file(
+            &native_session,
+            "log.jsonl",
+            concat!(
+                r#"{"v":1,"seq":1,"ts":1000,"kind":"session_created","id":"sess-models","workspace":"/Users/alice/repo"}"#,
+                "\n",
+                r#"{"v":1,"seq":2,"ts":1001,"kind":"set","key":"title","value":"Multi-model pass"}"#,
+                "\n",
+                r#"{"v":1,"seq":3,"ts":2000,"kind":"set","key":"usage","value":{"input_tokens":8981,"output_tokens":113,"cache_read_tokens":2816,"cache_write_tokens":null,"reasoning_tokens":64}}"#,
+                "\n",
+                r#"{"v":1,"seq":4,"ts":2020,"kind":"item","turn":1,"type":"model_call","data":{"at_ms":2000,"elapsed_ms":1916,"purpose":"turn","outcome":"completed","provider":"openai","model":"gpt-5.2","input_tokens":8981,"output_tokens":113}}"#,
+                "\n",
+                r#"{"v":1,"seq":5,"ts":2500,"kind":"item","turn":1,"type":"model_call","data":{"at_ms":2500,"elapsed_ms":500,"purpose":"turn","outcome":"failed","provider":"openai","model":"gpt-5.2","input_tokens":null,"output_tokens":null}}"#,
+                "\n",
+                r#"{"v":1,"seq":6,"ts":3000,"kind":"set","key":"usage","value":{"input_tokens":20324,"output_tokens":203,"cache_read_tokens":7168,"cache_write_tokens":25,"reasoning_tokens":141}}"#,
+                "\n",
+                r#"{"v":1,"seq":7,"ts":3050,"kind":"item","turn":1,"type":"model_call","data":{"at_ms":3000,"elapsed_ms":1544,"purpose":"turn","outcome":"completed","provider":"custom-gateway","model":"google/gemini-2.5-pro","served_model":"google/gemini-2.5-pro","input_tokens":11343,"output_tokens":90}}"#,
+                "\n",
+                r#"{"v":1,"seq":8,"ts":3100,"kind":"snapshot","state":{"title":"Multi-model pass","usage":{"input_tokens":20324,"output_tokens":203,"cache_read_tokens":7168,"cache_write_tokens":25,"reasoning_tokens":141}}}"#,
+                "\n"
+            ),
+        );
+
+        let messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 2);
+
+        let first = &messages[0];
+        assert_eq!(first.client, "fx");
+        assert_eq!(first.session_id, "sess-models");
+        assert_eq!(first.provider_id, "openai");
+        assert_eq!(first.model_id, "gpt-5.2");
+        assert_eq!(first.pricing_model_id, None);
+        assert_eq!(
+            first.billing_identity,
+            BillingIdentity::from_explicit(Some("openai"), BillingIdentityOrigin::ExplicitRecord)
+        );
+        assert_eq!(first.workspace_key.as_deref(), Some("/Users/alice/repo"));
+        assert_eq!(first.session_title.as_deref(), Some("Multi-model pass"));
+        assert_eq!(first.timestamp, 2000);
+        assert_eq!(first.duration_ms, Some(1916));
+        assert_eq!(first.message_count, 1);
+        assert_eq!(first.dedup_key.as_deref(), Some("fx:sess-models:seq:4"));
+        assert_eq!(
+            first.tokens,
+            TokenBreakdown {
+                input: 8981,
+                output: 113,
+                cache_read: 2816,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 64,
+            }
+        );
+
+        let second = &messages[1];
+        assert_eq!(second.provider_id, "custom_gateway");
+        assert_eq!(second.model_id, "gemini-2.5-pro");
+        assert_eq!(
+            second.pricing_model_id.as_deref(),
+            Some("google/gemini-2.5-pro")
+        );
+        assert_eq!(
+            second.billing_identity,
+            BillingIdentity::from_explicit(
+                Some("custom-gateway"),
+                BillingIdentityOrigin::ExplicitRecord
+            )
+        );
+        assert_eq!(second.timestamp, 3000);
+        assert_eq!(second.duration_ms, Some(1544));
+        assert_eq!(second.message_count, 1);
+        assert_eq!(second.dedup_key.as_deref(), Some("fx:sess-models:seq:7"));
+        assert_eq!(
+            second.tokens,
+            TokenBreakdown {
+                input: 11343,
+                output: 90,
+                cache_read: 4352,
+                cache_write: 25,
+                cache_write_1h: 0,
+                reasoning: 77,
+            }
+        );
+    }
+
+    #[test]
+    fn native_log_preserves_unattributed_remainder_under_fx_unknown() {
+        // A session with a trailing `set/usage` that has no paired `model_call`
+        // keeps the matched calls under their real model IDs and emits only
+        // the unattributed tail under `fx-unknown` without double-counting.
+        let dir = tempfile::tempdir().unwrap();
+        let native_session = dir.path().join("sessions/v2/sess-tail");
+        std::fs::create_dir_all(&native_session).unwrap();
+        let log = write_file(
+            &native_session,
+            "log.jsonl",
+            concat!(
+                r#"{"v":1,"seq":1,"ts":1000,"kind":"set","key":"usage","value":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":50,"cache_write_tokens":null,"reasoning_tokens":10}}"#,
+                "\n",
+                r#"{"v":1,"seq":2,"ts":1010,"kind":"item","turn":1,"type":"model_call","data":{"at_ms":1000,"outcome":"completed","provider":"anthropic","model":"claude-sonnet-4-6","input_tokens":100,"output_tokens":20}}"#,
+                "\n",
+                r#"{"v":1,"seq":3,"ts":2000,"kind":"set","key":"usage","value":{"input_tokens":250,"output_tokens":55,"cache_read_tokens":80,"cache_write_tokens":null,"reasoning_tokens":15}}"#,
+                "\n"
+            ),
+        );
+
+        let messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].provider_id, "anthropic");
+        assert_eq!(messages[0].model_id, "claude-sonnet-4-6");
+        assert_eq!(messages[0].tokens.input, 100);
+        assert_eq!(messages[0].tokens.output, 20);
+        assert_eq!(messages[0].tokens.cache_read, 50);
+        assert_eq!(messages[0].tokens.reasoning, 10);
+
+        assert_eq!(messages[1].provider_id, "unknown");
+        assert_eq!(messages[1].model_id, "fx-unknown");
+        assert_eq!(messages[1].tokens.input, 150);
+        assert_eq!(messages[1].tokens.output, 35);
+        assert_eq!(messages[1].tokens.cache_read, 30);
+        assert_eq!(messages[1].tokens.reasoning, 5);
+    }
+
+    #[test]
+    fn native_log_model_call_prices_through_custom_pricing() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_session = dir.path().join("sessions/v2/sess-price");
+        std::fs::create_dir_all(&native_session).unwrap();
+        let log = write_file(
+            &native_session,
+            "log.jsonl",
+            concat!(
+                r#"{"v":1,"seq":1,"ts":1000,"kind":"set","key":"usage","value":{"input_tokens":1000,"output_tokens":500,"cache_read_tokens":0,"cache_write_tokens":null,"reasoning_tokens":0}}"#,
+                "\n",
+                r#"{"v":1,"seq":2,"ts":1010,"kind":"item","turn":1,"type":"model_call","data":{"at_ms":1000,"outcome":"completed","provider":"custom-proxy","model":"example-model","input_tokens":1000,"output_tokens":500}}"#,
+                "\n"
+            ),
+        );
+
+        let mut messages = parse_fx_file(&log);
+        assert_eq!(messages.len(), 1);
+        let pricing = custom_pricing(
+            r#"{"models":{"example-model":{"input_cost_per_million_tokens":1,"output_cost_per_million_tokens":4,"cache_read_input_token_cost_per_million_tokens":0.1,"cache_creation_input_token_cost_per_million_tokens":1}}}"#,
+        );
+        crate::apply_pricing_if_available(&mut messages[0], Some(&pricing));
+        assert!((messages[0].cost - 0.003).abs() < 1e-9);
+        assert_eq!(messages[0].estimate_status, EstimateStatus::CurrentEstimate);
     }
 
     #[test]
