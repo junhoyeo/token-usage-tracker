@@ -7,13 +7,16 @@ import type {
   AgentUsageRow,
   CommunitySnapshot,
   Coverage,
+  DailyTokens,
   ExplorePeriod,
   HumanRow,
   ModelDetail,
   ModelRef,
   ModelUsageRow,
 } from "./types";
+import { getRollingYearRange } from "@/lib/reportingPeriods";
 import { modelLogoUrl } from "./modelMeta";
+import { enumerateDates } from "./window";
 
 const M = (key: string, name: string, lab: string | null, labSlug: string | null): ModelRef => ({
   key,
@@ -119,6 +122,12 @@ export function fixtureHumans(period: ExplorePeriod): HumanRow[] {
     topModels: [FIXTURE_MODELS[i % 4], FIXTURE_MODELS[(i + 2) % 5]],
     topAgents: [FIXTURE_AGENTS[i % 3], FIXTURE_AGENTS[(i + 1) % 4]],
   }));
+}
+
+export function fixtureDailyTokens(): DailyTokens {
+  const { start, end } = getRollingYearRange(new Date(`${fixtureCoverage("30d").end}T00:00:00.000Z`));
+  const tokens = enumerateDates(start, end).map((_, d) => (d % 17 === 0 ? 0 : Math.round(2e10 * (0.3 + d / 365) * (1 + 0.6 * Math.sin(d / 4)))));
+  return { start, end, tokens };
 }
 
 export function fixtureSnapshot(period: ExplorePeriod): CommunitySnapshot {

@@ -3,12 +3,14 @@
  * daily_breakdown.source_breakdown into flat facts; everything here is plain
  * arithmetic so it can be unit-tested without Postgres.
  */
+import { getRollingYearRange } from "@/lib/reportingPeriods";
 import { agentKey, agentRef, modelRef } from "./modelMeta";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import type {
   AgentRef,
   AgentUsageRow,
   Coverage,
+  DailyTokens,
   ExploreSort,
   HumanRow,
   ModelDetail,
@@ -299,6 +301,19 @@ export function buildPeriodRollup({ window, facts, users, catalog, humansLimit =
     });
 
   return { coverage, models: rankRows(modelRows, "users"), agents: rankRows(agentRows, "users"), humans };
+}
+
+/**
+ * One person's tokens per day over the same rolling year as their profile, so both pages count the
+ * same days. It ends on `today` (UTC), or on their newest day when that is ahead of UTC. Null
+ * without usage in the year.
+ */
+export function buildDailyTokens(rows: ReadonlyArray<{ date: string; tokens: number }>, today: string): DailyTokens | null {
+  const byDate = new Map(rows.map((row) => [row.date, row.tokens]));
+  const end = rows.reduce((latest, row) => (row.date > latest ? row.date : latest), today);
+  const { start } = getRollingYearRange(new Date(`${end}T00:00:00.000Z`));
+  const tokens = enumerateDates(start, end).map((date) => byDate.get(date) ?? 0);
+  return tokens.some((value) => value > 0) ? { start, end, tokens } : null;
 }
 
 /** One (user, client) cell of a single model's usage in the current window. */

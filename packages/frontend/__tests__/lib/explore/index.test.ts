@@ -43,6 +43,7 @@ describe("@/lib/explore without DATABASE_URL", () => {
     const pinned = await explore.getFeaturedHuman("dicklesworthstone", "30d");
     expect(pinned.human).toMatchObject({ username: "Dicklesworthstone", rank: 2 });
     expect(pinned.coverage.period).toBe("30d");
+    expect(pinned.daily?.tokens.length).toBeGreaterThanOrEqual(365);
 
     const fallback = await explore.getFeaturedHuman("no-such-account", "30d");
     expect(fallback.human).toMatchObject({ username: "P-0001", rank: 1 });

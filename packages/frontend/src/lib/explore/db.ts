@@ -21,6 +21,7 @@ import { db } from "@/lib/db";
 import { isHiddenCellSql, isHiddenClientSql, isHiddenModelSql, modelCellsSql } from "@/lib/hiddenUsage/sql";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import {
+  buildDailyTokens,
   buildModelCatalog,
   buildModelDetail,
   buildPeriodRollup,
@@ -31,7 +32,7 @@ import {
   type UsageFact,
   type UserTotals,
 } from "./rollup";
-import type { ExplorePeriod, ModelDetail } from "./types";
+import type { DailyTokens, ExplorePeriod, ModelDetail } from "./types";
 import { maxAnchorDate, queryStart, resolveWindow, toIsoDate, type ExploreWindow } from "./window";
 
 export { EXPLORE_REVALIDATE_SECONDS } from "./partitionedCache";
@@ -246,6 +247,17 @@ export async function computeUserTotals(window: ExploreWindow): Promise<UserTota
   }));
 }
 
+/** One person's daily totals. Reads only that person's rows, never the whole window. */
+export async function computeDailyTokens(username: string, now: Date = new Date()): Promise<DailyTokens | null> {
+  const rows = await db.execute<{ date: string; tokens: unknown }>(sql`
+    SELECT to_char(d.date, 'YYYY-MM-DD') AS date, SUM(d.tokens)::float8 AS tokens
+    FROM ${VISIBLE_DAYS}
+    WHERE lower(u.username) = ${username.toLowerCase()} AND u.leaderboard_hidden = false AND d.tokens > 0
+    GROUP BY 1
+  `);
+  return buildDailyTokens(rows.map((r) => ({ date: String(r.date), tokens: num(r.tokens) })), toIsoDate(now.getTime()));
+}
+
 interface PeriodData {
   rollup: PeriodRollup;
   mixes: ModelMixRollup;
@@ -420,6 +432,15 @@ export async function getPeriodRollup(period: ExplorePeriod): Promise<PeriodRoll
 /** Pricing uses the same facts as leaderboards; do not scan them a second time. */
 export async function getPeriodModelMixes(period: ExplorePeriod): Promise<ModelMixRollup> {
   return (await getPeriodData(period)).mixes;
+}
+
+export async function getDailyTokens(username: string): Promise<DailyTokens | null> {
+  const key = username.toLowerCase();
+  const generation = await getExploreCacheGeneration();
+  return shareColdLoad(`${generation}:daily:${key}`, (once) => partitionedCache(
+    () => once(() => computeDailyTokens(key)),
+    ["explore", CACHE_VERSION, generation, "daily", key],
+  ));
 }
 
 export async function getModelDetailCached(rawKey: string, period: ExplorePeriod): Promise<ModelDetail | null> {

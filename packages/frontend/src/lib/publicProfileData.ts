@@ -20,6 +20,7 @@ import { calculateIntensity } from "@/lib/utils";
 import {
   PROFILE_PERIODS,
   getProfileDateRange,
+  getRollingYearRange,
   profilePeriodSearch,
   type ProfilePeriod,
   type ReportDateRange,
@@ -41,11 +42,6 @@ function normalizeClientId(id: string): string {
 }
 
 export type PublicProfilePeriod = ProfilePeriod;
-
-interface ProfilePeriodDateRange {
-  start: string;
-  end: string;
-}
 
 function toUtcDateString(date: Date): string {
   return date.toISOString().slice(0, 10);
@@ -107,23 +103,6 @@ function getProfileRangeAnchor(
   const utcToday = getUtcToday(now);
   const latest = parseDateKey(latestDate);
   return latest && latest > utcToday ? latest : utcToday;
-}
-
-/** Rolling twelve-month window for the lifetime chart, ending on `end`. */
-function getRollingProfileDateRange(end: Date): ProfilePeriodDateRange {
-  const targetYear = end.getUTCFullYear() - 1;
-  const month = end.getUTCMonth();
-  const lastValidDay = new Date(
-    Date.UTC(targetYear, month + 1, 0),
-  ).getUTCDate();
-  const start = new Date(
-    Date.UTC(targetYear, month, Math.min(end.getUTCDate(), lastValidDay)),
-  );
-
-  return {
-    start: toUtcDateString(start),
-    end: toUtcDateString(end),
-  };
 }
 
 function serializeUpdatedAt(
@@ -378,7 +357,7 @@ async function getPublicProfileData(
     const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0));
     periodRange.end = toUtcDateString(new Date(Math.min(rangeAnchor.getTime(), monthEnd.getTime())));
   }
-  const chartRange = periodRange ?? getRollingProfileDateRange(rangeAnchor);
+  const chartRange = periodRange ?? getRollingYearRange(rangeAnchor);
   // Cross-user comparisons use one UTC window for every viewer. Personal
   // totals and charts retain their newest submitted local dates separately.
   // Fetching daily rows from the UTC start above covers both windows.

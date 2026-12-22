@@ -98,6 +98,13 @@ export interface HumanRow {
   topAgents: AgentRef[];
 }
 
+/** One person's tokens per day over the rolling year their profile charts, zero-filled. */
+export interface DailyTokens {
+  start: string;
+  end: string;
+  tokens: number[];
+}
+
 export interface Ranked<T> {
   rows: T[];
   coverage: Coverage;
