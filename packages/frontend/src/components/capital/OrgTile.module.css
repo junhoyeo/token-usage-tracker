@@ -1,0 +1,16 @@
+.tile {
+  display: inline-grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: var(--size);
+  height: var(--size);
+  overflow: hidden;
+  border-radius: calc(var(--size) * 0.23);
+  background: #141922;
+  color: var(--v2-text-muted);
+  font-size: calc(var(--size) * 0.4);
+  font-weight: 600;
+  line-height: 1;
+  outline: 1px solid var(--v2-rule);
+  outline-offset: -1px;
+}

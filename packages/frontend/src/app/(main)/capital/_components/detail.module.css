@@ -1,0 +1,440 @@
+/* Pages of one company, investor, round or deal. */
+.back {
+  display: inline-block;
+  margin-bottom: 40px;
+  color: var(--v2-text-muted);
+  font-size: 14px;
+  text-decoration: none;
+}
+
+.back:hover {
+  color: var(--v2-text);
+}
+
+/* ---------- head: who and how much, next to the mark drawn with the money ---------- */
+
+.head {
+  display: grid;
+  gap: 48px 72px;
+  align-items: center;
+}
+
+.head:has(> .mark) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.org {
+  display: inline-flex;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 20px;
+  color: var(--v2-text);
+  font-size: 16px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.head h1 {
+  margin: 0;
+  color: var(--v2-text);
+  font-size: 48px;
+  font-weight: 600;
+  font-variant-numeric: normal;
+  font-variation-settings: var(--v2-display-settings);
+  line-height: 1.1;
+  text-wrap: balance;
+}
+
+.summary {
+  max-width: 58ch;
+  margin: 16px 0 0;
+  color: var(--v2-text-muted);
+  font-size: 17px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.about {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 20px;
+  margin: 12px 0 0;
+  padding: 0;
+  color: var(--v2-text-subtle);
+  font-size: 14px;
+  line-height: 24px;
+  list-style: none;
+}
+
+.about a {
+  color: var(--v2-text-muted);
+  text-decoration: none;
+}
+
+.about a:hover {
+  color: var(--v2-text);
+}
+
+.mark {
+  --cell: calc(min(340px, 80vw) / var(--side));
+
+  display: grid;
+  gap: 20px;
+  justify-items: center;
+  min-width: 340px;
+  margin: 0;
+}
+
+@supports (width: round(down, 1px, 1px)) {
+  .mark {
+    --cell: round(down, min(340px, 80vw) / var(--side), 1px);
+  }
+}
+
+.mark figcaption {
+  color: var(--v2-text-subtle);
+  font-size: 13px;
+}
+
+/* ---------- facts ---------- */
+
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 28px 56px;
+  margin: 40px 0 0;
+}
+
+.stats dt {
+  color: var(--v2-text-muted);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.stats dd {
+  margin: 0;
+  color: var(--v2-text-subtle);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.stats dd:first-of-type {
+  margin: 4px 0;
+  color: var(--v2-text);
+  font-size: 34px;
+  font-weight: 600;
+  font-variant-numeric: normal;
+  font-variation-settings: var(--v2-display-settings);
+  line-height: 40px;
+}
+
+.stats a,
+.source {
+  color: var(--v2-text-muted);
+  text-decoration: underline;
+  text-decoration-color: var(--v2-rule-strong);
+  text-underline-offset: 3px;
+}
+
+.stats a:hover,
+.source:hover {
+  color: var(--v2-text);
+}
+
+.source {
+  white-space: nowrap;
+}
+
+/* ---------- sections ---------- */
+
+.section {
+  margin-top: 88px;
+}
+
+.section > h2 {
+  margin: 0 0 8px;
+  color: var(--v2-text);
+  font-size: 26px;
+  font-weight: 600;
+  font-variation-settings: var(--v2-display-settings);
+  line-height: 1.2;
+}
+
+.section > h2 + ul {
+  margin-top: 24px;
+}
+
+.section > p {
+  margin: 0 0 28px;
+  color: var(--v2-text-muted);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+/* ---------- who was in it ---------- */
+
+.parties {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  gap: 24px;
+  margin: 72px 0 0;
+}
+
+.parties dt {
+  color: var(--v2-text-muted);
+  font-size: 15px;
+  line-height: 28px;
+}
+
+.parties dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 28px;
+  margin: 0;
+}
+
+.parties a {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+  color: var(--v2-text);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 28px;
+  text-decoration: none;
+}
+
+.parties a:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--v2-rule-strong);
+  text-underline-offset: 4px;
+}
+
+/* ---------- lists ---------- */
+
+.deals,
+.evidence,
+.related {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.deals li,
+.evidence li,
+.related li {
+  background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2) 25% 75%, transparent);
+  background-repeat: no-repeat;
+  background-size: 100% 1px;
+}
+
+.deals {
+  margin: 0 -16px;
+}
+
+.deals li {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 76px;
+  padding: 12px 16px;
+}
+
+.deals a {
+  display: block;
+  color: var(--v2-text);
+  font-size: 16px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.deals small {
+  color: var(--v2-text-muted);
+  font-size: 13px;
+}
+
+.deals b {
+  color: var(--v2-text);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: normal;
+  font-variation-settings: var(--v2-display-settings);
+  white-space: nowrap;
+}
+
+.evidence li {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  gap: 16px 72px;
+  padding: 24px 0;
+  color: var(--v2-text-muted);
+  font-size: 15px;
+  line-height: 24px;
+}
+
+.evidence dl {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  margin: 0;
+}
+
+.evidence dl > div {
+  display: flex;
+  gap: 24px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.evidence dt {
+  color: var(--v2-text);
+}
+
+.evidence small {
+  display: block;
+  color: var(--v2-text-subtle);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.evidence dd {
+  margin: 0;
+  color: var(--v2-text);
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: normal;
+  font-variation-settings: var(--v2-display-settings);
+  white-space: nowrap;
+}
+
+.evidence blockquote {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: grid;
+  gap: 16px;
+  margin: 24px 0 0;
+  font-size: 15px;
+  line-height: 24px;
+}
+
+.facts > div {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 72ch);
+  gap: 4px 24px;
+}
+
+.facts dt {
+  color: var(--v2-text-muted);
+}
+
+.facts dd {
+  margin: 0;
+  color: var(--v2-text);
+}
+
+.related li {
+  padding: 16px 0;
+  color: var(--v2-text-muted);
+  font-size: 15px;
+  line-height: 24px;
+}
+
+.related a {
+  color: var(--v2-text);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* ---------- foot ---------- */
+
+.foot {
+  max-width: 84ch;
+  margin: 72px 0 0;
+  color: var(--v2-text-subtle);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.foot a {
+  color: var(--v2-text-muted);
+  text-decoration: underline;
+  text-decoration-color: var(--v2-rule-strong);
+  text-underline-offset: 3px;
+}
+
+.foot a:hover {
+  color: var(--v2-text);
+}
+
+/* The mark moves under the facts. */
+@media (max-width: 960px) {
+  .head:has(> .mark) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mark {
+    justify-items: start;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 720px) {
+  .back {
+    margin-bottom: 28px;
+  }
+
+  .head h1 {
+    font-size: clamp(30px, 9.4vw, 40px);
+  }
+
+  .summary {
+    font-size: 16px;
+  }
+
+  .stats {
+    gap: 24px 40px;
+  }
+
+  .stats dd:first-of-type {
+    font-size: 28px;
+    line-height: 34px;
+  }
+
+  .section {
+    margin-top: 64px;
+  }
+
+  .parties {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    margin-top: 48px;
+  }
+
+  .parties > div:not(:last-child) dd {
+    margin-bottom: 20px;
+  }
+
+  .deals {
+    margin: 0;
+  }
+
+  .deals li {
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: 4px 12px;
+    padding: 16px 0;
+  }
+
+  .deals b {
+    grid-column: 2;
+    font-size: 17px;
+  }
+
+  .evidence li,
+  .facts > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

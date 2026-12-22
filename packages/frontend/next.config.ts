@@ -30,7 +30,7 @@ const nextConfig: NextConfig = {
   },
 
   // Company pages moved under /capital; keep any shared /companies links working.
-  // Removed Capital pages (the 13F pages) send old links to the nearest page that still exists.
+  // Removed Capital pages send old links to the nearest page that still exists.
   redirects: async () => [
     { source: "/companies/:slug", destination: "/capital/companies/:slug", permanent: true },
     ...CAPITAL_REDIRECTS,

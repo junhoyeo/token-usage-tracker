@@ -8,7 +8,7 @@ import { ledger } from "@/lib/capital/ledger";
  */
 const LAB_TO_COMPANY: ReadonlyMap<string, string> = new Map(
   ledger
-    .getCompanies()
+    .getOrgs()
     .flatMap((company) => company.org.labSlugs.map((lab) => [lab, company.slug] as const))
 );
 

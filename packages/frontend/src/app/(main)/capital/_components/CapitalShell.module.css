@@ -1,0 +1,19 @@
+.shell {
+  overflow-x: clip;
+  background: linear-gradient(#000, #030a20 360px, #030a20 calc(100% - 640px), #000);
+  font-variant-numeric: tabular-nums;
+}
+
+.main {
+  flex: 1;
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 128px 32px 96px;
+}
+
+@media (max-width: 720px) {
+  .main {
+    padding: 104px 16px 72px;
+  }
+}

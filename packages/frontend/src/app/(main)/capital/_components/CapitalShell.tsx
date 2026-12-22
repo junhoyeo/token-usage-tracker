@@ -1,18 +1,14 @@
 import { Navigation } from "@/components/layout/Navigation";
 import { PublicFooter } from "@/components/layout/PublicFooter";
-import { SubNav, type CapitalSection } from "./SubNav";
-import styles from "./capital.module.css";
+import styles from "./CapitalShell.module.css";
 
-/** Page frame for the capital section. Server-rendered. `section` marks the active sub-navigation item. */
-export function CapitalShell({ children, section }: { children: React.ReactNode; section?: CapitalSection }) {
+/** Page frame for the capital section: the navy night of the home page. */
+export function CapitalShell({ children }: { children: React.ReactNode }) {
   return (
-    <div className="service-page-shell">
+    <div className={`service-page-shell ${styles.shell}`}>
       <Navigation />
-      <main className="service-main" id="main-content">
-        <div className={styles.page}>
-          <SubNav active={section} />
-          {children}
-        </div>
+      <main className={styles.main} id="main-content">
+        {children}
       </main>
       <PublicFooter />
     </div>

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { OrgMark } from "@/app/(main)/capital/_components/OrgMark";
+import { OrgTile } from "@/components/capital/OrgTile";
 import { ledger } from "@/lib/capital/ledger";
 
 const ORGS_DIR = path.join(process.cwd(), "public", "assets", "v2", "orgs");
@@ -32,13 +32,10 @@ describe("org avatars", () => {
   });
 
   it("renders the glyph, then the avatar, then the monogram", () => {
-    const imageSrc = (el: ReturnType<typeof OrgMark>) => (el.props.children as { props: { src: string } }).props.src;
-    const glyph = OrgMark({ org: { logo: "/assets/v2/models/openai.svg", avatar: "/assets/v2/orgs/x.webp", monogram: "O" } });
-    expect(imageSrc(glyph)).toBe("/assets/v2/models/openai.svg");
-    expect(glyph.props.className).not.toContain("markAvatar");
-    const avatar = OrgMark({ org: { logo: null, avatar: "/assets/v2/orgs/sequoia-capital.webp", monogram: "SC" } });
-    expect(imageSrc(avatar)).toBe("/assets/v2/orgs/sequoia-capital.webp");
-    expect(avatar.props.className).toContain("markAvatar");
-    expect(OrgMark({ org: { logo: null, avatar: null, monogram: "TM" } }).props.children).toBe("TM");
+    const tile = (org: { logo: string | null; avatar: string | null }) => OrgTile({ org: { ...org, monogram: "TM" }, size: 40 }).props.children;
+    const [logo, avatar] = ["/assets/v2/models/openai.svg", "/assets/v2/orgs/sequoia-capital.webp"];
+    expect(tile({ logo, avatar }).props).toMatchObject({ src: logo, width: 25 });
+    expect(tile({ logo: null, avatar }).props).toMatchObject({ src: avatar, width: 40 });
+    expect(tile({ logo: null, avatar: null })).toBe("TM");
   });
 });

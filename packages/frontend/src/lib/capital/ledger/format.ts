@@ -77,16 +77,15 @@ export function formatAmountWords(amount: AmountLike): string {
   return `${words ? `${words} ` : ""}${money({ ...amount, value: amount.value })}`;
 }
 
-export function formatQuantity(quantity: Pick<Quantity, "value" | "measure" | "basis">, withLabel = false): string {
-  const { unit, label } = QUANTITY_UNITS[quantity.measure];
+export function formatQuantity(quantity: Pick<Quantity, "value" | "measure" | "basis">): string {
+  const { unit } = QUANTITY_UNITS[quantity.measure];
   const number = quantity.value.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  return `${basisSymbol(quantity.basis)}${number} ${unit}${withLabel ? ` ${label}` : ""}`;
+  return `${basisSymbol(quantity.basis)}${number} ${unit}`;
 }
 
 export function formatQuantityWords(quantity: Pick<Quantity, "value" | "measure" | "basis">): string {
-  const { unit, label } = QUANTITY_UNITS[quantity.measure];
   const words = BASIS_TEXT[quantity.basis].words;
-  return `${words ? `${words} ` : ""}${quantity.value.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${unit} ${label}`.trim();
+  return `${words ? `${words} ` : ""}${formatQuantity({ ...quantity, basis: "exact" })}`;
 }
 
 const SHORT_DATE = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });

@@ -1,25 +1,42 @@
 /**
  * Capital URLs that no longer have a page, and where each one goes now. next.config.ts serves
- * them as permanent (308) redirects, so shared and indexed links do not end on a 404.
+ * them as redirects, so shared and indexed links do not end on a 404.
  *
- * Tokscale no longer publishes 13F holdings. These URLs showed them:
- * - /capital/portfolios and /capital/funds/**: older 13F URLs. They go to /capital/investors.
- * - /capital/investors/:slug/13f/**: 13F quarter pages and their Open Graph cards. They go to
- *   /capital/investors.
- * - /capital/investors/:slug for REMOVED_INVESTOR_SLUGS: the 13F manager profiles. They go to
- *   /capital/investors.
- * - /capital/companies/:slug for REMOVED_COMPANY_SLUGS: listed companies whose page showed only
- *   13F positions. They go to /capital/companies.
- *
- * A redirect runs before a page with the same path. So a slug in these lists must not come back
- * as a company or an investor in the ledger. The capital tests check this.
+ * A redirect runs before a page with the same path, so an organization that gets a page must leave
+ * these lists. The capital tests check this.
  */
-const INVESTORS = "/capital/investors";
-const COMPANIES = "/capital/companies";
+const CAPITAL = "/capital";
 
-export const REMOVED_INVESTOR_SLUGS = ["pershing-square", "thiel-macro"] as const;
+/** The lists of companies, investors, rounds, compute deals, spending and sectors are now one page. */
+const REMOVED_PAGES = [
+  "/capital/companies",
+  "/capital/investors",
+  "/capital/rounds",
+  "/capital/compute",
+  "/capital/spending",
+  "/capital/sectors/:slug",
+  // 13F holdings, which Tokscale no longer publishes.
+  "/capital/portfolios",
+  "/capital/funds/:path*",
+  "/capital/investors/:slug/13f/:path*",
+] as const;
 
-export const REMOVED_COMPANY_SLUGS = [
+/** Companies that also invest have one page, under companies. */
+const MERGED_INVESTOR_SLUGS = [
+  "alphabet",
+  "amazon",
+  "amd",
+  "asml",
+  "micron",
+  "microsoft",
+  "nvidia",
+  "samsung-electronics",
+] as const;
+
+/** They only had 13F holdings. */
+const REMOVED_INVESTOR_SLUGS = ["pershing-square", "thiel-macro"] as const;
+
+const REMOVED_COMPANY_SLUGS = [
   "american-electric-power",
   "apple",
   "brookfield",
@@ -42,16 +59,32 @@ export const REMOVED_COMPANY_SLUGS = [
   "vista-energy",
 ] as const;
 
+/** No round or deal in the ledger names them yet. They get a page once one does, so browsers must not keep the redirect. */
+const WAITING_PAGES = [
+  "/capital/companies/alibaba",
+  "/capital/companies/constellation-energy",
+  "/capital/companies/deepseek",
+  "/capital/companies/meta",
+  "/capital/companies/minimax",
+  "/capital/companies/moonshot-ai",
+  "/capital/companies/talen-energy",
+  "/capital/companies/x-energy",
+  "/capital/companies/zai",
+  "/capital/investors/ark-venture-fund",
+] as const;
+
 export interface CapitalRedirect {
   source: string;
   destination: string;
-  permanent: true;
+  permanent: boolean;
 }
 
+const redirect = (source: string, destination: string): CapitalRedirect => ({ source, destination, permanent: true });
+
 export const CAPITAL_REDIRECTS: readonly CapitalRedirect[] = [
-  { source: "/capital/portfolios", destination: INVESTORS, permanent: true },
-  { source: "/capital/funds/:path*", destination: INVESTORS, permanent: true },
-  { source: "/capital/investors/:slug/13f/:path*", destination: INVESTORS, permanent: true },
-  ...REMOVED_INVESTOR_SLUGS.map((slug) => ({ source: `${INVESTORS}/${slug}`, destination: INVESTORS, permanent: true as const })),
-  ...REMOVED_COMPANY_SLUGS.map((slug) => ({ source: `${COMPANIES}/${slug}`, destination: COMPANIES, permanent: true as const })),
+  ...REMOVED_PAGES.map((source) => redirect(source, CAPITAL)),
+  ...MERGED_INVESTOR_SLUGS.map((slug) => redirect(`/capital/investors/${slug}`, `/capital/companies/${slug}`)),
+  ...REMOVED_INVESTOR_SLUGS.map((slug) => redirect(`/capital/investors/${slug}`, CAPITAL)),
+  ...REMOVED_COMPANY_SLUGS.map((slug) => redirect(`/capital/companies/${slug}`, CAPITAL)),
+  ...WAITING_PAGES.map((source) => ({ source, destination: CAPITAL, permanent: false })),
 ];

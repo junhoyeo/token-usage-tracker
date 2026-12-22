@@ -7,7 +7,6 @@ import type {
   EventType,
   InvestorType,
   Measure,
-  OrgStatus,
   QuantityMeasure,
   Role,
 } from "./schema";
@@ -25,17 +24,6 @@ export const CATEGORY_LABELS: Record<Category, string> = {
   power: "Power",
 };
 
-export const CATEGORY_PLURALS: Record<Category, string> = {
-  "ai-lab": "AI labs",
-  "ai-app": "AI apps",
-  hyperscaler: "Hyperscalers",
-  cloud: "Clouds",
-  neocloud: "Neoclouds",
-  semiconductors: "Chips",
-  "data-centers": "Data centers",
-  power: "Power",
-};
-
 export const INVESTOR_TYPE_LABELS: Record<InvestorType, string> = {
   vc: "Venture capital",
   growth: "Growth",
@@ -43,14 +31,6 @@ export const INVESTOR_TYPE_LABELS: Record<InvestorType, string> = {
   corporate: "Corporate",
   "asset-manager": "Asset manager",
   "registered-fund": "Registered fund",
-};
-
-export const ORG_STATUS_LABELS: Record<OrgStatus, string> = {
-  private: "Private",
-  public: "Public",
-  subsidiary: "Subsidiary",
-  acquired: "Acquired",
-  closed: "Closed",
 };
 
 export const MEASURE_LABELS: Record<Measure, string> = {
