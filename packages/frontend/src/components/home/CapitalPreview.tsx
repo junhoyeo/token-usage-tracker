@@ -4,7 +4,7 @@ import Link from "next/link";
 import styled from "styled-components";
 import { displayType } from "@/components/ui/displayType";
 import type { HomeCapital, HomeOrg, HomeRound } from "@/lib/capital/ledger/home";
-import { LogoMosaic } from "./LogoMosaic";
+import { LogoMosaic } from "@/components/mosaic/LogoMosaic";
 import { Arrow, CenteredHead, Container, focusRing, Lead, Section, SectionTitle, TextLink, VisuallyHidden } from "./primitives";
 
 export function CapitalPreview({ data }: { data: HomeCapital | null }) {

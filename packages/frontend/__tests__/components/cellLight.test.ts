@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cellLight, cellSparkle } from "@/components/home/cellLight";
+import { cellLight, cellSparkle } from "@/components/mosaic/cellLight";
 
 const grid = Array.from({ length: 60 * 60 }, (_, i) => [i % 60, Math.floor(i / 60)] as const);
 const times = Array.from({ length: 60 }, (_, i) => i * 173);

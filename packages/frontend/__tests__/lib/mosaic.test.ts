@@ -50,12 +50,12 @@ describe("mosaics", () => {
     expect(unknown.shades).toEqual(markBar(null, 50, 3).shades);
   });
 
-  it("knows every mark image, and the shape of every model mark", () => {
+  it("knows the shape of every mark image", () => {
     const images = ["models", "orgs"].flatMap((folder) => {
       const directory = path.join(process.cwd(), "public/assets/v2", folder);
       return readdirSync(directory).filter((file) => /\.(svg|webp)$/.test(file)).map((file) => `/assets/v2/${folder}/${file}`);
     });
     expect(Object.keys(marks).sort()).toEqual(images.sort());
-    for (const [image, mark] of Object.entries(marks)) expect("shape" in mark, image).toBe(image.endsWith(".svg"));
+    for (const [image, mark] of Object.entries(marks)) expect(mark.shape, image).toBeTruthy();
   });
 });
