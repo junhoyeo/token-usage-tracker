@@ -1046,7 +1046,6 @@ const InsightsTitle = styled.h2`
   color: var(--service-text);
   font-size: 0.9375rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const InsightsDescription = styled.p`

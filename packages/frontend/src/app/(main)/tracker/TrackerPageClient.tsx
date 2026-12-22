@@ -19,6 +19,7 @@ import {
 } from "@/components/home/primitives";
 import { TwinkleArt } from "@/components/home/TwinkleArt";
 import { compactNumber, wholeNumber } from "@/components/home/format";
+import { displayType } from "@/components/ui/displayType";
 import { trackEvent } from "@/lib/analytics/events";
 import { AgentsGrid } from "./AgentsGrid";
 // import { EmbedShowcase } from "./EmbedShowcase"; // README embed section is hidden for now (see below).
@@ -574,9 +575,8 @@ const LedgerSide = styled.section<{ $never?: boolean }>`
   h3 {
     margin: 0 0 8px;
     color: var(--v2-text);
-    font-family: var(--v2-font-display);
-    font-size: 26px;
-    font-weight: 400;
+    font-size: 22px;
+    ${displayType}
     line-height: 1.2;
   }
 

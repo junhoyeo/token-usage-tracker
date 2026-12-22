@@ -9,7 +9,8 @@ const getHomeCapital = vi.fn();
 
 const font = () => ({ variable: "font", className: "font" });
 vi.mock("next/server", () => ({ connection }));
-vi.mock("next/font/google", () => ({ JetBrains_Mono: font, Figtree: font, Instrument_Serif: font }));
+vi.mock("next/font/google", () => ({ JetBrains_Mono: font }));
+vi.mock("next/font/local", () => ({ default: font }));
 vi.mock("nextjs-toploader", () => ({ default: () => null }));
 vi.mock("react-toastify", () => ({ ToastContainer: () => null }));
 vi.mock("@/components/analytics/WebAnalytics", () => ({ WebAnalytics: () => null }));

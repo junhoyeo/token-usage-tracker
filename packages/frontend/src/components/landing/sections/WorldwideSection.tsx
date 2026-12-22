@@ -283,7 +283,7 @@ const GlobeBlueHeader = styled.div`
 `;
 
 const GlobeHeaderText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 20px;
   line-height: 1em;
@@ -319,7 +319,7 @@ const GlobeLeftCol = styled.div`
 `;
 
 const GlobeLeftTitle = styled.h2`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 40px;
   line-height: 1.2em;
@@ -353,7 +353,7 @@ const LeaderboardBtn = styled(Link)`
 `;
 
 const LeaderboardBtnText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 23px;
   line-height: 1.2em;
@@ -392,7 +392,7 @@ const WidgetHeader = styled.div`
 `;
 
 const WidgetTitle = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 17px;
   color: #5c7ba4;
@@ -408,7 +408,7 @@ const TabSwitcher = styled.div`
 `;
 
 const Tab = styled.button<{ $active: boolean }>`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 600;
   font-size: 13px;
   padding: 5px 14px;
@@ -452,7 +452,7 @@ const RankBadge = styled.span`
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-size: 12px;
   font-weight: 700;
   color: #6b7a90;
@@ -511,7 +511,7 @@ const UserInfo = styled.div`
 `;
 
 const UserName = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 600;
   font-size: 14px;
   color: #ffffff;
@@ -521,7 +521,7 @@ const UserName = styled.span`
 `;
 
 const UserHandle = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 400;
   font-size: 12px;
   color: #6b7a90;
@@ -531,7 +531,7 @@ const UserHandle = styled.span`
 `;
 
 const UserValue = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 15px;
   color: #0073FF;

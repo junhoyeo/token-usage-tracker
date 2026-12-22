@@ -118,7 +118,6 @@ const StatValue = styled.span<{ $emphasis?: boolean }>`
   font-size: 22px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
   line-height: 1.25;
   white-space: nowrap;
 

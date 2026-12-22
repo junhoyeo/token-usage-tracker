@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import styled, { css } from "styled-components";
+import { displayType } from "@/components/ui/displayType";
 
 /** Shared v2 building blocks for the home and tracker pages. */
 
@@ -39,23 +40,19 @@ export { Eyebrow } from "@/components/ui/Eyebrow";
 export const DisplayTitle = styled.h1`
   margin: 0;
   color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: clamp(44px, 6.2vw, 84px);
-  font-weight: 400;
-  line-height: 1.02;
-  letter-spacing: -0.012em;
+  font-size: clamp(38px, 5.4vw, 72px);
+  line-height: 1.05;
   text-wrap: balance;
+  ${displayType}
 `;
 
 export const SectionTitle = styled.h2`
   margin: 0;
   color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: clamp(32px, 3.6vw, 38px);
-  font-weight: 400;
-  line-height: 1.08;
-  letter-spacing: -0.008em;
+  font-size: clamp(28px, 3.2vw, 36px);
+  line-height: 1.15;
   text-wrap: balance;
+  ${displayType}
 `;
 
 export const Lead = styled.p`

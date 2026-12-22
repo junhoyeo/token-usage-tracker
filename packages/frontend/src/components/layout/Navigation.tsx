@@ -111,7 +111,6 @@ const linkBase = css`
   border-radius: 6px;
   font-size: 14px;
   font-weight: 500;
-  letter-spacing: -0.005em;
   white-space: nowrap;
   text-decoration: none;
   transition: color 120ms ease, background-color 120ms ease;

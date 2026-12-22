@@ -3,7 +3,7 @@
 import { useSearchParams } from "next/navigation";
 import styled from "styled-components";
 import { SegmentedGroup } from "@/components/leaderboard/RankingUI";
-import { DISPLAY_FONT, TouchSegment } from "@/components/explore/ExploreUI";
+import { TouchSegment } from "@/components/explore/ExploreUI";
 import Link from "next/link";
 import {
   LEADERBOARD_VIEWS,
@@ -13,6 +13,7 @@ import {
   type LeaderboardView,
 } from "./views";
 import { Eyebrow } from "@/components/ui/Eyebrow";
+import { displayType } from "@/components/ui/displayType";
 import { trackEvent } from "@/lib/analytics/events";
 
 // Top-of-page segmented control that swaps between the Humans, Models, Agents
@@ -43,10 +44,8 @@ const HeadingGroup = styled.div`
 const Title = styled.h1`
   margin: 0;
   color: var(--service-text);
-  font-family: ${DISPLAY_FONT};
   font-size: 2rem;
-  font-weight: 500;
-  letter-spacing: -0.02em;
+  ${displayType}
   line-height: 1.15;
   text-wrap: balance;
 

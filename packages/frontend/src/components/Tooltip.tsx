@@ -60,7 +60,6 @@ const TotalValue = styled.span`
   color: var(--v2-numeric);
   font-size: 18px;
   font-weight: 600;
-  letter-spacing: -0.02em;
 `;
 
 const Value = styled.span`

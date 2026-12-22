@@ -299,7 +299,6 @@ const CardTitle = styled.h2`
   color: var(--service-text);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const CardLead = styled.p`

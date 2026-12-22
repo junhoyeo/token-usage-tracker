@@ -106,14 +106,13 @@ const Line = styled.span`
   }
 `;
 
-/* One line at 48px; narrow screens scale the size down so it never wraps (the line is ~9.6 em wide). */
+/* One line on wide screens, two balanced lines on phones. */
 const HeroTitle = styled(DisplayTitle)`
   font-size: 48px;
   line-height: 1.1;
-  white-space: nowrap;
 
-  @media (max-width: 520px) {
-    font-size: min(48px, calc((100vw - 32px) * 0.104));
+  @media (max-width: 720px) {
+    font-size: clamp(32px, 10.4vw, 44px);
   }
 `;
 

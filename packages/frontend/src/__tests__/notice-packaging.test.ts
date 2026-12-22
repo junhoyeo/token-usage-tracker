@@ -16,6 +16,7 @@ const expectedFiles = [
   "TRADEMARKS.md",
   "packages/frontend/LICENSE",
   "packages/frontend/LICENSING.md",
+  "packages/frontend/src/app/fonts/OFL.txt",
   "packages/frontend/src/content/LICENSE.md",
   "packages/frontend/src/content/third-party/models-dev/LICENSE",
   "packages/frontend/src/content/third-party/models-dev/README.md",

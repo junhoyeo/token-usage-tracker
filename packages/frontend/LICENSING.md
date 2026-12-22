@@ -9,6 +9,7 @@ The full text is in [`LICENSE`](./LICENSE).
 - All code in `packages/frontend`, including the submission API and the other server routes.
 - It does not cover the Tokscale CLI and core library in `crates/`. They stay under the [MIT License](../../LICENSE).
 - Data that Tokscale compiled in [`src/content`](./src/content) has its own license, CC BY 4.0. Third-party data there keeps the terms of its source. See [`src/content/LICENSE.md`](./src/content/LICENSE.md).
+- The Cal Sans font files in [`src/app/fonts`](./src/app/fonts) are under the [SIL Open Font License 1.1](./src/app/fonts/OFL.txt).
 - Separately developed programs, such as a model router, billing, or team features, are intended to keep their own licenses. Whether an integration forms a combined or derivative work depends on how it uses this app, not only its folder or deployment boundary. This document does not guarantee AGPL isolation for any integration; review its actual architecture and obligations.
 
 ## Earlier MIT releases
@@ -19,7 +20,7 @@ Until the commit that added this file, this directory was published under the MI
 
 Run `bun run build` from `packages/frontend` to build the app and package the notices. Distribute the whole `.next/standalone` directory, including its `notices/` directory. The root Dockerfile carries the same bundle at `/app/notices`.
 
-The bundle includes this scope document, the full frontend AGPL license, the data notice, the models.dev MIT notice and its retrieval provenance, the inherited root MIT notice, and the linked trademark and contributor documents. Their repository-relative layout keeps local links intact. Start with `notices/README.md` in the standalone output or `/app/notices/README.md` in the image.
+The bundle includes this scope document, the full frontend AGPL license, the data notice, the Cal Sans font license, the models.dev MIT notice and its retrieval provenance, the inherited root MIT notice, and the linked trademark and contributor documents. Their repository-relative layout keeps local links intact. Start with `notices/README.md` in the standalone output or `/app/notices/README.md` in the image.
 
 Running `next build` directly does not run the notice packager; use the package build command for a distributable standalone artifact. The notice bundle is not a source-code offer or a substitute for any source-distribution obligations. Keep dependency and asset notices with their respective files too.
 
