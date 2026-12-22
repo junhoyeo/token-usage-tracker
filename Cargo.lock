@@ -3461,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "tokscale-cli"
-version = "4.27.1"
+version = "4.27.2"
 dependencies = [
  "ab_glyph",
  "aes",
@@ -3516,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "tokscale-core"
-version = "4.27.1"
+version = "4.27.2"
 dependencies = [
  "bincode",
  "chrono",
