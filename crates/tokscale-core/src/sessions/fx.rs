@@ -5,19 +5,21 @@
 //! `session.json` (workspace root + authoritative timestamps) and the shared
 //! `~/.fx/sessions/index.json` (human-readable session title).
 //!
-//! fx 0.0.20+ also writes `sessions/v2/<sessionId>/log.jsonl`. Completed
-//! `model_call` items pair 1:1 with the preceding `set/usage` cumulative
-//! snapshot update so each request's token delta (including cache and
-//! reasoning tokens) is attributed to its recorded provider and model. Any
-//! unattributed remainder (for example logs without `model_call` frames or a
-//! trailing `set/usage` before a crash) falls back to `fx-unknown`.
+//! Newer versions write `sessions/v2/<sessionId>/log.jsonl` instead. Each reply
+//! raises the session's cumulative `set/usage` totals, and its `model_call`
+//! record repeats the input and output counts it added, which is how a call's
+//! provider and model get their tokens. Usage no call matches, such as a
+//! prompt-cache ping, stays under `fx-unknown`.
 //!
-//! fx aggregates per-request token usage into one snapshot per session, so this
-//! parser emits one `UnifiedMessage` per (session × model) entry — the same
-//! session-level shape as other aggregate integrations (Kilo, Goose, Mux).
-//! A session whose snapshot carries only the top-level aggregates (empty
-//! `models`) is attributed to a synthetic `fx-unknown` model instead of being
-//! dropped, so the session totals are never silently lost.
+//! The legacy snapshot aggregates a whole session, so it yields one
+//! `UnifiedMessage` per (session × model) entry — the same session-level shape
+//! as other aggregate integrations (Kilo, Goose, Mux). A session whose snapshot
+//! carries only the top-level aggregates (empty `models`) is attributed to a
+//! synthetic `fx-unknown` model instead of being dropped, so the session totals
+//! are never silently lost.
+//!
+//! Both formats count cached tokens inside the input total and reasoning inside
+//! the output total. See [`FxTokens`].
 //!
 //! The global `~/.fx/usage.jsonl` stream also exists (one `generation` record
 //! per request) but carries no session id or workspace, so it is intentionally
@@ -41,11 +43,11 @@
 
 use super::utils::{file_modified_timestamp_ms, read_file_or_none};
 use super::{
-    normalize_workspace_key, workspace_label_from_key, BillingIdentity, BillingIdentityOrigin,
-    CostSource, UnifiedMessage,
+    normalize_workspace_key, workspace_label_from_key, BillingIdentityOrigin, CostSource,
+    SharedStr, UnifiedMessage,
 };
 use crate::{provider_identity, TokenBreakdown};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -81,19 +83,8 @@ struct FxSnapshot {
     // from a recorded `0`; see [`reported_cost`].
     #[serde(default)]
     total_cost: Option<f64>,
-    // Token counters are nullable on the wire (`null` in fx native v2 logs and
-    // optional in snapshots), so `Option<i64>` avoids failing the whole frame
-    // or snapshot when a counter is explicitly `null`.
-    #[serde(default)]
-    input_tokens: Option<i64>,
-    #[serde(default)]
-    output_tokens: Option<i64>,
-    #[serde(default)]
-    cache_read_tokens: Option<i64>,
-    #[serde(default)]
-    cache_write_tokens: Option<i64>,
-    #[serde(default)]
-    reasoning_tokens: Option<i64>,
+    #[serde(flatten)]
+    tokens: FxTokens,
     #[serde(default)]
     request_count: Option<i64>,
     #[serde(default)]
@@ -108,21 +99,83 @@ struct FxModelUsage {
     /// from a recorded `0`; see [`reported_cost`].
     #[serde(default)]
     total_cost: Option<f64>,
-    // Nullable in the wire schema (`writeOptionalU64`), so these must be
-    // `Option`; an explicit JSON `null` would otherwise fail the whole file
-    // parse and drop the session.
-    #[serde(default)]
-    input_tokens: Option<i64>,
-    #[serde(default)]
-    output_tokens: Option<i64>,
-    #[serde(default)]
-    cache_read_tokens: Option<i64>,
-    #[serde(default)]
-    cache_write_tokens: Option<i64>,
-    #[serde(default)]
-    reasoning_tokens: Option<i64>,
+    #[serde(flatten)]
+    tokens: FxTokens,
     #[serde(default)]
     request_count: Option<i64>,
+}
+
+/// Token counts the way fx records them, in native logs and legacy snapshots
+/// alike: cached tokens are part of `input` and reasoning is part of `output`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+struct FxTokens {
+    #[serde(default, rename = "input_tokens", deserialize_with = "nullable_count")]
+    input: i64,
+    #[serde(default, rename = "output_tokens", deserialize_with = "nullable_count")]
+    output: i64,
+    #[serde(
+        default,
+        rename = "cache_read_tokens",
+        deserialize_with = "nullable_count"
+    )]
+    cache_read: i64,
+    #[serde(
+        default,
+        rename = "cache_write_tokens",
+        deserialize_with = "nullable_count"
+    )]
+    cache_write: i64,
+    #[serde(
+        default,
+        rename = "reasoning_tokens",
+        deserialize_with = "nullable_count"
+    )]
+    reasoning: i64,
+}
+
+/// fx writes a count the provider did not report as an explicit `null`, which
+/// must not fail the whole frame or snapshot.
+fn nullable_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(deserializer)?
+        .unwrap_or(0)
+        .max(0))
+}
+
+impl FxTokens {
+    /// What was added since `earlier`, or `None` if any counter went down.
+    fn since(self, earlier: Self) -> Option<Self> {
+        let added = Self {
+            input: self.input - earlier.input,
+            output: self.output - earlier.output,
+            cache_read: self.cache_read - earlier.cache_read,
+            cache_write: self.cache_write - earlier.cache_write,
+            reasoning: self.reasoning - earlier.reasoning,
+        };
+        let went_down = [
+            added.input,
+            added.output,
+            added.cache_read,
+            added.cache_write,
+            added.reasoning,
+        ]
+        .iter()
+        .any(|count| *count < 0);
+        (!went_down).then_some(added)
+    }
+
+    /// Tokscale's buckets, which count each token once.
+    fn breakdown(self) -> TokenBreakdown {
+        TokenBreakdown {
+            input: (self.input - self.cache_read)
+                .saturating_sub(self.cache_write)
+                .max(0),
+            output: (self.output - self.reasoning).max(0),
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            cache_write_1h: 0,
+            reasoning: self.reasoning,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -325,7 +378,7 @@ struct FxNativeFrame {
     #[serde(default, rename = "type")]
     item_type: Option<String>,
     #[serde(default)]
-    data: Option<serde_json::Value>,
+    data: Option<FxModelCall>,
 }
 
 #[derive(Deserialize)]
@@ -335,105 +388,56 @@ struct FxNativeState {
 }
 
 #[derive(Deserialize)]
-struct FxModelCallData {
-    #[serde(default)]
+struct FxModelCall {
     at_ms: Option<i64>,
-    #[serde(default)]
     elapsed_ms: Option<i64>,
-    #[serde(default)]
-    outcome: Option<String>,
-    #[serde(default)]
     provider: Option<String>,
-    #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
-    served_by: Option<String>,
-    #[serde(default)]
+    /// The model a custom connection's reply named, if not the requested one.
     served_model: Option<String>,
-    #[serde(default)]
+    /// The model the gateway resolved an alias to.
     routed_model: Option<String>,
-    #[serde(default)]
     input_tokens: Option<i64>,
-    #[serde(default)]
     output_tokens: Option<i64>,
 }
 
-struct FxNativeModelCall {
+impl FxModelCall {
+    /// Whether `usage` is what this call added to the session's totals. Both
+    /// lines hold the counts of the same reply.
+    fn added(&self, usage: &FxTokens) -> bool {
+        (self.input_tokens.is_some() || self.output_tokens.is_some())
+            && self.input_tokens.unwrap_or(0) == usage.input
+            && self.output_tokens.unwrap_or(0) == usage.output
+    }
+}
+
+struct FxAttributedCall {
     seq: u64,
     timestamp: i64,
     duration_ms: Option<i64>,
     provider: Option<String>,
-    served_by: Option<String>,
     raw_model: String,
-    tokens: TokenBreakdown,
+    tokens: FxTokens,
 }
 
 struct FxNativeLog {
-    snapshot: FxSnapshot,
     workspace: Option<String>,
     timestamp: i64,
     title: Option<String>,
-    calls: Vec<FxNativeModelCall>,
-    attributed_total: TokenBreakdown,
-}
-
-fn first_non_empty(candidates: &[Option<&str>]) -> Option<String> {
-    candidates
-        .iter()
-        .flatten()
-        .map(|value| value.trim())
-        .find(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-fn snapshot_tokens(snapshot: &FxSnapshot) -> TokenBreakdown {
-    TokenBreakdown {
-        input: snapshot.input_tokens.unwrap_or(0).max(0),
-        output: snapshot.output_tokens.unwrap_or(0).max(0),
-        cache_read: snapshot.cache_read_tokens.unwrap_or(0).max(0),
-        cache_write: snapshot.cache_write_tokens.unwrap_or(0).max(0),
-        cache_write_1h: 0,
-        reasoning: snapshot.reasoning_tokens.unwrap_or(0).max(0),
-    }
-}
-
-fn sub_tokens(cur: &TokenBreakdown, prev: &TokenBreakdown) -> Option<TokenBreakdown> {
-    if cur.input < prev.input
-        || cur.output < prev.output
-        || cur.cache_read < prev.cache_read
-        || cur.cache_write < prev.cache_write
-        || cur.reasoning < prev.reasoning
-    {
-        return None;
-    }
-    Some(TokenBreakdown {
-        input: cur.input - prev.input,
-        output: cur.output - prev.output,
-        cache_read: cur.cache_read - prev.cache_read,
-        cache_write: cur.cache_write - prev.cache_write,
-        cache_write_1h: 0,
-        reasoning: cur.reasoning - prev.reasoning,
-    })
-}
-
-fn add_tokens(acc: &mut TokenBreakdown, delta: &TokenBreakdown) {
-    acc.input = acc.input.saturating_add(delta.input);
-    acc.output = acc.output.saturating_add(delta.output);
-    acc.cache_read = acc.cache_read.saturating_add(delta.cache_read);
-    acc.cache_write = acc.cache_write.saturating_add(delta.cache_write);
-    acc.reasoning = acc.reasoning.saturating_add(delta.reasoning);
+    usage: FxTokens,
+    calls: Vec<FxAttributedCall>,
 }
 
 fn read_native_log(path: &Path) -> Option<FxNativeLog> {
-    let mut usage = None;
+    let mut total: Option<FxTokens> = None;
     let mut workspace = None;
     let mut title = None;
     let mut last_seq = 0;
     let mut timestamp = 0;
-    let mut prev_tokens = TokenBreakdown::default();
-    let mut pending_delta: Option<TokenBreakdown> = None;
+    // Usage no call has claimed yet, oldest first. fx saves usage as each reply
+    // settles and the call records of a step together afterwards.
+    let mut unclaimed: Vec<FxTokens> = Vec::new();
     let mut calls = Vec::new();
-    let mut attributed_total = TokenBreakdown::default();
     let mut reader = BufReader::new(File::open(path).ok()?);
     let mut line = Vec::new();
     loop {
@@ -460,238 +464,150 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
             continue;
         }
         last_seq = frame.seq;
-        match frame.kind.as_str() {
+        let next = match frame.kind.as_str() {
             "session_created" => {
                 workspace = frame.workspace;
+                None
             }
-            "snapshot" => {
-                if let Some(state) = frame.state {
-                    title = state.title;
-                    if let Some(snap) = state.usage {
-                        let cur = snapshot_tokens(&snap);
-                        if cur != prev_tokens {
-                            pending_delta = None;
-                            prev_tokens = cur;
-                        }
-                        usage = Some(snap);
-                        timestamp = frame.ts;
-                    }
-                }
-            }
+            "snapshot" => frame.state.and_then(|state| {
+                title = state.title;
+                state.usage
+            }),
             "set" if frame.key.as_deref() == Some("title") => {
                 title = frame
                     .value
                     .and_then(|value| value.as_str().map(str::to_owned));
+                None
             }
-            "set" if frame.key.as_deref() == Some("usage") => {
-                if let Some(next) = frame
-                    .value
-                    .and_then(|value| serde_json::from_value::<FxSnapshot>(value).ok())
-                {
-                    let cur = snapshot_tokens(&next);
-                    pending_delta = sub_tokens(&cur, &prev_tokens);
-                    prev_tokens = cur;
-                    usage = Some(next);
-                    timestamp = frame.ts;
-                }
-            }
+            "set" if frame.key.as_deref() == Some("usage") => frame
+                .value
+                .and_then(|value| serde_json::from_value::<FxSnapshot>(value).ok()),
             "item" if frame.item_type.as_deref() == Some("model_call") => {
-                let Some(data) = frame
-                    .data
-                    .and_then(|value| serde_json::from_value::<FxModelCallData>(value).ok())
-                else {
-                    continue;
-                };
-                if data.outcome.as_deref() != Some("completed") {
-                    continue;
-                }
-                let Some(delta) = pending_delta.take() else {
-                    continue;
-                };
-                if data.input_tokens != Some(delta.input)
-                    || data.output_tokens != Some(delta.output)
-                {
-                    continue;
-                }
-                let Some(raw_model) = first_non_empty(&[
-                    data.served_model.as_deref(),
-                    data.routed_model.as_deref(),
-                    data.model.as_deref(),
-                ]) else {
-                    continue;
-                };
-                if delta.total() == 0 {
-                    continue;
-                }
-                add_tokens(&mut attributed_total, &delta);
-                calls.push(FxNativeModelCall {
-                    seq: frame.seq,
-                    timestamp: data.at_ms.unwrap_or(frame.ts),
-                    duration_ms: data.elapsed_ms.filter(|&ms| ms > 0),
-                    provider: first_non_empty(&[data.provider.as_deref()]),
-                    served_by: first_non_empty(&[data.served_by.as_deref()]),
-                    raw_model,
-                    tokens: delta,
+                // Some calls add no usage, such as a compaction or a failed try,
+                // so one that matches nothing leaves the rest for later calls.
+                let claimed = frame.data.and_then(|call| {
+                    let index = unclaimed.iter().position(|usage| call.added(usage))?;
+                    // Both lists are in reply order, so older usage has no call.
+                    let tokens = unclaimed.drain(..=index).next_back()?;
+                    Some(FxAttributedCall {
+                        seq: frame.seq,
+                        timestamp: call.at_ms.unwrap_or(frame.ts),
+                        duration_ms: call.elapsed_ms.filter(|&ms| ms > 0),
+                        provider: call.provider,
+                        raw_model: call.served_model.or(call.routed_model).or(call.model)?,
+                        tokens,
+                    })
                 });
+                calls.extend(claimed);
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(next) = next {
+            let next = next.tokens;
+            unclaimed.extend(
+                next.since(total.unwrap_or_default())
+                    .filter(|added| *added != FxTokens::default()),
+            );
+            total = Some(next);
+            timestamp = frame.ts;
         }
     }
     Some(FxNativeLog {
-        snapshot: usage?,
         workspace,
         timestamp,
         title,
+        usage: total?,
         calls,
-        attributed_total,
     })
 }
 
-/// Parse a legacy usage snapshot or native log (a single fx session).
-/// For native `v2` logs, emits one `UnifiedMessage` per matched `model_call`
-/// delta (plus an `fx-unknown` remainder if unattributed cumulative tokens
-/// remain). For legacy snapshots, returns one `UnifiedMessage` per model with
-/// non-zero recorded usage, or one synthetic `fx-unknown` message from the
-/// top-level session aggregates when no per-model entry produced a message.
-pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
-    let session_dir = path.parent();
-    if is_native_log(path) {
-        let Some(native) = read_native_log(path) else {
-            return Vec::new();
-        };
-        let session_id = session_dir
-            .and_then(|d| d.file_name())
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .unwrap_or_default();
-        let workspace_key = native
-            .workspace
+fn session_dir_name(path: &Path) -> Option<String> {
+    path.parent()?.file_name()?.to_str().map(str::to_string)
+}
+
+/// One message per attributed call, plus one under [`UNKNOWN_MODEL`] for the
+/// session usage no call accounts for.
+fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
+    let session_id = session_dir_name(path).unwrap_or_default();
+    let workspace_key = log.workspace.as_deref().and_then(normalize_workspace_key);
+    let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
+    let title = log.title.filter(|value| !value.trim().is_empty());
+    let message = |key: String, timestamp, model_id: &str, provider_id: &str, tokens: FxTokens| {
+        let mut message = UnifiedMessage::new_with_dedup(
+            CLIENT_ID,
+            model_id,
+            provider_id,
+            &session_id,
+            timestamp,
+            tokens.breakdown(),
+            0.0,
+            Some(format!("fx:{session_id}:{key}")),
+        );
+        message.set_workspace(workspace_key.clone(), workspace_label.clone());
+        message.session_title = title.clone().map(SharedStr::from);
+        message
+    };
+
+    // Counters that dropped below the attributed calls prove some of those
+    // calls are no longer part of the total, so none of them can be trusted.
+    let unattributed = log
+        .calls
+        .iter()
+        .try_fold(log.usage, |left, call| left.since(call.tokens));
+    let (calls, unattributed) = match unattributed {
+        Some(left) => (log.calls, left),
+        None => (Vec::new(), log.usage),
+    };
+
+    let mut messages = Vec::with_capacity(calls.len() + 1);
+    for call in calls {
+        let (_, model_id) = split_model(&call.raw_model);
+        let provider_id = call
+            .provider
             .as_deref()
-            .and_then(normalize_workspace_key);
-        let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
-        let title = native.title.filter(|value| !value.trim().is_empty());
+            .and_then(provider_identity::canonical_provider)
+            .unwrap_or_else(|| "unknown".to_string());
+        let mut attributed = message(
+            format!("seq:{}", call.seq),
+            call.timestamp,
+            &model_id,
+            &provider_id,
+            call.tokens,
+        )
+        .with_billing(
+            call.provider.as_deref(),
+            BillingIdentityOrigin::ExplicitRecord,
+        )
+        .with_pricing_model(&call.raw_model);
+        attributed.duration_ms = call.duration_ms;
+        messages.push(attributed);
+    }
+    if unattributed != FxTokens::default() {
+        let mut rest = message(
+            UNKNOWN_MODEL.to_string(),
+            log.timestamp,
+            UNKNOWN_MODEL,
+            "unknown",
+            unattributed,
+        );
+        rest.message_count = 0;
+        messages.push(rest);
+    }
+    messages
+}
 
-        let final_tokens = snapshot_tokens(&native.snapshot);
-        let (calls, fallback_tokens) = match sub_tokens(&final_tokens, &native.attributed_total) {
-            Some(remainder) if !native.calls.is_empty() => (native.calls, remainder),
-            _ => (Vec::new(), final_tokens),
-        };
-
-        let mut messages = Vec::with_capacity(calls.len() + 1);
-        for call in calls {
-            let (model_prefix_provider, model_id) = split_model(&call.raw_model);
-            let pricing_model_id = (call.raw_model != model_id).then_some(call.raw_model);
-            let explicit_provider = call.provider.as_deref();
-            let provider_id = explicit_provider
-                .and_then(provider_identity::canonical_provider)
-                .or_else(|| {
-                    model_prefix_provider
-                        .as_deref()
-                        .and_then(provider_identity::canonical_provider)
-                })
-                .or_else(|| {
-                    call.served_by
-                        .as_deref()
-                        .and_then(provider_identity::canonical_provider)
-                })
-                .or_else(|| explicit_provider.map(str::to_string))
-                .or_else(|| {
-                    provider_identity::inferred_provider_from_model(&model_id).map(str::to_string)
-                })
-                .unwrap_or_else(|| "unknown".to_string());
-
-            messages.push(UnifiedMessage {
-                client: CLIENT_ID.into(),
-                model_id: model_id.as_str().into(),
-                provider_id: provider_id.as_str().into(),
-                session_id: session_id.as_str().into(),
-                workspace_key: workspace_key
-                    .as_deref()
-                    .map(crate::sessions::SharedStr::from),
-                workspace_label: workspace_label
-                    .as_deref()
-                    .map(crate::sessions::SharedStr::from),
-                timestamp: call.timestamp,
-                date: String::new().into(),
-                tokens: call.tokens,
-                cost: 0.0,
-                cost_source: CostSource::Unknown,
-                service_tier: None,
-                duration_ms: call.duration_ms,
-                message_count: 1,
-                agent: None,
-                dedup_key: Some(format!("fx:{session_id}:seq:{}", call.seq)),
-                session_title: title.as_deref().map(crate::sessions::SharedStr::from),
-                parent_session_id: None,
-                is_turn_start: false,
-                model_attribution_conflicted: false,
-                billing_identity: BillingIdentity::from_explicit(
-                    explicit_provider,
-                    BillingIdentityOrigin::ExplicitRecord,
-                ),
-                pricing_model_id: pricing_model_id.map(crate::sessions::SharedStr::from),
-                estimate_status: crate::sessions::EstimateStatus::Unpriced,
-                copilot_context: None,
-                claude_entry_uuid: Default::default(),
-                codex_response_id: None,
-                grok_snapshot_updated_at: None,
-                gemini_stats_aggregate: false,
-                cache_hit_rate_incomplete: false,
-                machine_label: None,
-            });
-        }
-
-        let request_count = native.snapshot.request_count.unwrap_or(0).max(0);
-        let (cost, cost_source) = reported_cost(native.snapshot.total_cost);
-        let fallback_needed = if messages.is_empty() {
-            fallback_tokens.total() > 0 || request_count > 0 || cost > 0.0
-        } else {
-            fallback_tokens.total() > 0
-        };
-        if fallback_needed {
-            let (fallback_cost, fallback_cost_source, fallback_requests) = if messages.is_empty() {
-                (cost, cost_source, request_count as i32)
-            } else {
-                (0.0, CostSource::Unknown, 0)
-            };
-            messages.push(UnifiedMessage {
-                client: CLIENT_ID.into(),
-                model_id: UNKNOWN_MODEL.into(),
-                provider_id: "unknown".into(),
-                session_id: session_id.as_str().into(),
-                workspace_key: workspace_key
-                    .as_deref()
-                    .map(crate::sessions::SharedStr::from),
-                workspace_label: workspace_label
-                    .as_deref()
-                    .map(crate::sessions::SharedStr::from),
-                timestamp: native.timestamp,
-                date: String::new().into(),
-                tokens: fallback_tokens,
-                cost: fallback_cost,
-                cost_source: fallback_cost_source,
-                service_tier: None,
-                duration_ms: None,
-                message_count: fallback_requests,
-                agent: None,
-                dedup_key: Some(format!("fx:{session_id}:{UNKNOWN_MODEL}")),
-                session_title: title.as_deref().map(crate::sessions::SharedStr::from),
-                parent_session_id: None,
-                is_turn_start: false,
-                model_attribution_conflicted: false,
-                billing_identity: BillingIdentity::Unknown,
-                pricing_model_id: None,
-                estimate_status: crate::sessions::EstimateStatus::Unpriced,
-                copilot_context: None,
-                claude_entry_uuid: Default::default(),
-                codex_response_id: None,
-                grok_snapshot_updated_at: None,
-                gemini_stats_aggregate: false,
-                cache_hit_rate_incomplete: false,
-                machine_label: None,
-            });
-        }
-        return messages;
+/// Parse a legacy usage snapshot or native log (a single fx session).
+///
+/// A native log yields [`native_messages`]. A legacy snapshot yields one
+/// message per model with non-zero recorded usage, or one synthetic
+/// `fx-unknown` message from the session aggregates when no per-model entry
+/// produced one.
+pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
+    if is_native_log(path) {
+        return read_native_log(path)
+            .map(|log| native_messages(path, log))
+            .unwrap_or_default();
     }
 
     let Some(file) = read_json::<FxUsageFile>(path) else {
@@ -705,33 +621,22 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
         .as_ref()
         .and_then(|m| m.updated_at_ms.or(m.created_at_ms))
         .unwrap_or_else(|| file_modified_timestamp_ms(path));
-    let recorded_id = file.session_id;
-    let workspace_root = meta.and_then(|m| m.workspace_root);
-    let title: Option<String> = None;
-    let session_id = recorded_id
+    let session_id = file
+        .session_id
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            session_dir
-                .and_then(|d| d.file_name())
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-        })
+        .or_else(|| session_dir_name(path))
         .unwrap_or_default();
 
-    let workspace_key = workspace_root.as_deref().and_then(normalize_workspace_key);
+    let workspace_key = meta
+        .and_then(|m| m.workspace_root)
+        .as_deref()
+        .and_then(normalize_workspace_key);
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
 
     let mut messages = Vec::new();
     for model_usage in snapshot.models.as_deref().unwrap_or(&[]) {
         let raw_model = model_usage.model.as_deref().unwrap_or(UNKNOWN_MODEL);
-        let tokens = TokenBreakdown {
-            input: model_usage.input_tokens.unwrap_or(0).max(0),
-            output: model_usage.output_tokens.unwrap_or(0).max(0),
-            cache_read: model_usage.cache_read_tokens.unwrap_or(0).max(0),
-            cache_write: model_usage.cache_write_tokens.unwrap_or(0).max(0),
-            cache_write_1h: 0,
-            reasoning: model_usage.reasoning_tokens.unwrap_or(0).max(0),
-        };
+        let tokens = model_usage.tokens.breakdown();
         if tokens.total() == 0 {
             continue;
         }
@@ -795,26 +700,14 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
     // session totals to a synthetic unknown model instead of dropping the
     // session's usage silently.
     if messages.is_empty() {
-        let tokens = TokenBreakdown {
-            input: snapshot.input_tokens.unwrap_or(0).max(0),
-            output: snapshot.output_tokens.unwrap_or(0).max(0),
-            cache_read: snapshot.cache_read_tokens.unwrap_or(0).max(0),
-            cache_write: snapshot.cache_write_tokens.unwrap_or(0).max(0),
-            cache_write_1h: 0,
-            reasoning: snapshot.reasoning_tokens.unwrap_or(0).max(0),
-        };
+        let tokens = snapshot.tokens.breakdown();
         let request_count = snapshot.request_count.unwrap_or(0).max(0);
         let (cost, cost_source) = reported_cost(snapshot.total_cost);
         if tokens.total() > 0 || request_count > 0 || cost > 0.0 {
             messages.push(UnifiedMessage {
                 client: CLIENT_ID.into(),
                 model_id: UNKNOWN_MODEL.into(),
-                provider_id: if is_native_log(path) {
-                    "unknown"
-                } else {
-                    "zai"
-                }
-                .into(),
+                provider_id: "zai".into(),
                 session_id: session_id.as_str().into(),
                 workspace_key: workspace_key
                     .as_deref()
@@ -832,7 +725,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 message_count: request_count as i32,
                 agent: None,
                 dedup_key: Some(format!("fx:{session_id}:{UNKNOWN_MODEL}")),
-                session_title: title.as_deref().map(crate::sessions::SharedStr::from),
+                session_title: None,
                 parent_session_id: None,
                 is_turn_start: false,
                 model_attribution_conflicted: false,
@@ -926,8 +819,8 @@ mod tests {
         assert_eq!(
             msg.tokens,
             TokenBreakdown {
-                input: 1539,
-                output: 441,
+                input: 463,
+                output: 438,
                 cache_read: 1069,
                 cache_write: 7,
                 cache_write_1h: 0,
@@ -997,8 +890,8 @@ mod tests {
         assert_eq!(
             msg.tokens,
             TokenBreakdown {
-                input: 2000,
-                output: 800,
+                input: 1490,
+                output: 680,
                 cache_read: 500,
                 cache_write: 10,
                 cache_write_1h: 0,
@@ -1570,7 +1463,7 @@ mod tests {
             set_only_messages[0].tokens,
             TokenBreakdown {
                 input: 8981,
-                output: 113,
+                output: 49,
                 cache_read: 0,
                 cache_write: 0,
                 cache_write_1h: 0,
@@ -1604,7 +1497,7 @@ mod tests {
         assert_eq!(
             msg.tokens,
             TokenBreakdown {
-                input: 20324,
+                input: 13156,
                 output: 203,
                 cache_read: 7168,
                 cache_write: 0,
@@ -1700,8 +1593,8 @@ mod tests {
         assert_eq!(
             first.tokens,
             TokenBreakdown {
-                input: 8981,
-                output: 113,
+                input: 6165,
+                output: 49,
                 cache_read: 2816,
                 cache_write: 0,
                 cache_write_1h: 0,
@@ -1730,8 +1623,8 @@ mod tests {
         assert_eq!(
             second.tokens,
             TokenBreakdown {
-                input: 11343,
-                output: 90,
+                input: 6966,
+                output: 13,
                 cache_read: 4352,
                 cache_write: 25,
                 cache_write_1h: 0,
@@ -1765,17 +1658,57 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].provider_id, "anthropic");
         assert_eq!(messages[0].model_id, "claude-sonnet-4-6");
-        assert_eq!(messages[0].tokens.input, 100);
-        assert_eq!(messages[0].tokens.output, 20);
+        assert_eq!(messages[0].tokens.input, 50);
+        assert_eq!(messages[0].tokens.output, 10);
         assert_eq!(messages[0].tokens.cache_read, 50);
         assert_eq!(messages[0].tokens.reasoning, 10);
 
         assert_eq!(messages[1].provider_id, "unknown");
         assert_eq!(messages[1].model_id, "fx-unknown");
-        assert_eq!(messages[1].tokens.input, 150);
-        assert_eq!(messages[1].tokens.output, 35);
+        assert_eq!(messages[1].tokens.input, 120);
+        assert_eq!(messages[1].tokens.output, 30);
         assert_eq!(messages[1].tokens.cache_read, 30);
         assert_eq!(messages[1].tokens.reasoning, 5);
+    }
+
+    fn native_usage(seq: u32, input: u32, output: u32) -> String {
+        format!(
+            r#"{{"v":1,"seq":{seq},"ts":{seq},"kind":"set","key":"usage","value":{{"input_tokens":{input},"output_tokens":{output},"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null}}}}"#
+        )
+    }
+
+    fn native_call(seq: u32, purpose: &str, outcome: &str, input: u32, output: u32) -> String {
+        format!(
+            r#"{{"v":1,"seq":{seq},"ts":{seq},"kind":"item","turn":1,"type":"model_call","data":{{"at_ms":{seq},"purpose":"{purpose}","outcome":"{outcome}","provider":"openai","model":"call-{seq}","input_tokens":{input},"output_tokens":{output}}}}}"#
+        )
+    }
+
+    /// `(model, input, output)` of every message a native log yields.
+    fn native_rows(frames: &[String]) -> Vec<(String, i64, i64)> {
+        let (_dir, session) = fixture();
+        let log = write_file(&session, "log.jsonl", &format!("{}\n", frames.join("\n")));
+        parse_fx_file(&log)
+            .iter()
+            .map(|m| (m.model_id.to_string(), m.tokens.input, m.tokens.output))
+            .collect()
+    }
+
+    #[test]
+    fn native_calls_pair_with_usage_saved_earlier_in_the_same_step() {
+        // fx saves usage as each reply settles, then the step's call records
+        // together. A compaction has a record but adds no usage, and a reply
+        // the user stopped is `cancelled` with its counts intact.
+        let rows = native_rows(&[
+            native_usage(1, 100, 10),
+            native_usage(2, 250, 30),
+            native_call(3, "compaction", "completed", 900, 80),
+            native_call(4, "turn", "completed", 100, 10),
+            native_call(5, "turn", "cancelled", 150, 20),
+        ]);
+        assert_eq!(
+            rows,
+            [("call-4".into(), 100, 10), ("call-5".into(), 150, 20)]
+        );
     }
 
     #[test]
@@ -1787,7 +1720,7 @@ mod tests {
             &native_session,
             "log.jsonl",
             concat!(
-                r#"{"v":1,"seq":1,"ts":1000,"kind":"set","key":"usage","value":{"input_tokens":1000,"output_tokens":500,"cache_read_tokens":0,"cache_write_tokens":null,"reasoning_tokens":0}}"#,
+                r#"{"v":1,"seq":1,"ts":1000,"kind":"set","key":"usage","value":{"input_tokens":1000,"output_tokens":500,"cache_read_tokens":400,"cache_write_tokens":null,"reasoning_tokens":200}}"#,
                 "\n",
                 r#"{"v":1,"seq":2,"ts":1010,"kind":"item","turn":1,"type":"model_call","data":{"at_ms":1000,"outcome":"completed","provider":"custom-proxy","model":"example-model","input_tokens":1000,"output_tokens":500}}"#,
                 "\n"
@@ -1800,7 +1733,8 @@ mod tests {
             r#"{"models":{"example-model":{"input_cost_per_million_tokens":1,"output_cost_per_million_tokens":4,"cache_read_input_token_cost_per_million_tokens":0.1,"cache_creation_input_token_cost_per_million_tokens":1}}}"#,
         );
         crate::apply_pricing_if_available(&mut messages[0], Some(&pricing));
-        assert!((messages[0].cost - 0.003).abs() < 1e-9);
+        // 600 uncached input at $1, 400 cached at $0.10, 500 output at $4.
+        assert!((messages[0].cost - 0.00264).abs() < 1e-9);
         assert_eq!(messages[0].estimate_status, EstimateStatus::CurrentEstimate);
     }
 

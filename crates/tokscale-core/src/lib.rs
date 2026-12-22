@@ -20079,8 +20079,8 @@ mod tests {
                 .map(|m| &m.client)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(fx[0].input, 1539);
-        assert_eq!(fx[0].output, 441);
+        assert_eq!(fx[0].input, 463);
+        assert_eq!(fx[0].output, 438);
         assert_eq!(fx[0].workspace_key.as_deref(), Some("/Users/alice/repo"));
         // fx records `request_count` as the row's message count, so the client
         // count is the summed count and not the row count.
@@ -20130,8 +20130,8 @@ mod tests {
         assert_eq!(parsed.messages.len(), 1);
         let message = &parsed.messages[0];
         assert_eq!(message.client, "fx");
-        assert_eq!(message.input, 11);
-        assert_eq!(message.output, 5);
+        assert_eq!(message.input, 4);
+        assert_eq!(message.output, 3);
     }
 
     #[test]
