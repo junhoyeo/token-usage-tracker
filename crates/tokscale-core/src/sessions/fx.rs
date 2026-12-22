@@ -9,7 +9,8 @@
 //! raises the session's cumulative `set/usage` totals, and its `model_call`
 //! record repeats the input and output counts it added, which is how a call's
 //! provider and model get their tokens. Usage no call matches, such as a
-//! prompt-cache ping, stays under `fx-unknown`.
+//! prompt-cache ping, stays under `fx-unknown`. A call that did not raise the
+//! totals, such as a compaction before fx saved those, is not counted.
 //!
 //! fx converts a legacy session without its usage, so a session with both files
 //! counts both: what it used before the conversion, and what it used since.
@@ -546,7 +547,15 @@ fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
 
     let mut messages = Vec::with_capacity(log.calls.len() + 1);
     for call in log.calls {
-        let (_, model_id) = split_model(&call.raw_model);
+        // The gateway names every model `maker/model`. On a custom connection the
+        // prefix can be a route instead, which is part of the model's name.
+        let model_id = if call.provider.as_deref() == Some("gateway") {
+            split_model(&call.raw_model).1
+        } else {
+            crate::strip_first_party_provider_prefix(&call.raw_model)
+                .unwrap_or(&call.raw_model)
+                .to_string()
+        };
         let provider_id = call
             .provider
             .as_deref()
@@ -1705,30 +1714,47 @@ mod tests {
         );
     }
 
+    /// The message of a native log with one call to `model` over `connection`.
+    fn single_call(connection: &str, model: &str) -> UnifiedMessage {
+        let (_dir, session) = fixture();
+        let call = native_call(2, "turn", "completed", 100, 10)
+            .replace(
+                r#""provider":"openai""#,
+                &format!(r#""provider":"{connection}""#),
+            )
+            .replace("call-2", model);
+        let log = write_file(
+            &session,
+            "log.jsonl",
+            &format!("{}\n{call}\n", native_usage(1, 100, 10)),
+        );
+        parse_fx_file(&log).remove(0)
+    }
+
     #[test]
     fn built_in_connections_resolve_to_the_provider_that_bills_them() {
-        for (label, provider) in [
+        for (connection, provider) in [
             ("gateway", "vercel"),
             ("codex", "openai"),
             ("grok", "xai"),
             ("google", "google"),
             ("my-proxy", "my_proxy"),
         ] {
-            let (_dir, session) = fixture();
-            let call = native_call(2, "turn", "completed", 100, 10).replace(
-                r#""provider":"openai""#,
-                &format!(r#""provider":"{label}""#),
-            );
-            let log = write_file(
-                &session,
-                "log.jsonl",
-                &format!("{}\n{call}\n", native_usage(1, 100, 10)),
-            );
-            let messages = parse_fx_file(&log);
-            assert_eq!(messages.len(), 1, "{label}");
-            assert_eq!(messages[0].provider_id, provider);
+            let message = single_call(connection, "example-model");
+            assert_eq!(message.provider_id, provider);
             // Custom pricing overrides match the label the log declares.
-            assert_eq!(messages[0].billing_identity.id(), Some(label));
+            assert_eq!(message.billing_identity.id(), Some(connection));
+        }
+    }
+
+    #[test]
+    fn a_model_prefix_goes_only_when_it_names_the_maker() {
+        for (connection, recorded, model_id) in [
+            ("gateway", "amazon/nova-pro", "nova-pro"),
+            ("office-router", "openai/gpt-4o", "gpt-4o"),
+            ("office-router", "azure/gpt-4o", "azure/gpt-4o"),
+        ] {
+            assert_eq!(single_call(connection, recorded).model_id, model_id);
         }
     }
 
