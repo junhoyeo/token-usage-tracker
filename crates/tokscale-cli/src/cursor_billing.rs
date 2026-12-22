@@ -25,7 +25,7 @@ use chrono::{DateTime, Duration as DateDuration, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tokscale_core::sessions::cursor::{
     parse_cursor_usage_event_identity, parse_cursor_usage_event_metered_cents,
@@ -205,6 +205,8 @@ struct BillingMeta {
     pending_backfill: Option<PendingBackfill>,
     /// Event timestamps whose disjoint correction windows still need a full walk.
     pending_corrections_ms: BTreeSet<i64>,
+    /// This round found no billing team to read. Not persisted.
+    no_billing_team: bool,
 }
 
 // Pending overlap and coverage alone do not replace a reportable legacy ledger.
@@ -307,6 +309,7 @@ pub(super) async fn sync_account(
         }
     };
 
+    meta.no_billing_team = billing.no_billing_team;
     if !pending_only && billing.events.events.is_empty() && billing.completed_windows.is_empty() {
         // A walk that answered for every window but served none is not the same
         // as a walk that returned nothing: the provider answered, the answer was
@@ -523,7 +526,13 @@ fn resolve_last_warning(
     walk_warning: Option<String>,
     meta: &BillingMeta,
 ) -> Option<String> {
-    let progress = meta.pending_backfill.as_ref().and_then(|pending| {
+    // The range stays pending without a billing team, but advising a rerun
+    // would send the user after rows that cannot arrive.
+    let backfill = meta
+        .pending_backfill
+        .as_ref()
+        .filter(|_| !meta.no_billing_team);
+    let progress = backfill.and_then(|pending| {
         let remaining = pending_backfill_remaining(pending, &meta.history);
         let since = DateTime::from_timestamp_millis(pending.from_ms)?.date_naive();
         (!remaining.is_empty()).then(|| {
@@ -553,6 +562,8 @@ struct FetchedBilling {
     pending_corrections_ms: BTreeSet<i64>,
     /// Set when a later window failed after earlier windows completed.
     walk_error: Option<String>,
+    /// The account has no billing team, so rerunning the backfill cannot help.
+    no_billing_team: bool,
 }
 
 fn billing_endpoint() -> String {
@@ -578,15 +589,6 @@ async fn fetch_billing(
         .get_mut(reqwest::header::COOKIE)
         .context("Invalid Cursor session cookie")?;
     cookie.set_sensitive(true);
-    // What the Cursor usage dashboard sends with these reads.
-    headers.insert(
-        "x-cursor-dashboard-surface",
-        reqwest::header::HeaderValue::from_static("v2"),
-    );
-    headers.insert(
-        reqwest::header::REFERER,
-        reqwest::header::HeaderValue::from_static("https://cursor.com/dashboard/usage"),
-    );
     let client = cursor_http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -616,9 +618,8 @@ async fn fetch_billing(
     let mut walk_error = None;
     let mut unserved = Vec::new();
     let mut account = None::<account::AccountContext>;
-    let mut team = TeamScope::Off;
-    let mut queue = VecDeque::from(windows);
-    while let Some((start, window_end)) = queue.pop_front() {
+    let mut only_missing_team = true;
+    for (start, window_end) in windows {
         let elapsed = started.elapsed();
         if elapsed >= budget {
             if completed_windows.is_empty() {
@@ -648,9 +649,8 @@ async fn fetch_billing(
             &mut window_billing,
             &mut remaining_bytes,
             &mut pages,
-            completed_windows.is_empty() && matches!(team, TeamScope::Off),
+            completed_windows.is_empty(),
             remaining,
-            team.id(),
         )
         .await
         .and_then(|outcome| {
@@ -667,40 +667,34 @@ async fn fetch_billing(
         });
         match walk {
             Ok(WindowWalk::Unavailable) => return Ok(None),
-            Ok(WindowWalk::NotServed(state)) if state == MISSING_TEAM && account.is_none() => {
-                let found = account::fetch(
-                    &client,
-                    &headers,
-                    &endpoint,
-                    budget.saturating_sub(started.elapsed()),
-                )
-                .await;
-                match found.sole_team() {
-                    Some(id) => {
-                        team = TeamScope::Trying(id);
-                        queue.push_front((start, window_end));
-                    }
-                    None => unserved.push(unserved_reason(start, window_end, &state)),
-                }
-                account = Some(found);
-                continue;
-            }
             Ok(WindowWalk::NotServed(state)) => {
-                if matches!(team, TeamScope::Trying(_)) {
-                    team = TeamScope::Rejected(format!("availability={state}"));
+                if state != MISSING_TEAM {
+                    only_missing_team = false;
+                } else if account.is_none() {
+                    account = Some(
+                        account::fetch(
+                            &client,
+                            &headers,
+                            &endpoint,
+                            budget.saturating_sub(started.elapsed()),
+                        )
+                        .await,
+                    );
                 }
                 // The window is not covered and its rows are discarded. This
                 // is a provider answer about the range, not about the account:
                 // other windows have been observed to page normally while one
                 // returns an envelope. Skip this window, leave it pending, and
                 // keep walking so one unserved range cannot block the rest.
-                unserved.push(unserved_reason(start, window_end, &state));
+                let reason = format!(
+                    "Cursor Billing V2 served no rows for {}..{} (availability={state})",
+                    start.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    window_end.to_rfc3339_opts(SecondsFormat::Millis, true),
+                );
+                unserved.push(reason);
                 continue;
             }
             Ok(WindowWalk::Complete) => {
-                if let TeamScope::Trying(id) = team {
-                    team = TeamScope::Confirmed(id);
-                }
                 billing.alternate_owner = window_billing
                     .alternate_owner
                     .or(billing.alternate_owner.take());
@@ -711,12 +705,6 @@ async fn fetch_billing(
                 });
             }
             Err(error) => {
-                // A refused team retry leaves the window where it was.
-                if matches!(team, TeamScope::Trying(_)) {
-                    team = TeamScope::Rejected(error.to_string());
-                    unserved.push(unserved_reason(start, window_end, MISSING_TEAM));
-                    continue;
-                }
                 if completed_windows.is_empty() {
                     return Err(error);
                 }
@@ -727,48 +715,25 @@ async fn fetch_billing(
     }
     // An unserved window is reported, not fatal: the other windows may have
     // completed, and the unserved ones stay pending for a later retry.
+    let mut no_billing_team = false;
     if walk_error.is_none() {
-        let note = account.map(|account| match &team {
-            TeamScope::Rejected(reason) => format!(
-                "{}; retried with the account's only team: {reason}",
-                account.describe()
-            ),
-            TeamScope::Off | TeamScope::Trying(_) | TeamScope::Confirmed(_) => account.describe(),
+        let no_team_warning = account
+            .as_ref()
+            .filter(|_| only_missing_team && completed_windows.is_empty())
+            .and_then(account::AccountContext::no_billing_team_warning);
+        no_billing_team = no_team_warning.is_some();
+        walk_error = no_team_warning.or_else(|| {
+            let facts = account.as_ref().map(account::AccountContext::describe);
+            summarize_unserved(&unserved, facts.as_deref())
         });
-        walk_error = summarize_unserved(&unserved, note.as_deref());
     }
     Ok(Some(FetchedBilling {
         events: billing,
         completed_windows,
         pending_corrections_ms,
         walk_error,
+        no_billing_team,
     }))
-}
-
-/// Whether window requests carry a `teamId`. Only an account that belongs to
-/// exactly one team is retried with it, so no team is ever guessed.
-enum TeamScope {
-    Off,
-    Trying(u64),
-    Confirmed(u64),
-    Rejected(String),
-}
-
-impl TeamScope {
-    fn id(&self) -> Option<u64> {
-        match self {
-            Self::Trying(id) | Self::Confirmed(id) => Some(*id),
-            Self::Off | Self::Rejected(_) => None,
-        }
-    }
-}
-
-fn unserved_reason(start: DateTime<Utc>, end: DateTime<Utc>, state: &str) -> String {
-    format!(
-        "Cursor Billing V2 served no rows for {}..{} (availability={state})",
-        start.to_rfc3339_opts(SecondsFormat::Millis, true),
-        end.to_rfc3339_opts(SecondsFormat::Millis, true),
-    )
 }
 
 /// One warning line for every window Cursor answered with an envelope. The
@@ -852,7 +817,6 @@ async fn fetch_billing_window(
     pages: &mut usize,
     first_overall_window: bool,
     page_budget: Duration,
-    team_id: Option<u64>,
 ) -> Result<WindowWalk> {
     let start_text = start.to_rfc3339_opts(SecondsFormat::Millis, true);
     let end_text = window_end.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -878,9 +842,6 @@ async fn fetch_billing_window(
             ("pageSize", "100"),
         ];
         let mut request = client.get(endpoint).headers(headers.clone()).query(&params);
-        if let Some(team_id) = team_id {
-            request = request.query(&[("teamId", team_id)]);
-        }
         if let Some(cursor) = cursor.as_deref() {
             request = request.query(&[("cursor", cursor)]);
         }
@@ -1530,6 +1491,7 @@ fn read_billing_meta(existing: Option<&str>) -> BillingMeta {
             .filter_map(Value::as_i64)
             .filter(|&ms| ms > 0 && DateTime::from_timestamp_millis(ms).is_some())
             .collect(),
+        no_billing_team: false,
     }
 }
 
@@ -2290,76 +2252,72 @@ mod tests {
         value.to_string().into_bytes()
     }
 
+    const NO_TEAM_REASON: &str = "Cursor Billing V2 rows are missing because this account has no billing team for Billing V2 to read";
+
     #[test]
-    fn missing_team_on_an_account_without_teams_reports_the_account_facts() -> Result<()> {
-        let (fetched, requests) = walk_two_windows(vec![
+    fn account_without_a_billing_team_is_told_why_rows_are_missing() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let (_url, requests, _guard) = serve_billing_pages(vec![
             (200, missing_team()),
-            (200, json_body(json!({"planInfo": {"planName": "Pro"}}))),
+            (200, json_body(json!({"planInfo": {"planName": "Ultra"}}))),
             (200, json_body(json!({}))),
             (200, missing_team()),
-        ])?;
+        ]);
+        LEGACY_JSON_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(
+                json!({
+                    "usageEventsDisplay": [legacy_row("legacy-1", AT - 10_000, "default", 11)],
+                    "totalUsageEventsCount": 1
+                })
+                .to_string(),
+            );
+        });
+        let cached = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: None,
+                billing_since: Some(end - DateDuration::days(14)),
+            },
+            Some(Duration::from_secs(10)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
 
-        assert!(fetched.events.events.is_empty());
-        assert!(fetched.completed_windows.is_empty());
-        let warning = fetched.walk_error.context("the windows must warn")?;
-        assert!(
-            warning.contains("unified billing no, plan Pro, billing teams 0"),
-            "{warning}"
+        assert_eq!(
+            sync_warning_from_cache(&cached),
+            Some(format!(
+                "{NO_TEAM_REASON} (unified billing no, plan Ultra, billing teams 0); kept legacy usage"
+            ))
         );
-        assert!(warning.contains("legacy usage endpoint"), "{warning}");
+        assert_eq!(cached_usage_events(Some(&cached)).len(), 1);
+        assert!(read_billing_meta(Some(&cached)).pending_backfill.is_some());
+        let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
-        assert!(requests[0].contains("x-cursor-dashboard-surface: v2"));
         assert!(requests[1].starts_with("POST /api/dashboard/get-plan-info "));
         assert!(requests[2].starts_with("POST /api/dashboard/teams "));
-        assert!(requests.iter().all(|request| !request.contains("teamId=")));
         Ok(())
     }
 
     #[test]
-    fn missing_team_is_retried_with_the_only_team_and_returns_rows() -> Result<()> {
-        let newer = event("newer", "session", AT - 1_000, 5);
-        let older = event("older", "session", AT - 10 * 86_400_000, 6);
-        let (fetched, requests) = walk_two_windows(vec![
+    fn missing_team_on_an_account_with_a_team_does_not_claim_there_is_none() -> Result<()> {
+        let (fetched, _requests) = walk_two_windows(vec![
             (200, missing_team()),
             (200, json_body(json!({"isMerged": true, "planInfo": {}}))),
             (200, json_body(json!({"teams": [{"id": 4242}]}))),
-            (200, billing_page(vec![older], false, None)),
-            (200, billing_page(vec![newer], false, None)),
+            (200, missing_team()),
         ])?;
 
-        assert_eq!(fetched.events.events.len(), 2);
-        assert_eq!(fetched.completed_windows.len(), 2);
-        assert_eq!(fetched.walk_error, None);
-        assert!(!requests[0].contains("teamId="));
-        assert!(requests[3].contains("teamId=4242"), "{}", requests[3]);
-        assert!(requests[4].contains("teamId=4242"), "{}", requests[4]);
-        Ok(())
-    }
-
-    #[test]
-    fn a_refused_team_retry_keeps_walking_without_the_team() -> Result<()> {
-        for status in [400, 401] {
-            let (fetched, requests) = walk_two_windows(vec![
-                (200, missing_team()),
-                (200, json_body(json!({"isMerged": true, "planInfo": {}}))),
-                (200, json_body(json!({"teams": [{"id": 4242}]}))),
-                (status, json_body(json!({}))),
-                (200, missing_team()),
-            ])?;
-
-            assert!(fetched.completed_windows.is_empty());
-            let warning = fetched.walk_error.context("the windows must warn")?;
-            assert!(warning.contains("did not serve 2 window(s)"), "{warning}");
-            assert!(
-                warning.contains(&format!(
-                    "retried with the account's only team: Cursor Billing V2 returned HTTP {status}"
-                )),
-                "{warning}"
-            );
-            assert!(!warning.contains("4242"), "{warning}");
-            assert!(requests[3].contains("teamId=4242"), "{}", requests[3]);
-            assert!(!requests[4].contains("teamId="), "{}", requests[4]);
-        }
+        assert!(!fetched.no_billing_team);
+        let warning = fetched.walk_error.context("the windows must warn")?;
+        assert!(
+            warning.contains("unified billing yes, plan unknown, billing teams 1"),
+            "{warning}"
+        );
+        assert!(!warning.contains(NO_TEAM_REASON), "{warning}");
+        assert!(!warning.contains("4242"), "{warning}");
         Ok(())
     }
 
@@ -2372,12 +2330,29 @@ mod tests {
             (200, missing_team()),
         ])?;
 
+        assert!(!fetched.no_billing_team);
         let warning = fetched.walk_error.context("the windows must warn")?;
         assert!(
             warning.contains("unified billing unknown, plan unknown, billing teams unknown"),
             "{warning}"
         );
-        assert!(!warning.contains("legacy usage endpoint"), "{warning}");
+        assert!(!warning.contains(NO_TEAM_REASON), "{warning}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_different_unserved_state_is_not_blamed_on_the_missing_team() -> Result<()> {
+        let (fetched, _requests) = walk_two_windows(vec![
+            (200, missing_team()),
+            (200, json_body(json!({"planInfo": {}}))),
+            (200, json_body(json!({}))),
+            (200, json_body(json!({"availability": "disabled"}))),
+        ])?;
+
+        assert!(!fetched.no_billing_team);
+        let warning = fetched.walk_error.context("the windows must warn")?;
+        assert!(warning.contains("availability=disabled"), "{warning}");
+        assert!(!warning.contains(NO_TEAM_REASON), "{warning}");
         Ok(())
     }
 
@@ -2526,10 +2501,7 @@ mod tests {
             "an all-unserved walk must keep its retry target: {meta:?}"
         );
         let warning = sync_warning_from_cache(&cached).expect("the diagnostic must survive");
-        assert!(
-            warning.contains("availability=missing_team_id"),
-            "{warning}"
-        );
+        assert!(warning.starts_with(NO_TEAM_REASON), "{warning}");
         Ok(())
     }
 
@@ -2583,10 +2555,7 @@ mod tests {
             "the established ledger must survive an all-unserved walk"
         );
         let warning = sync_warning_from_cache(&cached).expect("the diagnostic must survive");
-        assert!(
-            warning.contains("availability=missing_team_id"),
-            "{warning}"
-        );
+        assert!(warning.starts_with(NO_TEAM_REASON), "{warning}");
         Ok(())
     }
 

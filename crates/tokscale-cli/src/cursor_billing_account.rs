@@ -1,10 +1,9 @@
 //! Account facts behind a `missing_team_id` answer from Billing V2.
 //!
 //! Cursor answers `query-billing-items` with only
-//! `{"availability":"missing_team_id"}` when it has no billing team for the
-//! account. These two dashboard reads say whether the account is on unified
-//! billing and which teams it belongs to, so the walk can retry with the only
-//! team or report why there is nothing to read.
+//! `{"availability":"missing_team_id"}` when it has no billing team to read.
+//! These two dashboard reads say whether the account really has none, so the
+//! warning can give that as the reason the rows are missing.
 
 use super::super::{read_cursor_response_bytes_with_cap, CURSOR_HTTP_TIMEOUT};
 use reqwest::header::HeaderMap;
@@ -18,20 +17,25 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(super) struct AccountContext {
     unified: Option<bool>,
     plan: Option<String>,
-    /// One entry per team; `None` for a team without a readable id.
-    teams: Option<Vec<Option<u64>>>,
+    teams: Option<usize>,
 }
 
 impl AccountContext {
-    pub(super) fn sole_team(&self) -> Option<u64> {
-        match self.teams.as_deref() {
-            Some([id]) => *id,
-            _ => None,
-        }
+    pub(super) fn no_billing_team_warning(&self) -> Option<String> {
+        (self.teams == Some(0)).then(|| {
+            format!(
+                "Cursor Billing V2 rows are missing because this account has no billing team for Billing V2 to read ({})",
+                self.facts()
+            )
+        })
+    }
+
+    pub(super) fn describe(&self) -> String {
+        format!("account check: {}", self.facts())
     }
 
     /// Never includes a team id or anything else that identifies the account.
-    pub(super) fn describe(&self) -> String {
+    fn facts(&self) -> String {
         let unified = match self.unified {
             Some(true) => "yes",
             Some(false) => "no",
@@ -40,17 +44,8 @@ impl AccountContext {
         let plan = self.plan.as_deref().unwrap_or("unknown");
         let teams = self
             .teams
-            .as_ref()
-            .map_or_else(|| "unknown".to_owned(), |teams| teams.len().to_string());
-        let facts =
-            format!("account check: unified billing {unified}, plan {plan}, billing teams {teams}");
-        if self.unified == Some(false) && self.teams.as_ref().is_some_and(Vec::is_empty) {
-            format!(
-                "{facts}; Billing V2 has no billing team to read for this account, and an account that is not on unified billing gets its usage from the legacy usage endpoint"
-            )
-        } else {
-            facts
-        }
+            .map_or_else(|| "unknown".to_owned(), |teams| teams.to_string());
+        format!("unified billing {unified}, plan {plan}, billing teams {teams}")
     }
 }
 
@@ -86,7 +81,7 @@ pub(super) async fn fetch(
     AccountContext {
         unified,
         plan,
-        teams: teams.as_ref().and_then(parse_teams),
+        teams: teams.as_ref().and_then(count_teams),
     }
 }
 
@@ -114,18 +109,13 @@ fn is_plan_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '+' | '_' | '-'))
 }
 
-fn parse_teams(value: &Value) -> Option<Vec<Option<u64>>> {
+fn count_teams(value: &Value) -> Option<usize> {
     let map = value.as_object()?;
     match map.get("teams") {
-        Some(teams) => Some(teams.as_array()?.iter().map(parse_team_id).collect()),
+        Some(teams) => Some(teams.as_array()?.len()),
         // Proto JSON also omits an empty list.
-        None => map.is_empty().then(Vec::new),
+        None => map.is_empty().then_some(0),
     }
-}
-
-fn parse_team_id(team: &Value) -> Option<u64> {
-    let id = team.get("id")?;
-    id.as_u64().or_else(|| id.as_str()?.parse().ok())
 }
 
 #[cfg(test)]
@@ -150,22 +140,14 @@ mod tests {
     }
 
     #[test]
-    fn teams_are_counted_and_only_a_sole_team_is_retried() {
-        let context = |teams: Value| AccountContext {
-            teams: parse_teams(&teams),
-            ..AccountContext::default()
-        };
-        assert_eq!(context(json!({})).teams, Some(Vec::new()));
-        assert_eq!(context(json!({"teams": []})).teams, Some(Vec::new()));
-        assert_eq!(context(json!({"error": "nope"})).teams, None);
-        assert_eq!(context(json!({"teams": [{"id": 7}]})).sole_team(), Some(7));
+    fn only_a_readable_empty_team_list_counts_as_no_teams() {
+        assert_eq!(count_teams(&json!({})), Some(0));
+        assert_eq!(count_teams(&json!({"teams": []})), Some(0));
         assert_eq!(
-            context(json!({"teams": [{"id": "8"}]})).sole_team(),
-            Some(8)
+            count_teams(&json!({"teams": [{"id": 7}, {"id": 8}]})),
+            Some(2)
         );
-        assert_eq!(
-            context(json!({"teams": [{"id": 7}, {"id": 8}]})).sole_team(),
-            None
-        );
+        assert_eq!(count_teams(&json!({"error": "nope"})), None);
+        assert_eq!(count_teams(&json!({"teams": "nope"})), None);
     }
 }
