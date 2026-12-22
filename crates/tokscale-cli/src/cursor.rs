@@ -1,4 +1,3 @@
-#[cfg(target_os = "macos")]
 mod desktop;
 
 use anyhow::{Context, Result};
@@ -792,8 +791,7 @@ pub fn read_access_token_from_state_vscdb(db_path: &Path) -> Result<String> {
     if token.trim().is_empty() {
         anyhow::bail!("cursorAuth/accessToken is empty");
     }
-    #[cfg(target_os = "macos")]
-    let token = desktop::decode(token)?;
+    let token = desktop::decode(token, db_path)?;
     Ok(token)
 }
 
@@ -2941,6 +2939,11 @@ pub fn run_cursor_login(name: Option<String>) -> Result<()> {
                 "{}",
                 format!("  Local desktop login unavailable: {local_err}").bright_black()
             );
+            println!(
+                "{}",
+                "  Paste the WorkosCursorSessionToken cookie from cursor.com instead."
+                    .bright_black()
+            );
             print!("  Enter Cursor WorkosCursorSessionToken value: ");
             std::io::stdout().flush()?;
             let pasted = rpassword::read_password().context("Failed to read session token")?;
@@ -3534,6 +3537,42 @@ mod tests {
 
         let read = read_access_token_from_state_vscdb(&db_path)?;
         assert_eq!(read, access);
+        Ok(())
+    }
+
+    /// An encrypted envelope that cannot be unwrapped must fail the read with a
+    /// message naming the mechanism, never echo the envelope or its plaintext,
+    /// so `cursor login` can fall back to the cookie prompt with a clear reason.
+    #[test]
+    fn test_read_access_token_reports_unreadable_envelope_without_leaking() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("state.vscdb");
+        let envelope = "cursor-safe-storage:v1:djEwZml4dHVyZS1lbnZlbG9wZQ==";
+
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["cursorAuth/accessToken", envelope],
+            )?;
+        }
+
+        let error = read_access_token_from_state_vscdb(&db_path)
+            .expect_err("an unwrappable envelope must not read as a token");
+        let rendered = format!("{error:#}");
+        assert!(!rendered.contains("djEw"), "{rendered}");
+        assert!(!rendered.contains("fixture-envelope"), "{rendered}");
+        assert!(
+            rendered.contains("Safe Storage")
+                || rendered.contains("SafeStorage")
+                || rendered.contains("DPAPI")
+                || rendered.contains("not supported on this platform"),
+            "{rendered}"
+        );
         Ok(())
     }
 
