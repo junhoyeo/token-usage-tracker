@@ -3616,12 +3616,19 @@ mod tests {
         let working = format!("user_SAVED%3A%3A{working_access}");
         upsert_credentials_in_home(home.path(), &working, None)?;
 
-        // `ensure_credentials_from_local_cursor` reads through `home_dir`, so
-        // point HOME at the fixture for the duration of the call.
-        let _guard = EnvVarGuard::set("HOME", home.path().to_str().unwrap());
-        let db_dir = home.path().join(".config/Cursor/User/globalStorage");
-        std::fs::create_dir_all(&db_dir)?;
-        let db_path = db_dir.join("state.vscdb");
+        // Every root the desktop lookup consults must point at the fixture, or
+        // the test reads the developer's real Cursor login.
+        let _home = EnvVarGuard::set("HOME", home.path().to_str().unwrap());
+        let _appdata = EnvVarGuard::set(
+            "APPDATA",
+            home.path().join("AppData/Roaming").to_str().unwrap(),
+        );
+        let _xdg = EnvVarGuard::set(
+            "XDG_CONFIG_HOME",
+            home.path().join(".config").to_str().unwrap(),
+        );
+        let db_path = cursor_state_vscdb_candidates(home.path()).remove(0);
+        std::fs::create_dir_all(db_path.parent().unwrap())?;
         let expired_access = jwt_with_exp("auth0|user_SAVED", now - 60);
         {
             let conn = rusqlite::Connection::open(&db_path)?;
@@ -3635,17 +3642,17 @@ mod tests {
             )?;
         }
 
-        // If the desktop DB is readable on this platform, the expired session
-        // must be refused rather than replacing the saved cookie.
-        if read_local_cursor_session_token().is_ok() {
-            assert_eq!(
-                ensure_credentials_from_local_cursor()?,
-                None,
-                "an expired desktop session must not be persisted"
-            );
-            let store = load_credentials_store_from_home(home.path()).unwrap();
-            assert_eq!(store.accounts["user_SAVED"].session_token, working);
-        }
+        assert_eq!(
+            read_local_cursor_session_token()?,
+            format!("user_SAVED%3A%3A{expired_access}")
+        );
+        assert_eq!(
+            ensure_credentials_from_local_cursor()?,
+            None,
+            "an expired desktop session must not be persisted"
+        );
+        let store = load_credentials_store_from_home(home.path()).unwrap();
+        assert_eq!(store.accounts["user_SAVED"].session_token, working);
         Ok(())
     }
 
@@ -3703,8 +3710,12 @@ mod tests {
     /// so `cursor login` can fall back to the cookie prompt with a clear reason.
     #[test]
     fn test_read_access_token_reports_unreadable_envelope_without_leaking() -> Result<()> {
+        // Windows looks for `Local State` three levels above the DB, so the
+        // fixture needs the real profile depth to stay inside the temp dir.
         let temp_dir = TempDir::new()?;
-        let db_path = temp_dir.path().join("state.vscdb");
+        let db_dir = temp_dir.path().join("User/globalStorage");
+        std::fs::create_dir_all(&db_dir)?;
+        let db_path = db_dir.join("state.vscdb");
         let envelope = "cursor-safe-storage:v1:djEwZml4dHVyZS1lbnZlbG9wZQ==";
 
         {

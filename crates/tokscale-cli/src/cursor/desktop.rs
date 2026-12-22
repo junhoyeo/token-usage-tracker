@@ -51,7 +51,8 @@ pub(super) fn decode(token: String, state_db: &Path) -> Result<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let key = windows_safe_storage_key(state_db)?;
+        let key = windows_safe_storage_key(state_db)
+            .context("Could not load the Cursor Safe Storage key")?;
         decrypt_windows(encoded, &key)
     }
 
