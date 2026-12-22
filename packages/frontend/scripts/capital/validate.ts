@@ -1,5 +1,5 @@
 /**
- * Validate the Capital v2 ledger content (orgs, events, statements, capex) and print a summary.
+ * Validate the Capital v2 ledger content (orgs, events, statements) and print a summary.
  *
  *   bun scripts/capital/validate.ts
  *
@@ -8,7 +8,5 @@
  */
 import { ledgerContent } from "@/lib/capital/ledger/content";
 
-const { orgs, events, sources, statements, capex } = ledgerContent;
-console.log(
-  `OK: ${orgs.size} orgs, ${events.size} events, ${sources.size} sources, ${statements.length} statements, ${capex.series.length} capex series.`
-);
+const { orgs, events, sources, statements } = ledgerContent;
+console.log(`OK: ${orgs.size} orgs, ${events.size} events, ${sources.size} sources, ${statements.length} statements.`);

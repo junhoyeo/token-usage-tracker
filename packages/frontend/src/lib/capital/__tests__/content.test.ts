@@ -1,7 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import capexJson from "@/content/capital/metrics/capex.json";
 import { ledgerContent, validateLedgerContent, LedgerContentError, type RawLedgerContent } from "@/lib/capital/ledger/content";
 import { EVENT_FILES, ORG_FILES, STATEMENT_FILES } from "@/lib/capital/ledger/contentIndex.generated";
 
@@ -10,7 +9,6 @@ describe("ledger content", () => {
     orgFiles: ORG_FILES.map((f) => ({ file: f.file, data: structuredClone(f.data) })),
     eventFiles: EVENT_FILES.map((f) => ({ file: f.file, data: structuredClone(f.data) })),
     statementFiles: STATEMENT_FILES.map((f) => ({ file: f.file, data: structuredClone(f.data) })),
-    capex: structuredClone(capexJson),
   });
   type EventFileData = {
     sources: Array<Record<string, unknown> & { id?: string; filing?: Record<string, unknown> }>;

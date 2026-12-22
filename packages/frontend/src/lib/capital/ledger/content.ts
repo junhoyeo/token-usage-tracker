@@ -1,12 +1,9 @@
-import capexJson from "@/content/capital/metrics/capex.json";
 import { EVENT_FILES, ORG_FILES, STATEMENT_FILES } from "./contentIndex.generated";
 import {
   PRIMARY_SOURCE_TYPES,
-  capexFileSchema,
   eventFileSchema,
   orgsFileSchema,
   statementsFileSchema,
-  type CapexFile,
   type CapitalEvent,
   type Org,
   type Source,
@@ -25,14 +22,12 @@ export interface LedgerContent {
   sources: Map<string, Source>;
   events: Map<string, CapitalEvent>;
   statements: Statement[];
-  capex: CapexFile;
 }
 
 export interface RawLedgerContent {
   orgFiles: ReadonlyArray<{ file: string; data: unknown }>;
   eventFiles: ReadonlyArray<{ file: string; data: unknown }>;
   statementFiles: ReadonlyArray<{ file: string; data: unknown }>;
-  capex: unknown;
 }
 
 export class LedgerContentError extends Error {
@@ -126,8 +121,6 @@ export function validateLedgerContent(raw: RawLedgerContent): LedgerContent {
       statements.push(statement);
     }
   }
-
-  const capex = parse(capexFileSchema, raw.capex, "metrics/capex.json");
 
   // ---- sources
   for (const source of sources.values()) {
@@ -256,17 +249,7 @@ export function validateLedgerContent(raw: RawLedgerContent): LedgerContent {
     if (statement.period) check(statement.period.start <= statement.period.end, `${at}: period starts after it ends`);
   }
 
-  // ---- capex
-  const capexOrgs = new Set<string>();
-  for (const series of capex.series) {
-    check(orgs.has(series.org), `capex: unknown org ${series.org}`);
-    check(!capexOrgs.has(series.org), `capex: ${series.org} listed twice`);
-    capexOrgs.add(series.org);
-    check(orgs.get(series.org)!.ids.secCik.includes(series.cik), `capex: ${series.org} CIK ${series.cik} is not in orgs.json`);
-    for (const fact of series.facts) check(fact.start < fact.end, `capex: ${series.org} fact ${fact.start}..${fact.end} is backwards`);
-  }
-
-  return { orgs, sources, events, statements, capex };
+  return { orgs, sources, events, statements };
 }
 
 /** True when at least one cited source is primary evidence (not news, not a dataset). */
@@ -281,5 +264,4 @@ export const ledgerContent: LedgerContent = validateLedgerContent({
   orgFiles: ORG_FILES,
   eventFiles: EVENT_FILES,
   statementFiles: STATEMENT_FILES,
-  capex: capexJson,
 });
