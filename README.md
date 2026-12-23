@@ -1914,7 +1914,7 @@ Location: `~/.copilot/session-store.db` (CLI usage events; no OTEL required), `~
 
 When `COPILOT_HOME` is set, Tokscale looks for the Copilot stores, session-state and OTEL files under that directory instead of `~/.copilot`. An explicit `--home` ignores `COPILOT_HOME`; `COPILOT_OTEL_FILE_EXPORTER_PATH` is a separate input for scans that use environment paths.
 
-Copilot CLI usage is read from `session-store.db` by default. File-exported OpenTelemetry JSONL is still supported and wins per session when both exist. Enable OTEL before running Copilot:
+Copilot CLI usage is read from `session-store.db` by default. When file-exported OpenTelemetry JSONL overlaps native CLI request records, Tokscale prefers the matching OTEL record and keeps requests missing from the export. Enable OTEL before running Copilot:
 
 ```bash
 export COPILOT_OTEL_ENABLED=true

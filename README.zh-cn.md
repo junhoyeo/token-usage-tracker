@@ -1799,7 +1799,7 @@ Claude 的 [`--teleport <session-id>`](https://code.claude.com/docs/en/claude-co
 
 位置：`~/.copilot/session-store.db`（CLI 用量事件；无需 OTEL）、`~/.copilot/otel/*.jsonl` 或 `COPILOT_OTEL_FILE_EXPORTER_PATH` 中指定的显式路径，以及桌面端 `~/.copilot/data.db`
 
-Copilot CLI 用量默认从 `session-store.db` 读取。文件导出的 OpenTelemetry JSONL 仍受支持，两者同时存在时按会话优先使用 OTEL。在运行 Copilot 之前启用 OTEL：
+Copilot CLI 用量默认从 `session-store.db` 读取。当导出的 OpenTelemetry JSONL 与 CLI 请求记录重叠时，Tokscale 优先采用匹配的 OTEL 记录，并保留未导出的请求。在运行 Copilot 之前启用 OTEL：
 
 ```bash
 export COPILOT_OTEL_ENABLED=true
