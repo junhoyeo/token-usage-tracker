@@ -53,6 +53,8 @@ Request `/v1/graph` again when `revision` changes. `stale` means the last check 
 
 `/v1/usage` and `/v1/sessions` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, and sessions are scanned at most once a minute. Both use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. `routes` in `/v1/health` lists what this version can share.
 
+A provider that is set up but could not be read, for example because its sign-in expired, is sent as `{"provider": "Claude", "metrics": [], "unavailable": true}`. The reason is not sent; `tokscale usage` shows it on the computer.
+
 Session rows match `tokscale sessions --json`, except that `workspacePath` is always `null` and `title` is `null` unless you pass `--titles`.
 
 `schemaVersion` changes only when an existing field or route changes meaning. Ignore fields and events you don't recognize.

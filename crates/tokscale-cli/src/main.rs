@@ -6966,13 +6966,32 @@ fn serve_body(body: Vec<u8>) -> commands::serve::Report {
     }
 }
 
-/// The `tokscale usage --json` array without what identifies the account holder:
-/// a paired device needs to tell accounts apart, not know whose they are.
 fn serve_usage() -> Result<commands::serve::Report> {
     use commands::usage::{fetch_all_report_with_intent, UsageFetchIntent};
-    use sha2::{Digest, Sha256};
 
     let report = fetch_all_report_with_intent(UsageFetchIntent::CliReadOnly);
+    Ok(serve_body(shared_usage(report)?))
+}
+
+/// The `tokscale usage --json` array without what identifies the account holder:
+/// a paired device needs to tell accounts apart, not know whose they are. A provider
+/// that is set up but returned nothing keeps a row, so its limits don't just vanish.
+/// The reason stays here because its text can hold local details.
+fn shared_usage(report: commands::usage::UsageFetchReport) -> Result<Vec<u8>> {
+    use commands::usage::UsageOutput;
+    use sha2::{Digest, Sha256};
+
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Row {
+        Read(Box<UsageOutput>),
+        Unavailable {
+            provider: String,
+            metrics: [(); 0],
+            unavailable: bool,
+        },
+    }
+
     anyhow::ensure!(
         !report.outputs.is_empty() || report.diagnostics.is_empty(),
         "no provider returned its limits"
@@ -6987,7 +7006,23 @@ fn serve_usage() -> Result<commands::serve::Report> {
             account.label = account.label.take().filter(|label| !label.contains('@'));
         }
     }
-    Ok(serve_body(serde_json::to_vec(&outputs)?))
+    let mut failed: Vec<String> = Vec::new();
+    for diagnostic in report.diagnostics.iter().filter(|d| d.is_issue()) {
+        let provider = &diagnostic.provider;
+        if !failed.contains(provider) && !outputs.iter().any(|o| &o.provider == provider) {
+            failed.push(provider.clone());
+        }
+    }
+    let rows: Vec<Row> = outputs
+        .into_iter()
+        .map(|output| Row::Read(Box::new(output)))
+        .chain(failed.into_iter().map(|provider| Row::Unavailable {
+            provider,
+            metrics: [],
+            unavailable: true,
+        }))
+        .collect();
+    Ok(serde_json::to_vec(&rows)?)
 }
 
 /// The newest sessions and every project total. Titles can quote a prompt, so they
@@ -9500,6 +9535,42 @@ fn prepare_headless_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_usage_keeps_a_row_for_a_provider_that_failed() {
+        use crate::commands::usage::{UsageFetchDiagnostic, UsageFetchReport, UsageOutput};
+
+        let output: UsageOutput = serde_json::from_str(
+            r#"{"provider":"Codex","plan":"Pro","email":"person@example.invalid","metrics":[]}"#,
+        )
+        .unwrap();
+        let failed = |provider: &str| {
+            UsageFetchDiagnostic::new(provider, None, "token in /home/example was rejected")
+        };
+        let body = shared_usage(UsageFetchReport {
+            outputs: vec![output],
+            diagnostics: vec![failed("Claude"), failed("Claude"), failed("Codex")],
+        })
+        .unwrap();
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(!text.contains("example"), "{text}");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["provider"], "Codex");
+        assert!(rows[0].get("unavailable").is_none());
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"provider": "Claude", "metrics": [], "unavailable": true})
+        );
+
+        // When nothing could be read, the server keeps the last result instead.
+        assert!(shared_usage(UsageFetchReport {
+            outputs: Vec::new(),
+            diagnostics: vec![failed("Claude")],
+        })
+        .is_err());
+        assert_eq!(shared_usage(UsageFetchReport::default()).unwrap(), b"[]");
+    }
     use clap::Parser;
     use reqwest::StatusCode;
     use tokscale_core::{
