@@ -50,7 +50,7 @@ event: status
 data: {"revision":"9de7f0ab…","checkedAt":"2026-12-21T19:00:00+00:00","stale":false}
 ```
 
-Request `/v1/graph` again when `revision` changes. `stale` means the last check failed and the revision is from an earlier one. Usage is checked once at startup, then on the interval while a device is connected here.
+Request `/v1/graph` again when `revision` changes. `stale` means the last check failed and the revision is from an earlier one. Usage is checked once at startup, then on the interval while a device is connected here. A check first compares the session files' sizes and times, and reads them only when something changed or 5 minutes have passed. After a slow read, the next one waits at least four times as long as that read took.
 
 `/v1/graph` and `/v1/events` answer at once with the last report when it is under 10 minutes old, and check for newer usage in the background. `checkedAt` says when that report was read, and a new `revision` follows if usage changed.
 

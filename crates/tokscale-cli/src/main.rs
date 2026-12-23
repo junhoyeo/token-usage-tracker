@@ -6942,6 +6942,10 @@ fn run_serve_command(
             serve_report(to_ts_token_contribution_data(&graph, None, None))
         }
     };
+    let sources = {
+        let (home_dir, clients) = (home_dir.clone(), clients.clone());
+        move || serve_sources(&home_dir, clients.as_deref().unwrap_or_default())
+    };
     let sessions = move || {
         // The session loader reads the real home only, like `tokscale sessions`.
         anyhow::ensure!(home_dir.is_none(), "sessions do not support --home");
@@ -6951,10 +6955,57 @@ fn run_serve_command(
         options,
         commands::serve::Reports {
             graph: std::sync::Arc::new(graph),
+            sources: std::sync::Arc::new(sources),
             usage: std::sync::Arc::new(serve_usage),
             sessions: std::sync::Arc::new(sessions),
         },
     )
+}
+
+/// Identifies the state of every session file and database by path, size, and
+/// modification time. Contents are not read, so this is far cheaper than a report.
+fn serve_sources(home_dir: &Option<String>, clients: &[String]) -> Option<String> {
+    let home = resolve_effective_home_dir(home_dir)?;
+    let scan = tokscale_core::scanner::scan_all_clients_with_scanner_settings(
+        &home.to_string_lossy(),
+        clients,
+        use_env_roots(home_dir),
+        &tui::settings::load_scanner_settings_for_home(home_dir),
+    );
+    Some(source_state(&scan.source_paths()))
+}
+
+fn source_state(paths: &[PathBuf]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut state = Sha256::new();
+    let mut add = |path: &Path| {
+        let Ok(file) = std::fs::metadata(path) else {
+            return;
+        };
+        let modified = file
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos());
+        state.update(path.as_os_str().as_encoded_bytes());
+        state.update([0]);
+        state.update(file.len().to_le_bytes());
+        state.update(modified.to_le_bytes());
+    };
+    for path in paths {
+        add(path);
+        // SQLite keeps recent writes beside the database until a checkpoint.
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        if path
+            .extension()
+            .is_some_and(|kind| kind != "jsonl" && kind != "json")
+        {
+            add(Path::new(&wal));
+        }
+    }
+    format!("{:x}", state.finalize())
 }
 
 fn serve_body(body: Vec<u8>) -> commands::serve::Report {
@@ -9535,6 +9586,25 @@ fn prepare_headless_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_state_follows_files_and_database_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, db) = (dir.path().join("a.jsonl"), dir.path().join("b.db"));
+        std::fs::write(&log, "1").unwrap();
+        std::fs::write(&db, "1").unwrap();
+        let paths = [log.clone(), db];
+        let mut seen = vec![source_state(&paths)];
+        assert_eq!(source_state(&paths), seen[0]);
+        std::fs::write(&log, "12").unwrap();
+        seen.push(source_state(&paths));
+        std::fs::write(dir.path().join("b.db-wal"), "1").unwrap();
+        seen.push(source_state(&paths));
+        std::fs::remove_file(&log).unwrap();
+        seen.push(source_state(&paths));
+        let distinct: std::collections::HashSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len());
+    }
 
     #[test]
     fn shared_usage_keeps_a_row_for_a_provider_that_failed() {

@@ -47,6 +47,13 @@ const SESSIONS_INTERVAL: Duration = Duration::from_secs(60);
 /// A report this recent is sent at once while a new scan runs. A scan can take many
 /// seconds, and a device that changes networks should not wait for one.
 const READY_LIMIT: Duration = Duration::from_secs(600);
+/// Scan at least this often even when no source changed, for what the sources do
+/// not show, such as prices and synced cloud usage.
+const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(300);
+/// After a scan slower than this, rest for a multiple of its duration, so a large
+/// history does not keep the computer busy.
+const SLOW_SCAN: Duration = Duration::from_secs(1);
+const REST_FACTOR: u32 = 4;
 const STALE_HEADER: &str = "tokscale-stale";
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 /// How often `--qr` looks for a network this computer joined after starting.
@@ -85,13 +92,20 @@ struct Snapshot {
     status: Status,
     body: Bytes,
     checked: Instant,
+    /// The sources just before the scan, when they could be identified.
+    sources: Option<String>,
+    scanned: Instant,
+    took: Duration,
 }
 
 type Build = dyn Fn() -> Result<Report> + Send + Sync;
+type Sources = dyn Fn() -> Option<String> + Send + Sync;
 
 /// Builders for the reports the server can share.
 pub struct Reports {
     pub graph: Arc<Build>,
+    /// Changes whenever the files behind `graph` do, or `None` when unknown.
+    pub sources: Arc<Sources>,
     pub usage: Arc<Build>,
     pub sessions: Arc<Build>,
 }
@@ -174,6 +188,7 @@ impl OnDemand {
 
 struct Server {
     build: Arc<Build>,
+    sources: Arc<Sources>,
     usage: OnDemand,
     sessions: OnDemand,
     interval: Duration,
@@ -187,6 +202,7 @@ impl Server {
     fn new(reports: Reports, interval: Duration, token: String) -> Arc<Self> {
         Arc::new(Self {
             build: reports.graph,
+            sources: reports.sources,
             usage: OnDemand::new(
                 "subscription usage",
                 reports.usage,
@@ -205,20 +221,48 @@ impl Server {
         })
     }
 
-    /// Return the newest snapshot, scanning first when it is older than the
-    /// interval. Concurrent callers wait for one scan instead of starting more.
+    fn due(&self, snapshot: &Snapshot) -> bool {
+        let resting =
+            snapshot.took >= SLOW_SCAN && snapshot.scanned.elapsed() < snapshot.took * REST_FACTOR;
+        !resting && snapshot.checked.elapsed() >= self.interval
+    }
+
+    /// Return the newest snapshot, checking first when one is due. Unchanged
+    /// sources keep the last report without a scan. Concurrent callers wait for
+    /// one check instead of starting more.
     async fn current(&self) -> Option<Snapshot> {
         let _scan = self.refreshing.lock().await;
         let previous = self.latest.borrow().clone();
         if previous
             .as_ref()
-            .is_some_and(|snapshot| snapshot.checked.elapsed() < self.interval)
+            .is_some_and(|snapshot| !self.due(snapshot))
         {
             return previous;
         }
 
-        let built = run_build(&self.build).await;
+        // Read before the scan, so a change during it counts as new next time.
+        let find = Arc::clone(&self.sources);
+        let sources = tokio::task::spawn_blocking(move || find())
+            .await
+            .unwrap_or_default();
         let checked_at = chrono::Utc::now().to_rfc3339();
+        if let Some(snapshot) = &previous {
+            if sources.is_some()
+                && sources == snapshot.sources
+                && !snapshot.status.stale
+                && snapshot.scanned.elapsed() < FULL_SCAN_INTERVAL
+            {
+                let mut unchanged = snapshot.clone();
+                unchanged.status.checked_at = checked_at;
+                unchanged.checked = Instant::now();
+                self.latest.send_replace(Some(unchanged.clone()));
+                return Some(unchanged);
+            }
+        }
+
+        let started = Instant::now();
+        let built = run_build(&self.build).await;
+        let took = started.elapsed();
         let snapshot = match (built, previous) {
             (Ok(report), _) => Snapshot {
                 status: Status {
@@ -228,12 +272,17 @@ impl Server {
                 },
                 body: report.body.into(),
                 checked: Instant::now(),
+                sources,
+                scanned: Instant::now(),
+                took,
             },
             (Err(error), Some(mut previous)) => {
                 eprintln!("  Usage scan failed; sharing the last result: {error}");
                 previous.status.checked_at = checked_at;
                 previous.status.stale = true;
                 previous.checked = Instant::now();
+                previous.scanned = Instant::now();
+                previous.took = took;
                 previous
             }
             (Err(error), None) => {
@@ -252,7 +301,7 @@ impl Server {
         let latest = self.latest.borrow().clone();
         match latest {
             Some(snapshot) if snapshot.checked.elapsed() < READY_LIMIT => {
-                if snapshot.checked.elapsed() >= self.interval {
+                if self.due(&snapshot) {
                     let server = Arc::clone(self);
                     tokio::spawn(async move { server.current().await });
                 }
@@ -713,6 +762,7 @@ mod tests {
     ) -> Arc<Server> {
         let reports = Reports {
             graph: Arc::new(graph),
+            sources: Arc::new(|| None),
             usage: unused("usage"),
             sessions: unused("sessions"),
         };
@@ -981,6 +1031,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_sources_are_checked_without_a_scan() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(AtomicUsize::new(0));
+        let (counter, files) = (Arc::clone(&scans), Arc::clone(&state));
+        let reports = Reports {
+            graph: Arc::new(move || {
+                Ok(report(&counter.fetch_add(1, Ordering::SeqCst).to_string()))
+            }),
+            sources: Arc::new(move || Some(files.load(Ordering::SeqCst).to_string())),
+            usage: unused("usage"),
+            sessions: unused("sessions"),
+        };
+        let server = Server::new(reports, Duration::ZERO, TOKEN.to_owned());
+        let first = server.current().await.unwrap();
+        let again = server.current().await.unwrap();
+        assert_eq!(again.status.revision, "0");
+        assert!(again.checked > first.checked);
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+        state.store(1, Ordering::SeqCst);
+        assert_eq!(server.current().await.unwrap().status.revision, "1");
+        // Other things can change usage too, so an old scan is repeated anyway.
+        server.latest.send_modify(|latest| {
+            latest.as_mut().unwrap().scanned -= FULL_SCAN_INTERVAL;
+        });
+        assert_eq!(server.current().await.unwrap().status.revision, "2");
+    }
+
+    #[tokio::test]
+    async fn a_slow_scan_is_followed_by_a_longer_rest() {
+        let server = graph_server(|| Ok(report("a")), Duration::ZERO, TOKEN.to_owned());
+        let mut snapshot = server.current().await.unwrap();
+        assert!(server.due(&snapshot));
+        snapshot.took = Duration::from_secs(10);
+        assert!(!server.due(&snapshot));
+        snapshot.scanned -= Duration::from_secs(40);
+        assert!(server.due(&snapshot));
+    }
+
+    #[tokio::test]
     async fn a_failed_scan_keeps_the_last_usage_and_marks_it_stale() {
         let scans = AtomicUsize::new(0);
         let server = graph_server(
@@ -1087,6 +1177,7 @@ mod tests {
         let mut server = Server::new(
             Reports {
                 graph: unused("graph"),
+                sources: Arc::new(|| None),
                 usage: Arc::new(move || match counter.fetch_add(1, Ordering::SeqCst) {
                     0 => Ok(report("limits")),
                     _ => anyhow::bail!("provider is offline"),
