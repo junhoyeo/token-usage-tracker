@@ -44,6 +44,9 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// every few minutes.
 const QUOTA_INTERVAL: Duration = Duration::from_secs(900);
 const SESSIONS_INTERVAL: Duration = Duration::from_secs(60);
+/// A report this recent is sent at once while a new scan runs. A scan can take many
+/// seconds, and a device that changes networks should not wait for one.
+const READY_LIMIT: Duration = Duration::from_secs(600);
 const STALE_HEADER: &str = "tokscale-stale";
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 /// How often `--qr` looks for a network this computer joined after starting.
@@ -242,6 +245,23 @@ impl Server {
         Some(snapshot)
     }
 
+    /// The snapshot to answer a device with. A recent one is returned at once and,
+    /// when it is due, checked again in the background; the event stream reports
+    /// what that finds. Without a recent one, wait for the scan.
+    async fn ready(self: &Arc<Self>) -> Option<Snapshot> {
+        let latest = self.latest.borrow().clone();
+        match latest {
+            Some(snapshot) if snapshot.checked.elapsed() < READY_LIMIT => {
+                if snapshot.checked.elapsed() >= self.interval {
+                    let server = Arc::clone(self);
+                    tokio::spawn(async move { server.current().await });
+                }
+                Some(snapshot)
+            }
+            _ => self.current().await,
+        }
+    }
+
     /// Rescan on the interval, but only while a device is listening.
     async fn keep_fresh(self: Arc<Self>) {
         loop {
@@ -308,8 +328,8 @@ impl Server {
         }
     }
 
-    async fn graph(&self, headers: &HeaderMap) -> Response<Body> {
-        let Some(snapshot) = self.current().await else {
+    async fn graph(self: Arc<Self>, headers: &HeaderMap) -> Response<Body> {
+        let Some(snapshot) = self.ready().await else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
         };
         tagged(headers, &snapshot.status.revision, snapshot.body)
@@ -319,7 +339,7 @@ impl Server {
         let Ok(permit) = Arc::clone(&self.streams).try_acquire_owned() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "too_many_streams");
         };
-        if self.current().await.is_none() {
+        if self.ready().await.is_none() {
             return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
         }
         let mut receiver = self.latest.subscribe();
@@ -638,6 +658,9 @@ pub fn run(options: ServeOptions, reports: Reports) -> Result<()> {
         print_pairing(&addresses, &token, options.qr)?;
         let server = Server::new(reports, options.interval, token);
         tokio::spawn(Arc::clone(&server).keep_fresh());
+        // Have a report ready before the first device asks.
+        let first = Arc::clone(&server);
+        tokio::spawn(async move { first.current().await });
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         if follow {
             let (server, connections) = (Arc::clone(&server), Arc::clone(&connections));
@@ -919,6 +942,42 @@ mod tests {
         assert_eq!(first.unwrap().status.revision, "0");
         assert_eq!(second.unwrap().status.revision, "0");
         assert_eq!(scans.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reconnecting_device_gets_the_last_usage_without_waiting_for_a_scan() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&scans);
+        let slow = Duration::from_millis(400);
+        let server = graph_server(
+            move || {
+                let scan = counter.fetch_add(1, Ordering::SeqCst);
+                if scan > 0 {
+                    std::thread::sleep(slow);
+                }
+                Ok(report(&scan.to_string()))
+            },
+            Duration::from_millis(10),
+            TOKEN.to_owned(),
+        );
+        server.current().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let asked = Instant::now();
+        // The second request arrives while the first one's scan is running.
+        for _ in 0..2 {
+            let answer = Arc::clone(&server)
+                .respond(request("GET", "/v1/graph", &[bearer()]))
+                .await;
+            assert_eq!(text(answer).await, r#"{"revision":"0"}"#);
+        }
+        let events = Arc::clone(&server)
+            .respond(request("GET", "/v1/events", &[bearer()]))
+            .await;
+        let mut body = events.into_body();
+        assert_eq!(next_status(&mut body).await["revision"], "0");
+        assert!(asked.elapsed() < slow / 2);
+        assert_eq!(next_status(&mut body).await["revision"], "1");
     }
 
     #[tokio::test]

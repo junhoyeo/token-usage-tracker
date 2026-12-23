@@ -50,7 +50,9 @@ event: status
 data: {"revision":"9de7f0ab…","checkedAt":"2026-12-21T19:00:00+00:00","stale":false}
 ```
 
-Request `/v1/graph` again when `revision` changes. `stale` means the last check failed and the revision is from an earlier one. Usage is checked on the interval only while a device is connected here.
+Request `/v1/graph` again when `revision` changes. `stale` means the last check failed and the revision is from an earlier one. Usage is checked once at startup, then on the interval while a device is connected here.
+
+`/v1/graph` and `/v1/events` answer at once with the last report when it is under 10 minutes old, and check for newer usage in the background. `checkedAt` says when that report was read, and a new `revision` follows if usage changed.
 
 `/v1/usage` and `/v1/sessions` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, and sessions are scanned at most once a minute. Both use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. `routes` in `/v1/health` lists what this version can share.
 
