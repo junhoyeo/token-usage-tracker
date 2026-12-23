@@ -2,8 +2,8 @@
 //!
 //! The server is read-only and answers `GET` routes only. `/v1/graph` returns the
 //! same JSON as `tokscale graph`, so a paired device never needs a second
-//! accounting path. `/v1/usage` and `/v1/sessions` are built only when a device
-//! asks for them. See `docs/serve.md` for the wire contract.
+//! accounting path. `/v1/usage`, `/v1/sessions`, and `/v1/hourly` are built only
+//! when a device asks for them. See `docs/serve.md` for the wire contract.
 //!
 //! The access token is unrelated to the `tt_` account token: that one can
 //! submit and delete usage, which a device that only displays it must not hold.
@@ -45,6 +45,7 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// every few minutes.
 const QUOTA_INTERVAL: Duration = Duration::from_secs(900);
 const SESSIONS_INTERVAL: Duration = Duration::from_secs(60);
+const HOURLY_INTERVAL: Duration = Duration::from_secs(300);
 /// A report this recent is sent at once while a new scan runs. A scan can take many
 /// seconds, and a device that changes networks should not wait for one.
 const READY_LIMIT: Duration = Duration::from_secs(600);
@@ -139,6 +140,7 @@ pub struct Reports {
     pub sources: Arc<Sources>,
     pub usage: Arc<Build>,
     pub sessions: Arc<Build>,
+    pub hourly: Arc<Build>,
 }
 
 async fn run_build(build: &Arc<Build>) -> Result<Report> {
@@ -222,6 +224,7 @@ struct Server {
     sources: Arc<Sources>,
     usage: OnDemand,
     sessions: OnDemand,
+    hourly: OnDemand,
     interval: Duration,
     token: String,
     latest: watch::Sender<Option<Snapshot>>,
@@ -243,6 +246,11 @@ impl Server {
                 "sessions",
                 reports.sessions,
                 interval.max(SESSIONS_INTERVAL),
+            ),
+            hourly: OnDemand::new(
+                "hourly usage",
+                reports.hourly,
+                interval.max(HOURLY_INTERVAL),
             ),
             interval,
             token,
@@ -371,7 +379,7 @@ impl Server {
         let path = request.uri().path();
         if !matches!(
             path,
-            "/v1/health" | "/v1/graph" | "/v1/events" | "/v1/usage" | "/v1/sessions"
+            "/v1/health" | "/v1/graph" | "/v1/events" | "/v1/usage" | "/v1/sessions" | "/v1/hourly"
         ) {
             return error(StatusCode::NOT_FOUND, "not_found");
         }
@@ -389,7 +397,7 @@ impl Server {
                     "name": "tokscale",
                     "schemaVersion": SCHEMA_VERSION,
                     "version": env!("CARGO_PKG_VERSION"),
-                    "routes": ["graph", "events", "usage", "sessions"],
+                    "routes": ["graph", "events", "usage", "sessions", "hourly"],
                 }),
             );
         }
@@ -404,6 +412,7 @@ impl Server {
             "/v1/graph" => self.graph(request.headers()).await,
             "/v1/usage" => self.usage.respond(request.headers()).await,
             "/v1/sessions" => self.sessions.respond(request.headers()).await,
+            "/v1/hourly" => self.hourly.respond(request.headers()).await,
             _ => self.events().await,
         }
     }
@@ -919,6 +928,7 @@ mod tests {
             sources: Arc::new(|| None),
             usage: unused("usage"),
             sessions: unused("sessions"),
+            hourly: unused("hourly"),
         };
         Server::new(reports, interval, token)
     }
@@ -1076,7 +1086,13 @@ mod tests {
         );
         let wrong = ("authorization", "Bearer 0123456789abcdef0123456789abcdeg");
         let basic = ("authorization", "Basic 0123456789abcdef0123456789abcdef");
-        for path in ["/v1/graph", "/v1/events", "/v1/usage", "/v1/sessions"] {
+        for path in [
+            "/v1/graph",
+            "/v1/events",
+            "/v1/usage",
+            "/v1/sessions",
+            "/v1/hourly",
+        ] {
             for headers in [&[][..], &[wrong], &[basic], &[bearer(), bearer()]] {
                 let response = Arc::clone(&server)
                     .respond(request("GET", path, headers))
@@ -1116,6 +1132,7 @@ mod tests {
                 "/v1/events",
                 "/v1/usage",
                 "/v1/sessions",
+                "/v1/hourly",
             ] {
                 let response = Arc::clone(&server)
                     .respond(request(method, path, &[bearer()]))
@@ -1217,6 +1234,7 @@ mod tests {
             sources: Arc::new(move || Some(files.load(Ordering::SeqCst).to_string())),
             usage: unused("usage"),
             sessions: unused("sessions"),
+            hourly: unused("hourly"),
         };
         let server = Server::new(reports, Duration::ZERO, TOKEN.to_owned());
         let first = server.current().await.unwrap();
@@ -1346,7 +1364,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn usage_and_sessions_are_built_only_when_asked_and_survive_a_failure() {
+    async fn other_reports_are_built_only_when_asked_and_survive_a_failure() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let mut server = Server::new(
@@ -1358,6 +1376,7 @@ mod tests {
                     _ => anyhow::bail!("provider is offline"),
                 }),
                 sessions: Arc::new(|| anyhow::bail!("unreadable")),
+                hourly: Arc::new(|| Ok(report("hours"))),
             },
             Duration::from_secs(30),
             TOKEN.to_owned(),
@@ -1379,6 +1398,8 @@ mod tests {
 
         let failed = get(&server, "/v1/sessions").await;
         assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let hours = get(&server, "/v1/hourly").await;
+        assert_eq!(text(hours).await, r#"{"revision":"hours"}"#);
     }
 
     #[test]

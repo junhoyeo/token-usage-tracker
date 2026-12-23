@@ -6939,6 +6939,10 @@ fn serve_reports(
         let (home_dir, clients) = (home_dir.clone(), clients.clone());
         move || serve_sources(&home_dir, clients.as_deref().unwrap_or_default())
     };
+    let hourly = {
+        let (home_dir, clients) = (home_dir.clone(), clients.clone());
+        move || serve_hourly(&home_dir, &clients)
+    };
     let sessions = move || {
         // The session loader reads the real home only, like `tokscale sessions`.
         anyhow::ensure!(home_dir.is_none(), "sessions do not support --home");
@@ -6949,6 +6953,7 @@ fn serve_reports(
         sources: std::sync::Arc::new(sources),
         usage: std::sync::Arc::new(serve_usage),
         sessions: std::sync::Arc::new(sessions),
+        hourly: std::sync::Arc::new(hourly),
     }
 }
 
@@ -7152,6 +7157,70 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
         sessions,
         projects,
     })?))
+}
+
+fn serve_hourly(
+    home_dir: &Option<String>,
+    clients: &Option<Vec<String>>,
+) -> Result<commands::serve::Report> {
+    // Enough for a device to show any of its last 30 days, even when its date
+    // is not this computer's.
+    const DAYS: i64 = 31;
+
+    let since = current_bucket_date(home_dir) - chrono::Duration::days(DAYS - 1);
+    let date = DateRangeFlags {
+        since: Some(since.format("%Y-%m-%d").to_string()),
+        ..Default::default()
+    };
+    let context = LocalReportContext::new(home_dir.clone(), clients.clone(), &date, None);
+    let report = tokio::runtime::Runtime::new()?
+        .block_on(context.report().hourly())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(serve_body(shared_hourly(&report)?))
+}
+
+/// The totals of `tokscale hourly --json`, plus the reasoning tokens that it leaves
+/// out, so a day's hours can add up to the same total as its graph entry.
+fn shared_hourly(report: &tokscale_core::HourlyReport) -> Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Hour<'a> {
+        hour: &'a str,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+        cache_write: i64,
+        reasoning: i64,
+        message_count: i32,
+        turn_count: i32,
+        cost: f64,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Hourly<'a> {
+        entries: Vec<Hour<'a>>,
+        total_cost: f64,
+    }
+
+    let entries = report
+        .entries
+        .iter()
+        .map(|entry| Hour {
+            hour: &entry.hour,
+            input: entry.input,
+            output: entry.output,
+            cache_read: entry.cache_read,
+            cache_write: entry.cache_write,
+            reasoning: entry.reasoning,
+            message_count: entry.message_count,
+            turn_count: entry.turn_count,
+            cost: entry.cost,
+        })
+        .collect();
+    Ok(serde_json::to_vec(&Hourly {
+        entries,
+        total_cost: report.total_cost,
+    })?)
 }
 
 /// Hash the report without its generation time, and with each day's rows in a
@@ -9594,6 +9663,46 @@ mod tests {
         seen.push(source_state(&paths));
         let distinct: std::collections::HashSet<_> = seen.iter().collect();
         assert_eq!(distinct.len(), seen.len());
+    }
+
+    #[test]
+    fn shared_hourly_includes_reasoning_and_names_no_client_or_model() {
+        let report = tokscale_core::HourlyReport {
+            entries: vec![tokscale_core::HourlyUsage {
+                hour: "2026-12-23 14:00".to_owned(),
+                clients: vec!["claude".to_owned()],
+                models: vec!["private-model".to_owned()],
+                input: 1,
+                output: 2,
+                cache_read: 3,
+                cache_write: 4,
+                message_count: 5,
+                turn_count: 6,
+                reasoning: 7,
+                cost: 0.5,
+            }],
+            total_cost: 0.5,
+            processing_time_ms: 12,
+        };
+        let body: serde_json::Value =
+            serde_json::from_slice(&shared_hourly(&report).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "entries": [{
+                    "hour": "2026-12-23 14:00",
+                    "input": 1,
+                    "output": 2,
+                    "cacheRead": 3,
+                    "cacheWrite": 4,
+                    "reasoning": 7,
+                    "messageCount": 5,
+                    "turnCount": 6,
+                    "cost": 0.5,
+                }],
+                "totalCost": 0.5,
+            })
+        );
     }
 
     #[test]

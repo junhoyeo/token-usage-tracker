@@ -81,6 +81,7 @@ tokscale serve enable --url https://usage.example.com --qr
 | `GET /v1/events` | Yes | Server-sent events that report each usage check. |
 | `GET /v1/usage` | Yes | Subscription limits, as in `tokscale usage --json`, without emails or account IDs. |
 | `GET /v1/sessions` | Yes | The newest 500 sessions and all project totals. |
+| `GET /v1/hourly` | Yes | Usage for each hour of the last 31 days. |
 
 Send the token as `Authorization: Bearer <token>`.
 
@@ -97,11 +98,13 @@ Request `/v1/graph` again when `revision` changes. `stale` means the last check 
 
 `/v1/graph` and `/v1/events` answer at once with the last report when it is under 10 minutes old, and check for newer usage in the background. `checkedAt` says when that report was read, and a new `revision` follows if usage changed.
 
-`/v1/usage` and `/v1/sessions` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, and sessions are scanned at most once a minute. Both use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. `routes` in `/v1/health` lists what this version can share.
+`/v1/usage`, `/v1/sessions`, and `/v1/hourly` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, sessions are scanned at most once a minute, and hours at most every 5 minutes. They use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. `routes` in `/v1/health` lists what this version can share.
 
 A provider that is set up but could not be read, for example because its sign-in expired, is sent as `{"provider": "Claude", "metrics": [], "unavailable": true}`. The reason is not sent; `tokscale usage` shows it on the computer.
 
 Session rows match `tokscale sessions --json`, except that `workspacePath` is always `null` and `title` is `null` unless you pass `--titles`.
+
+Hours are totals from `tokscale hourly`, plus `reasoning`, without client or model names. `hour` is this computer's local time, such as `2026-12-23 14:00`, and hours without usage are left out. As in `tokscale hourly`, usage without a time of day counts at `00:00`.
 
 `schemaVersion` changes only when an existing field or route changes meaning. Ignore fields and events you don't recognize.
 
