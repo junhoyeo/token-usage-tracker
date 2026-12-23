@@ -279,31 +279,12 @@ enum Commands {
         no_spinner: bool,
     },
     #[command(about = "Share the graph report with a paired device on a private network")]
+    #[command(args_conflicts_with_subcommands = true)]
     Serve {
-        #[arg(
-            long,
-            value_name = "IP:PORT",
-            value_parser = commands::serve::parse_bind,
-            help = "Address to listen on. Repeat to add another [default: this computer only, or its Tailscale and private network addresses with --qr]"
-        )]
-        bind: Vec<std::net::SocketAddr>,
-        #[arg(
-            long,
-            value_name = "SECONDS",
-            default_value_t = commands::serve::DEFAULT_INTERVAL_SECS,
-            value_parser = clap::value_parser!(u64)
-                .range(commands::serve::MIN_INTERVAL_SECS..=commands::serve::MAX_INTERVAL_SECS),
-            help = "Seconds between usage checks while a device is connected"
-        )]
-        interval: u64,
+        #[command(subcommand)]
+        command: Option<commands::serve_background::ServeCommand>,
         #[command(flatten)]
-        clients: ClientFlags,
-        #[arg(long, help = "Display the address and access token as a QR code")]
-        qr: bool,
-        #[arg(long, help = "Include session titles, which can quote your prompts")]
-        titles: bool,
-        #[arg(long, help = "Replace the access token and unpair existing devices")]
-        reset_token: bool,
+        args: commands::serve::ServeArgs,
     },
     #[command(
         about = "Import historical usage from an aggregate export (clawdboard, ccusage) into tokscale JSON"
@@ -852,7 +833,7 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     match command {
         None | Some(Commands::Models { .. } | Commands::Monthly { .. }
             | Commands::Hourly { .. } | Commands::Clients { .. } | Commands::Graph { .. }
-            | Commands::Serve { .. }
+            | Commands::Serve { command: None, .. }
             | Commands::Tui { .. } | Commands::TimeMetrics { .. } | Commands::Sessions { .. }
             | Commands::WarmTuiCache
             | Commands::Wrapped { .. } | Commands::Config { .. }) => Ok(()),
@@ -1093,27 +1074,7 @@ fn main() -> Result<()> {
                 no_spinner,
             )
         }
-        Some(Commands::Serve {
-            bind,
-            interval,
-            clients,
-            qr,
-            titles,
-            reset_token,
-        }) => {
-            let clients = build_client_filter(clients, &cli.home);
-            run_serve_command(
-                commands::serve::ServeOptions {
-                    bind,
-                    interval: std::time::Duration::from_secs(interval),
-                    qr,
-                    titles,
-                    reset_token,
-                },
-                cli.home.clone(),
-                clients,
-            )
-        }
+        Some(Commands::Serve { command, args }) => run_serve_command(command, args, cli.home),
         Some(Commands::Import {
             file,
             format,
@@ -6922,11 +6883,43 @@ fn run_graph_command(
 }
 
 fn run_serve_command(
-    options: commands::serve::ServeOptions,
+    command: Option<commands::serve_background::ServeCommand>,
+    mut args: commands::serve::ServeArgs,
+    home_dir: Option<String>,
+) -> Result<()> {
+    use commands::serve_background::{self, ServeCommand};
+
+    let Some(command) = command else {
+        let clients = build_client_filter(std::mem::take(&mut args.clients), &home_dir);
+        let reports = serve_reports(home_dir, clients, args.titles);
+        return commands::serve::run(args, reports);
+    };
+    reject_unsupported_home_override(&home_dir, "serve in the background")?;
+    match command {
+        ServeCommand::Enable(args) => serve_background::enable(args),
+        ServeCommand::Status(args) => serve_background::status(args),
+        ServeCommand::Disable => serve_background::disable(),
+        ServeCommand::Run {
+            detach: true,
+            config_dir,
+        } => serve_background::run_detached(config_dir.as_deref()),
+        ServeCommand::Run { .. } => serve_background::run(|clients, titles| {
+            let clients = ClientFlags {
+                clients: clients
+                    .iter()
+                    .filter_map(|client| ClientFilter::from_filter_str(client))
+                    .collect(),
+            };
+            serve_reports(None, build_client_filter(clients, &None), titles)
+        }),
+    }
+}
+
+fn serve_reports(
     home_dir: Option<String>,
     clients: Option<Vec<String>>,
-) -> Result<()> {
-    let titles = options.titles;
+    titles: bool,
+) -> commands::serve::Reports {
     let graph = {
         let (home_dir, clients) = (home_dir.clone(), clients.clone());
         move || {
@@ -6951,15 +6944,12 @@ fn run_serve_command(
         anyhow::ensure!(home_dir.is_none(), "sessions do not support --home");
         serve_sessions(clients.clone(), titles)
     };
-    commands::serve::run(
-        options,
-        commands::serve::Reports {
-            graph: std::sync::Arc::new(graph),
-            sources: std::sync::Arc::new(sources),
-            usage: std::sync::Arc::new(serve_usage),
-            sessions: std::sync::Arc::new(sessions),
-        },
-    )
+    commands::serve::Reports {
+        graph: std::sync::Arc::new(graph),
+        sources: std::sync::Arc::new(sources),
+        usage: std::sync::Arc::new(serve_usage),
+        sessions: std::sync::Arc::new(sessions),
+    }
 }
 
 /// Identifies the state of every session file and database by path, size, and

@@ -127,13 +127,13 @@ struct SchedulerSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LaunchdService {
+pub(super) struct LaunchdService {
     domain: String,
     target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CapturedCommand {
+pub(super) struct CapturedCommand {
     command: String,
     status: String,
     exit_code: Option<i32>,
@@ -142,7 +142,7 @@ struct CapturedCommand {
 }
 
 impl CapturedCommand {
-    fn success(&self) -> bool {
+    pub(super) fn success(&self) -> bool {
         self.exit_code == Some(0)
     }
 }
@@ -774,7 +774,7 @@ fn install_scheduler(
             .first()
             .map(|(path, _)| path)
             .context("launchd scheduler is missing its plist")?;
-        activate_launchd_service(plist)?;
+        activate_launchd_service(&active_launchd_service(JOB_ID)?, plist)?;
     } else {
         for (program, args) in spec.install_commands {
             run_status_command(&program, &args)?;
@@ -923,11 +923,11 @@ fn reactivate_scheduler(
             .first()
             .map(|(path, _)| path)
             .context("launchd scheduler is missing its plist")?;
-        let service = active_launchd_service()?;
+        let service = active_launchd_service(JOB_ID)?;
         let (program, args) = launchd_print_command(&service);
         let current = capture_command(&program, &args)?;
         if verify_launchd_service(&service, &current).is_err() {
-            activate_launchd_service(plist)?;
+            activate_launchd_service(&service, plist)?;
         }
         return Ok(());
     }
@@ -1006,7 +1006,7 @@ fn render_launchd_spec(exe: &Path, settings: &AutosubmitSettings) -> Result<Sche
 // launchd does not read the user's shell profile. Include the Amp executable
 // directory selected at install time (for version managers) and common macOS
 // package locations, but never copy the full interactive PATH into a plist.
-fn launchd_path(home: &Path, amp: Option<&Path>) -> String {
+pub(super) fn launchd_path(home: &Path, amp: Option<&Path>) -> String {
     let mut path = String::from("/usr/bin:/bin:/usr/sbin:/sbin");
     let local_bin = home.join(".local/bin");
     for dir in [
@@ -1142,7 +1142,7 @@ fn render_systemd_spec(exe: &Path, settings: &AutosubmitSettings) -> Result<Sche
     })
 }
 
-fn systemd_user_dir() -> Result<PathBuf> {
+pub(super) fn systemd_user_dir() -> Result<PathBuf> {
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1361,19 +1361,19 @@ unsafe extern "C" {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn launchd_service_for_uid(uid: u32) -> LaunchdService {
+fn launchd_service_for_uid(uid: u32, job: &str) -> LaunchdService {
     let domain = format!("gui/{uid}");
-    let target = format!("{domain}/{JOB_ID}");
+    let target = format!("{domain}/{job}");
     LaunchdService { domain, target }
 }
 
 #[cfg(target_os = "macos")]
-fn active_launchd_service() -> Result<LaunchdService> {
-    Ok(launchd_service_for_uid(unsafe { geteuid() }))
+pub(super) fn active_launchd_service(job: &str) -> Result<LaunchdService> {
+    Ok(launchd_service_for_uid(unsafe { geteuid() }, job))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn active_launchd_service() -> Result<LaunchdService> {
+pub(super) fn active_launchd_service(_job: &str) -> Result<LaunchdService> {
     bail!("launchd scheduler is only available on macOS")
 }
 
@@ -1404,25 +1404,24 @@ fn launchd_print_command(service: &LaunchdService) -> (String, Vec<String>) {
     )
 }
 
-fn activate_launchd_service(plist: &Path) -> Result<()> {
-    let service = active_launchd_service()?;
-    let (program, args) = launchd_bootstrap_command(&service, plist);
+pub(super) fn activate_launchd_service(service: &LaunchdService, plist: &Path) -> Result<()> {
+    let (program, args) = launchd_bootstrap_command(service, plist);
     let bootstrap = capture_command(&program, &args)?;
     if !bootstrap.success() {
         return Err(command_failure("launchd bootstrap", &bootstrap));
     }
 
-    let (program, args) = launchd_print_command(&service);
+    let (program, args) = launchd_print_command(service);
     let verification = capture_command(&program, &args)?;
-    verify_launchd_service(&service, &verification)
+    verify_launchd_service(service, &verification)
 }
 
 fn deactivate_launchd_service() -> Result<()> {
-    let service = active_launchd_service()?;
+    let service = active_launchd_service(JOB_ID)?;
     bootout_launchd_service(&service, capture_command)
 }
 
-fn bootout_launchd_service(
+pub(super) fn bootout_launchd_service(
     service: &LaunchdService,
     mut capture: impl FnMut(&str, &[String]) -> Result<CapturedCommand>,
 ) -> Result<()> {
@@ -1499,7 +1498,7 @@ fn launchd_service_is_absent(service: &LaunchdService, captured: &CapturedComman
     })
 }
 
-fn capture_command(program: &str, args: &[String]) -> Result<CapturedCommand> {
+pub(super) fn capture_command(program: &str, args: &[String]) -> Result<CapturedCommand> {
     let command = command_display(program, args);
     let output = Command::new(program)
         .args(args)
@@ -1521,7 +1520,7 @@ fn command_display(program: &str, args: &[String]) -> String {
         .join(" ")
 }
 
-fn command_failure(action: &str, captured: &CapturedCommand) -> anyhow::Error {
+pub(super) fn command_failure(action: &str, captured: &CapturedCommand) -> anyhow::Error {
     anyhow!(
         "{action} failed: command `{}` exited with status {}; stdout: {}; stderr: {}",
         captured.command,
@@ -1590,7 +1589,10 @@ fn versioned_windows_managed_executable_path(
     ))
 }
 
-fn prepare_managed_scheduler_executable(source: &Path, managed: PathBuf) -> Result<PathBuf> {
+pub(super) fn prepare_managed_scheduler_executable(
+    source: &Path,
+    managed: PathBuf,
+) -> Result<PathBuf> {
     validate_scheduler_executable(source)?;
     let source_metadata = fs::metadata(source)
         .with_context(|| format!("Could not read tokscale executable at {}", source.display()))?;
@@ -1727,7 +1729,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r#"'\''"#))
 }
 
-fn xml_escape(value: &str) -> String {
+pub(super) fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1736,7 +1738,7 @@ fn xml_escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn systemd_escape_path(path: &Path) -> String {
+pub(super) fn systemd_escape_path(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "\\\\")
         .replace(' ', "\\x20")
@@ -1949,7 +1951,7 @@ mod tests {
 
     #[test]
     fn launchd_commands_target_the_active_user_domain() {
-        let service = launchd_service_for_uid(501);
+        let service = launchd_service_for_uid(501, JOB_ID);
         let plist = Path::new("/Users/alice/Library/LaunchAgents/ai.tokscale.autosubmit.plist");
 
         assert_eq!(service.domain, "gui/501");
@@ -1989,7 +1991,7 @@ mod tests {
 
     #[test]
     fn launchd_verification_requires_the_exact_service_target() {
-        let service = launchd_service_for_uid(501);
+        let service = launchd_service_for_uid(501, JOB_ID);
         let verified = CapturedCommand {
             command: "launchctl print gui/501/ai.tokscale.autosubmit".to_string(),
             status: "exit status: 0".to_string(),
@@ -2016,7 +2018,7 @@ mod tests {
 
     #[test]
     fn launchd_absence_is_idempotent_only_for_the_service_target() {
-        let service = launchd_service_for_uid(501);
+        let service = launchd_service_for_uid(501, JOB_ID);
         let absent = CapturedCommand {
             command: "launchctl print gui/501/ai.tokscale.autosubmit".to_string(),
             status: "exit status: 113".to_string(),
@@ -2052,7 +2054,7 @@ Please refer to `man launchctl` for explanation of the <domain-target> specifier
 
     #[test]
     fn launchd_bootout_uses_wait_when_supported() {
-        let service = launchd_service_for_uid(501);
+        let service = launchd_service_for_uid(501, JOB_ID);
         let mut calls = Vec::new();
         bootout_launchd_service(&service, |_, args| {
             calls.push(args.to_vec());
@@ -2064,7 +2066,7 @@ Please refer to `man launchctl` for explanation of the <domain-target> specifier
 
     #[test]
     fn launchd_bootout_polls_after_an_unsupported_wait_flag() {
-        let service = launchd_service_for_uid(501);
+        let service = launchd_service_for_uid(501, JOB_ID);
         let mut steps = [
             (
                 vec!["bootout", "--wait", &service.target],

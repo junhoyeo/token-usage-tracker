@@ -8,23 +8,53 @@ tokscale serve
 
 # Pair a phone: find this computer's Tailscale and private network addresses, and show a QR code
 tokscale serve --qr
+
+# Do the same in the background, and start again after every sign-in
+tokscale serve enable --qr
 ```
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--bind <IP:PORT>` | `127.0.0.1:17425`, or found automatically with `--qr` | Address to listen on. Repeat it to add another. |
+| `--bind <IP:PORT>` | `127.0.0.1:17425`, or found automatically with `--qr` or `enable` | Address to listen on. Repeat it to add another. |
 | `--interval <SECONDS>` | `30` | Time between usage checks, from 5 to 3600. |
 | `--client <CLIENTS>` | your default clients | Share only these clients. |
-| `--qr` | off | Show the addresses and access token as a QR code. |
+| `--qr` | off | Show the addresses and access token as text and a QR code. |
 | `--titles` | off | Include session titles. They can quote your prompts. |
-| `--reset-token` | off | Replace the access token. Existing devices must pair again. |
+| `--reset-token` | off | Replace the access token. Existing devices must pair again. While background sharing is on, pass it to `enable`. |
+
+`tokscale serve enable` takes the same options.
+
+## Background
+
+```bash
+tokscale serve enable --qr   # turn it on and pair a device
+tokscale serve status --qr   # check it, or pair another device
+tokscale serve disable       # stop it and remove it from sign-in
+```
+
+Background sharing is off until you enable it. It then starts at once, starts again when you sign in, and needs no administrator rights.
+
+| System | Starts with | After a crash |
+| --- | --- | --- |
+| macOS | a LaunchAgent, `ai.tokscale.serve` | restarts |
+| Linux | a systemd user service, `tokscale-serve.service` | restarts |
+| Windows | the current user's startup apps, as `TokscaleServe` | starts at the next sign-in |
+
+- Run `enable` again to change options. It replaces the earlier ones, and paired devices stay paired unless you pass `--reset-token`.
+- It runs its own copy of tokscale, so an upgrade does not interrupt it. After upgrading, run `enable` again to update that copy. `status` says when the copy is a different version.
+- It can start before the computer has a network. It looks for an address every 15 seconds.
+- Without `--bind`, it also shares on private networks you join later, such as public Wi-Fi. To share only through Tailscale, pass `--bind` with this computer's Tailscale address and port 17425.
+- Folders set only in a shell profile, such as `CODEX_HOME`, are not visible to a program started at sign-in. The configuration directory is kept from when you ran `enable`.
+- On Linux, a user service stops when you sign out. `loginctl enable-linger` keeps it running. Without a systemd user session, use `tokscale serve --qr`.
+- The log, `serve.log`, is in the `serve` folder of the [configuration directory](../README.md#configuration). It never contains the token.
+- Run `tokscale serve disable` before you uninstall tokscale.
 
 ## Access
 
 - Every usage route needs the access token. It is created on first use and saved as `serve-token.json` in the [configuration directory](../README.md#configuration). It cannot sign in to Tokscale, submit usage, or delete it.
 - Every route is read-only.
 - The server accepts loopback, private network, and Tailscale addresses. It refuses public addresses and `0.0.0.0`.
-- `--qr` without `--bind` listens on this computer's Tailscale address and private network address, whichever it finds. If the computer joins another network later, it adds that address too, as long as it is private. Pass `--bind` to choose only one.
+- `--qr` or `enable` without `--bind` listens on this computer's Tailscale address and private network address, whichever it finds. If the computer joins another network later, it adds that address too, as long as it is private. Pass `--bind` to choose only one.
 - A firewall can still block other devices. Windows asks separately about private and public networks, and marks many home Wi-Fi networks as public.
 - Traffic is plain HTTP. Tailscale encrypts it between devices. On a local network, use it only where you trust the other devices.
 - For HTTPS, keep the default address and put a reverse proxy with a valid certificate in front of it.
@@ -64,7 +94,7 @@ Session rows match `tokscale sessions --json`, except that `workspacePath` is al
 
 ## Pairing code
 
-The QR code holds this JSON. Try the URLs in order.
+The QR code holds this JSON. The same addresses and token are printed below it, for a device without a camera. Try the URLs in order.
 
 ```json
 {"type":"tokscale-serve","schemaVersion":1,"urls":["http://100.64.0.1:17425"],"token":"…"}

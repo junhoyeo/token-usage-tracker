@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use clap::Args;
 use futures::StreamExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame};
@@ -28,11 +29,11 @@ use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 const DEFAULT_PORT: u16 = 17425;
-pub const DEFAULT_INTERVAL_SECS: u64 = 30;
+const DEFAULT_INTERVAL_SECS: u64 = 30;
 /// Every check rescans the session sources, so a shorter interval mostly costs
 /// CPU on the machine that is doing the work being measured.
-pub const MIN_INTERVAL_SECS: u64 = 5;
-pub const MAX_INTERVAL_SECS: u64 = 3600;
+const MIN_INTERVAL_SECS: u64 = 5;
+const MAX_INTERVAL_SECS: u64 = 3600;
 
 const SCHEMA_VERSION: u32 = 1;
 const TOKEN_FILE: &str = "serve-token.json";
@@ -56,8 +57,10 @@ const SLOW_SCAN: Duration = Duration::from_secs(1);
 const REST_FACTOR: u32 = 4;
 const STALE_HEADER: &str = "tokscale-stale";
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
-/// How often `--qr` looks for a network this computer joined after starting.
+/// How often to look for a network this computer joined after starting.
 const ADDRESS_INTERVAL: Duration = Duration::from_secs(15);
+/// How soon a background server notices that it was turned off.
+const STOP_INTERVAL: Duration = Duration::from_millis(500);
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
@@ -69,12 +72,33 @@ pub struct Report {
     pub body: Vec<u8>,
 }
 
-pub struct ServeOptions {
-    /// Empty picks the addresses: see [`default_addresses`].
+#[derive(Args)]
+pub struct ServeArgs {
+    #[arg(
+        long,
+        value_name = "IP:PORT",
+        value_parser = parse_bind,
+        help = "Address to listen on. Repeat to add another [default: this computer only, or its Tailscale and private network addresses with --qr or enable]"
+    )]
     pub bind: Vec<SocketAddr>,
-    pub interval: Duration,
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_INTERVAL_SECS,
+        value_parser = clap::value_parser!(u64).range(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS),
+        help = "Seconds between usage checks while a device is connected"
+    )]
+    pub interval: u64,
+    #[command(flatten)]
+    pub clients: crate::ClientFlags,
+    #[arg(
+        long,
+        help = "Display the address and access token as text and a QR code"
+    )]
     pub qr: bool,
+    #[arg(long, help = "Include session titles, which can quote your prompts")]
     pub titles: bool,
+    #[arg(long, help = "Replace the access token and unpair existing devices")]
     pub reset_token: bool,
 }
 
@@ -471,7 +495,7 @@ fn is_private_address(ip: IpAddr) -> bool {
     }
 }
 
-pub fn parse_bind(value: &str) -> Result<SocketAddr, String> {
+fn parse_bind(value: &str) -> Result<SocketAddr, String> {
     let address: SocketAddr = value
         .parse()
         .map_err(|_| "expected an IP address and port, such as 127.0.0.1:17425".to_owned())?;
@@ -529,11 +553,11 @@ struct StoredToken {
     token: String,
 }
 
-fn token_path() -> PathBuf {
+pub(super) fn token_path() -> PathBuf {
     crate::paths::get_config_dir().join(TOKEN_FILE)
 }
 
-fn load_or_create_token(path: &Path, reset: bool) -> Result<String> {
+pub(super) fn load_or_create_token(path: &Path, reset: bool) -> Result<String> {
     if !reset {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -589,7 +613,6 @@ fn pairing_payload(addresses: &[SocketAddr], token: &str) -> String {
 
 fn print_pairing(addresses: &[SocketAddr], token: &str, qr: bool) -> Result<()> {
     use colored::Colorize;
-    use qrcode::render::unicode::Dense1x2;
 
     println!("\n  {}\n", "Tokscale - Serve".cyan());
     for address in addresses {
@@ -606,23 +629,37 @@ fn print_pairing(addresses: &[SocketAddr], token: &str, qr: bool) -> Result<()> 
         );
     }
     if qr {
-        let code = qrcode::QrCode::new(pairing_payload(addresses, token))
-            .context("Failed to generate QR code")?;
-        let image = code
-            .render::<Dense1x2>()
-            .dark_color(Dense1x2::Light)
-            .light_color(Dense1x2::Dark)
-            .quiet_zone(true)
-            .build();
-        println!(
-            "\n  {}\n",
-            "Anyone who scans this code can read your usage until you pass --reset-token.".yellow()
-        );
-        for line in image.lines() {
-            println!("  {line}");
-        }
+        print_code(addresses, token)?;
     }
     println!("\n  {}\n", "Press Ctrl+C to stop.".bright_black());
+    Ok(())
+}
+
+/// Shows what a device needs to pair, for scanning and for typing.
+pub(super) fn print_code(addresses: &[SocketAddr], token: &str) -> Result<()> {
+    use colored::Colorize;
+    use qrcode::render::unicode::Dense1x2;
+
+    let code = qrcode::QrCode::new(pairing_payload(addresses, token))
+        .context("Failed to generate QR code")?;
+    let image = code
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark)
+        .quiet_zone(true)
+        .build();
+    println!(
+        "\n  {}\n",
+        "Anyone with this code or token can read your usage until you pass --reset-token.".yellow()
+    );
+    for line in image.lines() {
+        println!("  {line}");
+    }
+    println!("\n  Without a camera, enter these on the device:\n");
+    for address in addresses {
+        println!("  Address  http://{address}");
+    }
+    println!("  Token    {token}");
     Ok(())
 }
 
@@ -665,10 +702,10 @@ async fn follow_addresses(
     mut known: Vec<SocketAddr>,
     interval: Duration,
     find: impl Fn() -> Vec<SocketAddr>,
-    mut added: impl FnMut(TcpListener, SocketAddr),
+    mut added: impl FnMut(Vec<(TcpListener, SocketAddr)>),
 ) {
     loop {
-        tokio::time::sleep(interval).await;
+        let mut listeners = Vec::new();
         for address in find() {
             if known.contains(&address) {
                 continue;
@@ -676,54 +713,72 @@ async fn follow_addresses(
             // A new address can take a moment to become usable; the next look tries again.
             if let Ok(listener) = TcpListener::bind(address).await {
                 known.push(address);
-                added(listener, address);
+                listeners.push((listener, address));
             }
         }
+        if !listeners.is_empty() {
+            added(listeners);
+        }
+        tokio::time::sleep(interval).await;
     }
 }
 
-pub fn run(options: ServeOptions, reports: Reports) -> Result<()> {
+/// Starts checking usage, so a report is ready before the first device asks.
+fn start(reports: Reports, interval: Duration, token: String) -> (Arc<Server>, Arc<Semaphore>) {
+    let server = Server::new(reports, interval, token);
+    tokio::spawn(Arc::clone(&server).keep_fresh());
+    let first = Arc::clone(&server);
+    tokio::spawn(async move { first.current().await });
+    (server, Arc::new(Semaphore::new(MAX_CONNECTIONS)))
+}
+
+pub fn run(args: ServeArgs, reports: Reports) -> Result<()> {
+    // The background server would keep accepting the token it started with.
+    anyhow::ensure!(
+        !args.reset_token || !super::serve_background::is_running(),
+        "Background sharing is on. Replace its token with `tokscale serve enable --reset-token`"
+    );
     // Only addresses found automatically are followed; `--bind` is an exact choice.
-    let follow = options.qr && options.bind.is_empty();
-    let bind = if options.bind.is_empty() {
-        default_addresses(options.qr, address_towards)?
+    let follow = args.qr && args.bind.is_empty();
+    let bind = if args.bind.is_empty() {
+        default_addresses(args.qr, address_towards)?
     } else {
-        options.bind
+        args.bind
     };
-    let token = load_or_create_token(&token_path(), options.reset_token)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let mut listeners = Vec::with_capacity(bind.len());
         for address in &bind {
-            listeners.push(
-                TcpListener::bind(address)
-                    .await
-                    .with_context(|| format!("Failed to listen on {address}"))?,
-            );
+            listeners.push(TcpListener::bind(address).await.with_context(|| {
+                if super::serve_background::is_running() {
+                    format!("Background sharing already uses {address}. Pair a device with `tokscale serve status --qr`")
+                } else {
+                    format!("Failed to listen on {address}")
+                }
+            })?);
         }
         let addresses = listeners
             .iter()
             .map(TcpListener::local_addr)
             .collect::<std::io::Result<Vec<_>>>()?;
-        print_pairing(&addresses, &token, options.qr)?;
-        let server = Server::new(reports, options.interval, token);
-        tokio::spawn(Arc::clone(&server).keep_fresh());
-        // Have a report ready before the first device asks.
-        let first = Arc::clone(&server);
-        tokio::spawn(async move { first.current().await });
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        // After listening, so a failed start does not replace the token.
+        let token = load_or_create_token(&token_path(), args.reset_token)?;
+        print_pairing(&addresses, &token, args.qr)?;
+        let (server, connections) = start(reports, Duration::from_secs(args.interval), token);
         if follow {
             let (server, connections) = (Arc::clone(&server), Arc::clone(&connections));
             tokio::spawn(follow_addresses(
                 addresses,
                 ADDRESS_INTERVAL,
                 || default_addresses(true, address_towards).unwrap_or_default(),
-                move |listener, address| {
-                    println!("  Now also sharing usage at http://{address}");
-                    tokio::spawn(accept(
-                        listener,
-                        Arc::clone(&server),
-                        Arc::clone(&connections),
-                    ));
+                move |listeners| {
+                    for (listener, address) in listeners {
+                        println!("  Now also sharing usage at http://{address}");
+                        tokio::spawn(accept(
+                            listener,
+                            Arc::clone(&server),
+                            Arc::clone(&connections),
+                        ));
+                    }
                 },
             ));
         }
@@ -735,6 +790,63 @@ pub fn run(options: ServeOptions, reports: Reports) -> Result<()> {
         .await;
         Ok(())
     })
+}
+
+/// Shares until `stop` returns true. Unlike [`run`], this keeps trying when an address
+/// is not available, because it can start before the computer has joined a network.
+/// `changed` receives every address in use, after each look that found another.
+pub(super) fn run_background(
+    bind: Vec<SocketAddr>,
+    interval: Duration,
+    reports: Reports,
+    changed: impl Fn(&[SocketAddr]),
+    stop: impl Fn() -> bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        bind.iter().all(|address| is_private_address(address.ip())),
+        "Background sharing accepts only loopback, private network, and Tailscale addresses"
+    );
+    let token = load_or_create_token(&token_path(), false)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let (server, connections) = start(reports, interval, token);
+        let mut shared = Vec::new();
+        let sharing = follow_addresses(
+            Vec::new(),
+            ADDRESS_INTERVAL,
+            || {
+                if bind.is_empty() {
+                    default_addresses(true, address_towards).unwrap_or_default()
+                } else {
+                    bind.clone()
+                }
+            },
+            |listeners| {
+                for (listener, address) in listeners {
+                    println!("Sharing usage at http://{address}");
+                    shared.push(address);
+                    tokio::spawn(accept(
+                        listener,
+                        Arc::clone(&server),
+                        Arc::clone(&connections),
+                    ));
+                }
+                changed(&shared);
+            },
+        );
+        let stopped = async {
+            while !stop() {
+                tokio::time::sleep(STOP_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            () = sharing => {}
+            () = stopped => {}
+        }
+    });
+    // A scan can take many seconds, and nobody is waiting for its result.
+    runtime.shutdown_background();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -877,14 +989,35 @@ mod tests {
                 2 => vec![],
                 _ => vec![shared, joined],
             },
-            |listener, address| sender.send((listener, address)).unwrap(),
+            |listeners| sender.send(listeners).unwrap(),
         );
         let _ = tokio::time::timeout(Duration::from_millis(300), follow).await;
         assert!(looks.load(Ordering::SeqCst) > 3);
-        let (_listener, address) = receiver.try_recv().unwrap();
-        assert_eq!(address, joined);
+        let listeners = receiver.try_recv().unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].1, joined);
         assert!(receiver.try_recv().is_err());
         assert!(tokio::net::TcpStream::connect(joined).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_address_in_use_is_shared_once_it_is_free() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = busy.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let follow = follow_addresses(
+            Vec::new(),
+            Duration::from_millis(5),
+            || vec![address],
+            |listeners| sender.send(listeners).unwrap(),
+        );
+        tokio::pin!(follow);
+        let _ = tokio::time::timeout(Duration::from_millis(100), &mut follow).await;
+        assert!(receiver.try_recv().is_err());
+        drop(busy);
+        let _ = tokio::time::timeout(Duration::from_millis(300), &mut follow).await;
+        assert_eq!(receiver.try_recv().unwrap()[0].1, address);
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

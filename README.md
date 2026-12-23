@@ -690,9 +690,14 @@ Share your usage with a phone or another device you pair, directly from your com
 ```bash
 # Pair a phone over Tailscale or your home network
 tokscale serve --qr
+
+# Keep sharing in the background, also after a restart
+tokscale serve enable --qr
+tokscale serve status
+tokscale serve disable
 ```
 
-The server is read-only, needs its own access token, and accepts only loopback, private network, and Tailscale addresses. See [Serve](docs/serve.md) for options, HTTPS, and the routes a client can use.
+The server is read-only, needs its own access token, and accepts only loopback, private network, and Tailscale addresses. See [Serve](docs/serve.md) for options, background sharing, HTTPS, and the routes a client can use.
 
 ### Cursor IDE Commands
 
