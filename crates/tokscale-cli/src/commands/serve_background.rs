@@ -80,6 +80,8 @@ struct Background {
     version: String,
     /// Empty follows this computer's Tailscale and private network addresses.
     bind: Vec<SocketAddr>,
+    /// The reverse proxy devices connect through, if any.
+    url: Option<String>,
     interval_seconds: u64,
     /// Empty uses the default clients at the time of each start.
     clients: Vec<String>,
@@ -99,11 +101,18 @@ struct StatusOutput {
     enabled: bool,
     running: bool,
     addresses: Vec<SocketAddr>,
+    url: Option<String>,
     version: Option<String>,
     outdated: bool,
     interval_seconds: Option<u64>,
     clients: Vec<String>,
     titles: bool,
+}
+
+impl StatusOutput {
+    fn pairing_urls(&self) -> Vec<String> {
+        serve::pairing_urls(&self.addresses, self.url.as_deref())
+    }
 }
 
 struct Store {
@@ -234,6 +243,7 @@ impl Store {
             enabled: state.is_some(),
             running,
             addresses,
+            url: state.as_ref().and_then(|state| state.url.clone()),
             outdated: state.as_ref().is_some_and(|state| state.version != VERSION),
             version: state.as_ref().map(|state| state.version.clone()),
             interval_seconds: state.as_ref().map(|state| state.interval_seconds),
@@ -319,7 +329,12 @@ pub fn enable(args: ServeArgs) -> Result<()> {
     let state = Background {
         id: uuid::Uuid::new_v4().simple().to_string(),
         version: VERSION.to_owned(),
-        bind: args.bind,
+        bind: if args.url.is_some() && args.bind.is_empty() {
+            vec![serve::local_address()]
+        } else {
+            args.bind
+        },
+        url: args.url,
         interval_seconds: args.interval,
         clients: args
             .clients
@@ -360,7 +375,7 @@ pub fn enable(args: ServeArgs) -> Result<()> {
     println!("\n  Background sharing is on. It starts again when you sign in.\n");
     print_running(&status, &store);
     if args.qr && !status.addresses.is_empty() {
-        serve::print_code(&status.addresses, &token)?;
+        serve::print_code(&status.pairing_urls(), &token)?;
         println!();
     } else {
         println!("\n  Pair a device: tokscale serve status --qr");
@@ -400,7 +415,7 @@ pub fn status(args: StatusArgs) -> Result<()> {
             "There is no address to pair with yet"
         );
         let token = serve::load_or_create_token(&serve::token_path(), false)?;
-        serve::print_code(&status.addresses, &token)?;
+        serve::print_code(&status.pairing_urls(), &token)?;
     }
     println!();
     Ok(())
@@ -409,6 +424,9 @@ pub fn status(args: StatusArgs) -> Result<()> {
 fn print_running(status: &StatusOutput, store: &Store) {
     for address in &status.addresses {
         println!("  Sharing usage at http://{address}");
+    }
+    if let Some(url) = &status.url {
+        println!("  Devices connect through {url}");
     }
     if !status.running {
         println!(
@@ -746,6 +764,7 @@ mod tests {
             id: id.to_owned(),
             version: VERSION.to_owned(),
             bind: vec!["192.168.1.5:17425".parse().unwrap()],
+            url: None,
             interval_seconds: 30,
             clients: vec!["codex".to_owned()],
             titles: false,
@@ -813,6 +832,17 @@ mod tests {
         let status = store.status().unwrap();
         assert!(status.running);
         assert_eq!(status.addresses, state.bind);
+
+        assert_eq!(status.pairing_urls(), ["http://192.168.1.5:17425"]);
+
+        let url = "https://usage.example.com".to_owned();
+        let proxied = Background {
+            url: Some(url.clone()),
+            ..state.clone()
+        };
+        store.write_state(&proxied).unwrap();
+        assert_eq!(store.status().unwrap().pairing_urls(), [url]);
+        store.write_state(&state).unwrap();
 
         store.write_addresses("earlier", &state.bind).unwrap();
         assert!(store.status().unwrap().addresses.is_empty());

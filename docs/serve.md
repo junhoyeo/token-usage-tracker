@@ -16,6 +16,7 @@ tokscale serve enable --qr
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--bind <IP:PORT>` | `127.0.0.1:17425`, or found automatically with `--qr` or `enable` | Address to listen on. Repeat it to add another. |
+| `--url <HTTPS_URL>` | none | Address of your own HTTPS reverse proxy, shown for pairing. See [HTTPS](#https). |
 | `--interval <SECONDS>` | `30` | Time between usage checks, from 5 to 3600. |
 | `--client <CLIENTS>` | your default clients | Share only these clients. |
 | `--qr` | off | Show the addresses and access token as text and a QR code. |
@@ -57,7 +58,19 @@ Background sharing is off until you enable it. It then starts at once, starts ag
 - `--qr` or `enable` without `--bind` listens on this computer's Tailscale address and private network address, whichever it finds. If the computer joins another network later, it adds that address too, as long as it is private. Pass `--bind` to choose only one.
 - A firewall can still block other devices. Windows asks separately about private and public networks, and marks many home Wi-Fi networks as public.
 - Traffic is plain HTTP. Tailscale encrypts it between devices. On a local network, use it only where you trust the other devices.
-- For HTTPS, keep the default address and put a reverse proxy with a valid certificate in front of it.
+
+### HTTPS
+
+You don't need this for Tailscale or a home network you trust. If you already run a reverse proxy on this computer, devices can connect through it:
+
+```bash
+tokscale serve enable --url https://usage.example.com --qr
+```
+
+- Tokscale then listens on `127.0.0.1:17425` only. The QR code and text show the HTTPS address.
+- The proxy needs a certificate that the device trusts. It must forward every path to that port, keep the `Authorization` header, and allow `/v1/events` to stay open.
+- Tokscale doesn't create a certificate or configure the proxy, and it doesn't check that the address works.
+- An address on the public internet is reachable by anyone, so the access token is all that protects your usage. Keep it private.
 
 ## Routes
 

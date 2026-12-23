@@ -83,6 +83,13 @@ pub struct ServeArgs {
     pub bind: Vec<SocketAddr>,
     #[arg(
         long,
+        value_name = "HTTPS_URL",
+        value_parser = parse_url,
+        help = "Address of your own HTTPS reverse proxy, shown for pairing. Listens on this computer only, unless --bind is given"
+    )]
+    pub url: Option<String>,
+    #[arg(
+        long,
         value_name = "SECONDS",
         default_value_t = DEFAULT_INTERVAL_SECS,
         value_parser = clap::value_parser!(u64).range(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS),
@@ -425,6 +432,8 @@ impl Server {
             HeaderValue::from_static("text/event-stream"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // nginx would otherwise hold events back until its buffer is full.
+        headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
         response
     }
 }
@@ -505,6 +514,40 @@ fn parse_bind(value: &str) -> Result<SocketAddr, String> {
     Ok(address)
 }
 
+/// The origin of a reverse proxy. It is only shown for pairing, so a mistake would not
+/// appear until a device fails to connect.
+fn parse_url(value: &str) -> Result<String, String> {
+    reqwest::Url::parse(value)
+        .ok()
+        .filter(|url| {
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .map(|url| url.origin().ascii_serialization())
+        .ok_or_else(|| {
+            "expected an HTTPS address without a path, such as https://usage.example.com".to_owned()
+        })
+}
+
+pub(super) fn local_address() -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, DEFAULT_PORT).into()
+}
+
+/// What a device connects to: the reverse proxy when there is one, or this server.
+pub(super) fn pairing_urls(addresses: &[SocketAddr], url: Option<&str>) -> Vec<String> {
+    match url {
+        Some(url) => vec![url.to_owned()],
+        None => addresses
+            .iter()
+            .map(|address| format!("http://{address}"))
+            .collect(),
+    }
+}
+
 /// The address this computer uses to reach `target`. Connecting a UDP socket only
 /// asks the system for a route; it sends nothing.
 fn address_towards(target: Ipv4Addr) -> Option<IpAddr> {
@@ -535,7 +578,7 @@ fn default_addresses(
     route: impl Fn(Ipv4Addr) -> Option<IpAddr>,
 ) -> Result<Vec<SocketAddr>> {
     if !qr {
-        return Ok(vec![(Ipv4Addr::LOCALHOST, DEFAULT_PORT).into()]);
+        return Ok(vec![local_address()]);
     }
     let addresses = shareable_addresses(route);
     anyhow::ensure!(
@@ -597,11 +640,7 @@ pub(super) fn load_or_create_token(path: &Path, reset: bool) -> Result<String> {
     Ok(token)
 }
 
-fn pairing_payload(addresses: &[SocketAddr], token: &str) -> String {
-    let urls: Vec<_> = addresses
-        .iter()
-        .map(|address| format!("http://{address}"))
-        .collect();
+fn pairing_payload(urls: &[String], token: &str) -> String {
     serde_json::json!({
         "type": "tokscale-serve",
         "schemaVersion": SCHEMA_VERSION,
@@ -611,7 +650,7 @@ fn pairing_payload(addresses: &[SocketAddr], token: &str) -> String {
     .to_string()
 }
 
-fn print_pairing(addresses: &[SocketAddr], token: &str, qr: bool) -> Result<()> {
+fn print_pairing(addresses: &[SocketAddr], url: Option<&str>, token: &str, qr: bool) -> Result<()> {
     use colored::Colorize;
 
     println!("\n  {}\n", "Tokscale - Serve".cyan());
@@ -622,26 +661,28 @@ fn print_pairing(addresses: &[SocketAddr], token: &str, qr: bool) -> Result<()> 
         "  {}",
         format!("Access token: {}", token_path().display()).bright_black()
     );
-    if addresses.iter().all(|address| address.ip().is_loopback()) {
+    if let Some(url) = url {
+        println!("  Devices connect through {}", url.bold());
+    } else if addresses.iter().all(|address| address.ip().is_loopback()) {
         println!(
             "  {}",
             "Only this computer can connect. To pair a phone, pass --qr.".bright_black()
         );
     }
     if qr {
-        print_code(addresses, token)?;
+        print_code(&pairing_urls(addresses, url), token)?;
     }
     println!("\n  {}\n", "Press Ctrl+C to stop.".bright_black());
     Ok(())
 }
 
 /// Shows what a device needs to pair, for scanning and for typing.
-pub(super) fn print_code(addresses: &[SocketAddr], token: &str) -> Result<()> {
+pub(super) fn print_code(urls: &[String], token: &str) -> Result<()> {
     use colored::Colorize;
     use qrcode::render::unicode::Dense1x2;
 
-    let code = qrcode::QrCode::new(pairing_payload(addresses, token))
-        .context("Failed to generate QR code")?;
+    let code =
+        qrcode::QrCode::new(pairing_payload(urls, token)).context("Failed to generate QR code")?;
     let image = code
         .render::<Dense1x2>()
         .dark_color(Dense1x2::Light)
@@ -656,8 +697,8 @@ pub(super) fn print_code(addresses: &[SocketAddr], token: &str) -> Result<()> {
         println!("  {line}");
     }
     println!("\n  Without a camera, enter these on the device:\n");
-    for address in addresses {
-        println!("  Address  http://{address}");
+    for url in urls {
+        println!("  Address  {url}");
     }
     println!("  Token    {token}");
     Ok(())
@@ -739,9 +780,10 @@ pub fn run(args: ServeArgs, reports: Reports) -> Result<()> {
         "Background sharing is on. Replace its token with `tokscale serve enable --reset-token`"
     );
     // Only addresses found automatically are followed; `--bind` is an exact choice.
-    let follow = args.qr && args.bind.is_empty();
+    let shared = args.qr && args.url.is_none();
+    let follow = shared && args.bind.is_empty();
     let bind = if args.bind.is_empty() {
-        default_addresses(args.qr, address_towards)?
+        default_addresses(shared, address_towards)?
     } else {
         args.bind
     };
@@ -762,7 +804,7 @@ pub fn run(args: ServeArgs, reports: Reports) -> Result<()> {
             .collect::<std::io::Result<Vec<_>>>()?;
         // After listening, so a failed start does not replace the token.
         let token = load_or_create_token(&token_path(), args.reset_token)?;
-        print_pairing(&addresses, &token, args.qr)?;
+        print_pairing(&addresses, args.url.as_deref(), &token, args.qr)?;
         let (server, connections) = start(reports, Duration::from_secs(args.interval), token);
         if follow {
             let (server, connections) = (Arc::clone(&server), Arc::clone(&connections));
@@ -1363,7 +1405,7 @@ mod tests {
     #[test]
     fn pairing_code_carries_every_address_and_the_serve_token() {
         let addresses = ["100.64.0.1:17425", "192.168.1.9:17425"].map(|a| a.parse().unwrap());
-        let payload = pairing_payload(&addresses, TOKEN);
+        let payload = pairing_payload(&pairing_urls(&addresses, None), TOKEN);
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(payload["type"], "tokscale-serve");
         assert_eq!(
@@ -1371,5 +1413,35 @@ mod tests {
             serde_json::json!(["http://100.64.0.1:17425", "http://192.168.1.9:17425"])
         );
         assert_eq!(payload["token"], TOKEN);
+
+        let proxy = "https://usage.example.com";
+        assert_eq!(pairing_urls(&addresses, Some(proxy)), [proxy]);
+    }
+
+    #[test]
+    fn a_proxy_address_is_an_https_origin() {
+        for (typed, origin) in [
+            ("https://usage.example.com", "https://usage.example.com"),
+            (
+                "https://Usage.Example.com:443/",
+                "https://usage.example.com",
+            ),
+            (
+                "https://pc.tail1234.ts.net:8443",
+                "https://pc.tail1234.ts.net:8443",
+            ),
+        ] {
+            assert_eq!(parse_url(typed).as_deref(), Ok(origin));
+        }
+        for refused in [
+            "usage.example.com",
+            "http://usage.example.com",
+            "https://me:secret@usage.example.com",
+            "https://usage.example.com/tokscale",
+            "https://usage.example.com/?a=1",
+            "https://",
+        ] {
+            assert!(parse_url(refused).is_err(), "{refused}");
+        }
     }
 }
