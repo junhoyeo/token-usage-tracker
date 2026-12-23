@@ -4855,7 +4855,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 .iter()
                 .chain(openclaw_transcripts.iter().copied()),
         );
-        let openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
+        let mut openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
             .openclaw_dbs
             .par_iter()
             .map(|db_path| {
@@ -4879,7 +4879,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 (db_path.clone(), outcome)
             })
             .collect();
-        let openclaw_jsonl_outcomes: Vec<(PathBuf, CachedParseOutcome)> = openclaw_transcripts
+        let mut openclaw_jsonl_outcomes: Vec<(PathBuf, CachedParseOutcome)> = openclaw_transcripts
             .par_iter()
             .map(|path| {
                 let mut outcome = load_or_parse_source(
@@ -4893,9 +4893,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 ((*path).clone(), outcome)
             })
             .collect();
+        sessions::openclaw::apply_session_titles(
+            openclaw_db_outcomes
+                .iter_mut()
+                .map(|(path, outcome)| (path.as_path(), outcome.messages.as_mut_slice())),
+            openclaw_jsonl_outcomes
+                .iter_mut()
+                .map(|(path, outcome)| (path.as_path(), outcome.messages.as_mut_slice())),
+        );
         let mut openclaw_seen: HashSet<String> = HashSet::new();
-        // Codex thread id -> the OpenClaw session that mirrored it.
-        let mut mirrored_thread_sessions: HashMap<String, String> = HashMap::new();
+        // Codex thread id -> the OpenClaw session that mirrored it and its title.
+        let mut mirrored_thread_sessions = HashMap::new();
         for (path, outcome) in openclaw_db_outcomes
             .into_iter()
             .chain(openclaw_jsonl_outcomes)
@@ -4908,7 +4916,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 {
                     mirrored_thread_sessions
                         .entry(mirror.thread.to_string())
-                        .or_insert_with(|| message.session_id.to_string());
+                        .or_insert_with(|| {
+                            (message.session_id.clone(), message.session_title.clone())
+                        });
                     if recorded_codex_turns.covers(mirror.thread, mirror.turn) {
                         continue;
                     }
@@ -4924,11 +4934,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
         for mut message in rollout_messages {
-            if let Some(session_id) = mirrored_thread_sessions
-                .get(message.session_id.as_str())
-                .cloned()
+            if let Some((session_id, title)) =
+                mirrored_thread_sessions.get(message.session_id.as_str())
             {
-                message.session_id = session_id.into();
+                message.session_id.clone_from(session_id);
+                message.session_title.clone_from(title);
             }
             if should_keep_deduped_message(&mut openclaw_seen, &message) {
                 all_messages.push(message);
@@ -21042,6 +21052,24 @@ mod tests {
         keys
     }
 
+    fn create_openclaw_titled_node(conn: &rusqlite::Connection, session_id: &str, entry: &str) {
+        conn.execute_batch(
+            "CREATE TABLE session_nodes (
+               session_key TEXT PRIMARY KEY,
+               current_session_id TEXT NOT NULL,
+               entry_json TEXT NOT NULL
+             );
+             CREATE INDEX idx_agent_session_nodes_current_session_id
+               ON session_nodes(current_session_id);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_nodes VALUES ('agent:main:main', ?1, ?2)",
+            [session_id, entry],
+        )
+        .unwrap();
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_parse_all_messages_counts_openclaw_sqlite_only_usage_across_agents() {
@@ -21113,6 +21141,183 @@ mod tests {
         assert_eq!(parsed.counts.get(ClientId::OpenClaw), 2);
         assert_eq!(parsed.messages.len(), 2);
         assert!(parsed.messages.iter().all(|m| m.client == "openclaw"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_titles_resolve_across_mixed_sqlite_and_legacy_usage() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+        let mirrored = openclaw_assistant_event("a1", 10, 2, 1_756_548_001_000);
+        let db = seed_openclaw_agent_db(
+            home,
+            "main",
+            "cleared",
+            None,
+            std::slice::from_ref(&mirrored),
+        );
+        let conn = rusqlite::Connection::open(db).unwrap();
+        create_openclaw_titled_node(&conn, "cleared", "{}");
+        conn.execute_batch(
+            "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+             INSERT INTO session_windows (session_id, session_key, created_at, updated_at, display_name)
+               VALUES ('archived', 'agent:main:main', 1, 1, 'Saved historical title');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let root = home.join(".openclaw/agents");
+        let main = root.join("main/sessions");
+        let other = root.join("other/sessions");
+        for dir in [&main, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            main.join("sessions.json"),
+            r#"{
+              "agent:main:main":{"sessionId":"cleared","label":"Stale legacy title"},
+              "agent:main:legacy":{"sessionId":"legacy","label":"Legacy-only title"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("cleared.jsonl"),
+            [
+                mirrored,
+                openclaw_assistant_event("a2", 20, 2, 1_756_548_002_000),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("archived.jsonl.reset.2026-08-30T10-00-00.000Z"),
+            openclaw_assistant_event("b1", 30, 2, 1_756_548_003_000),
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("legacy.jsonl"),
+            openclaw_assistant_event("c1", 40, 2, 1_756_548_004_000),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("sessions.json"),
+            r#"{"agent:other:main":{"sessionId":"cleared","label":"Other agent title"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("cleared.jsonl"),
+            openclaw_assistant_event("d1", 50, 2, 1_756_548_005_000),
+        )
+        .unwrap();
+
+        let settings = scanner::ScannerSettings {
+            extra_scan_paths: std::collections::BTreeMap::from([(
+                "openclaw".to_string(),
+                vec![root.join("other/../main/sessions")],
+            )]),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut messages = Vec::new();
+            crate::parse_all_messages_streaming(
+                home.to_str().unwrap(),
+                &["openclaw".into()],
+                None,
+                false,
+                &settings,
+                SourceCachePolicy::Persistent,
+                &mut messages,
+            );
+            messages.sort_by_key(|message| message.tokens.input);
+            let rows: Vec<_> = messages
+                .iter()
+                .map(|message| (message.tokens.input, message.session_title.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (10, None),
+                    (20, None),
+                    (30, Some("Saved historical title")),
+                    (40, Some("Legacy-only title")),
+                    (50, Some("Other agent title")),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_titles_keep_sqlite_stores_separate_when_sessions_are_shared() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+        for (agent, title, input) in [("first", "First title", 11), ("second", "Second title", 22)]
+        {
+            let event = openclaw_assistant_event(agent, input, 2, 1_756_548_001_000);
+            let db = seed_openclaw_agent_db(home, agent, agent, None, &[event]);
+            let conn = rusqlite::Connection::open(db).unwrap();
+            create_openclaw_titled_node(
+                &conn,
+                agent,
+                &serde_json::json!({"title": title}).to_string(),
+            );
+            if agent == "first" {
+                conn.execute_batch(
+                    "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+                     INSERT INTO session_windows (session_id, session_key, created_at, updated_at, display_name)
+                       VALUES ('old', 'agent:first:main', 1, 1, 'First historical title');",
+                )
+                .unwrap();
+            }
+        }
+        let root = home.join(".openclaw/agents");
+        let shared = root.join("first/sessions");
+        let linked = root.join("second/sessions");
+        std::fs::create_dir_all(&shared).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shared, &linked).unwrap();
+        #[cfg(not(unix))]
+        std::os::windows::fs::symlink_dir(&shared, &linked).unwrap();
+        std::fs::write(
+            shared.join("legacy.jsonl"),
+            openclaw_assistant_event("legacy", 33, 2, 1_756_548_001_000),
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("sessions.json"),
+            r#"{"agent:first:main":{"sessionId":"legacy","label":"Shared legacy title"}}"#,
+        )
+        .unwrap();
+        let archive = root.join("first/session-sqlite-import-archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(
+            archive.join("archive-tier.old.jsonl.imported-2026-08-30T10-00-00.000Z"),
+            openclaw_assistant_event("old", 44, 2, 1_756_548_001_000),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            let mut messages =
+                parse_all_messages_with_pricing(home.to_str().unwrap(), &["openclaw".into()], None);
+            messages.sort_by_key(|message| message.tokens.input);
+            let rows: Vec<_> = messages
+                .iter()
+                .map(|message| (message.tokens.input, message.session_title.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (11, Some("First title")),
+                    (22, Some("Second title")),
+                    (33, None),
+                    (44, Some("First historical title")),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -21252,6 +21457,11 @@ mod tests {
         // Keep every commit in the WAL, the way a running gateway between
         // checkpoints does, so the main file never changes.
         conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        create_openclaw_titled_node(
+            &conn,
+            "sess-a",
+            r#"{"label":" First title ","displayName":"Generated title"}"#,
+        );
         insert_session_window(
             &conn,
             "sess-a",
@@ -21259,6 +21469,12 @@ mod tests {
             Some("claude-opus-4-6"),
             None,
         );
+        conn.execute_batch(
+            "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+             UPDATE session_windows SET display_name = 'Saved window title'
+             WHERE session_id = 'sess-a';",
+        )
+        .unwrap();
         insert_event(
             &conn,
             "sess-a",
@@ -21283,8 +21499,39 @@ mod tests {
             openclaw_dedup_keys(&first),
             vec!["openclaw:a1:1756548001000:100:50"]
         );
+        assert_eq!(first[0].session_title.as_deref(), Some("First title"));
         let main_len_before = std::fs::metadata(&db_path).unwrap().len();
 
+        // A title-only commit must invalidate the warm parse as well.
+        conn.execute(
+            "UPDATE session_nodes SET entry_json = ?",
+            [r#"{"displayName":"Generated title"}"#],
+        )
+        .unwrap();
+        let renamed = parse_all_messages_with_pricing(
+            home.to_str().unwrap(),
+            &["openclaw".to_string()],
+            None,
+        );
+        assert_eq!(openclaw_dedup_keys(&renamed), openclaw_dedup_keys(&first));
+        assert_eq!(renamed[0].session_title.as_deref(), Some("Generated title"));
+
+        conn.execute("UPDATE session_nodes SET entry_json = '{}'", [])
+            .unwrap();
+        let cleared = parse_all_messages_with_pricing(
+            home.to_str().unwrap(),
+            &["openclaw".to_string()],
+            None,
+        );
+        assert_eq!(openclaw_dedup_keys(&cleared), openclaw_dedup_keys(&first));
+        assert!(cleared[0].session_title.is_none());
+
+        // Resetting the logical key gives the new window its own title.
+        conn.execute(
+            "UPDATE session_nodes SET current_session_id = 'sess-b', entry_json = ?",
+            [r#"{"title":"New window title"}"#],
+        )
+        .unwrap();
         insert_event(
             &conn,
             "sess-a",
@@ -21312,6 +21559,9 @@ mod tests {
                 "openclaw:a2:1756548002000:20:10"
             ]
         );
+        assert!(refreshed
+            .iter()
+            .all(|row| row.session_title.as_deref() == Some("Saved window title")));
         drop(conn);
     }
 
@@ -21486,7 +21736,7 @@ mod tests {
         )
         .unwrap();
 
-        seed_openclaw_agent_db(
+        let db_path = seed_openclaw_agent_db(
             home,
             "main",
             "sess-codex",
@@ -21503,6 +21753,11 @@ mod tests {
                 // A turn this session ran on OpenClaw's own runtime afterwards.
                 openclaw_assistant_event("a2", 30, 10, 1_756_548_009_000),
             ],
+        );
+        create_openclaw_titled_node(
+            &rusqlite::Connection::open(&db_path).unwrap(),
+            "sess-codex",
+            r#"{"title":"OpenClaw session","label":"Old label"}"#,
         );
 
         let expected = vec![
@@ -21537,6 +21792,11 @@ mod tests {
             None,
         );
         assert_eq!(openclaw_usage_by_client_session(&warm), expected);
+        for rows in [&cold, &warm] {
+            assert!(rows
+                .iter()
+                .all(|message| message.session_title.as_deref() == Some("OpenClaw session")));
+        }
 
         let parsed = parse_local_clients(LocalParseOptions {
             home_dir: Some(home.to_str().unwrap().to_string()),
