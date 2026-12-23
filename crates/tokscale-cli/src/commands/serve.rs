@@ -46,6 +46,8 @@ const QUOTA_INTERVAL: Duration = Duration::from_secs(900);
 const SESSIONS_INTERVAL: Duration = Duration::from_secs(60);
 const STALE_HEADER: &str = "tokscale-stale";
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
+/// How often `--qr` looks for a network this computer joined after starting.
+const ADDRESS_INTERVAL: Duration = Duration::from_secs(15);
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
@@ -587,7 +589,33 @@ async fn accept(listener: TcpListener, server: Arc<Server>, connections: Arc<Sem
     }
 }
 
+/// Adds a listener for each address this computer gains while running, such as
+/// after joining Wi-Fi or getting a new address. Earlier listeners stay, so a
+/// network that comes back keeps working.
+async fn follow_addresses(
+    mut known: Vec<SocketAddr>,
+    interval: Duration,
+    find: impl Fn() -> Vec<SocketAddr>,
+    mut added: impl FnMut(TcpListener, SocketAddr),
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        for address in find() {
+            if known.contains(&address) {
+                continue;
+            }
+            // A new address can take a moment to become usable; the next look tries again.
+            if let Ok(listener) = TcpListener::bind(address).await {
+                known.push(address);
+                added(listener, address);
+            }
+        }
+    }
+}
+
 pub fn run(options: ServeOptions, reports: Reports) -> Result<()> {
+    // Only addresses found automatically are followed; `--bind` is an exact choice.
+    let follow = options.qr && options.bind.is_empty();
     let bind = if options.bind.is_empty() {
         default_addresses(options.qr, address_towards)?
     } else {
@@ -611,6 +639,22 @@ pub fn run(options: ServeOptions, reports: Reports) -> Result<()> {
         let server = Server::new(reports, options.interval, token);
         tokio::spawn(Arc::clone(&server).keep_fresh());
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        if follow {
+            let (server, connections) = (Arc::clone(&server), Arc::clone(&connections));
+            tokio::spawn(follow_addresses(
+                addresses,
+                ADDRESS_INTERVAL,
+                || default_addresses(true, address_towards).unwrap_or_default(),
+                move |listener, address| {
+                    println!("  Now also sharing usage at http://{address}");
+                    tokio::spawn(accept(
+                        listener,
+                        Arc::clone(&server),
+                        Arc::clone(&connections),
+                    ));
+                },
+            ));
+        }
         futures::future::join_all(
             listeners
                 .into_iter()
@@ -740,6 +784,34 @@ mod tests {
     fn without_a_pairing_code_only_this_computer_can_connect() {
         let addresses = default_addresses(false, |_| panic!("no route is needed")).unwrap();
         assert_eq!(addresses, ["127.0.0.1:17425".parse().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_network_joined_later_is_shared_once() {
+        // Port 0 stands for an address that is already shared; the spare one appears later.
+        let shared: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let spare = std::net::TcpListener::bind(shared).unwrap();
+        let joined = spare.local_addr().unwrap();
+        drop(spare);
+        let looks = AtomicUsize::new(0);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let follow = follow_addresses(
+            vec![shared],
+            Duration::from_millis(5),
+            || match looks.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![shared],
+                // Losing every network must not drop or repeat a listener.
+                2 => vec![],
+                _ => vec![shared, joined],
+            },
+            |listener, address| sender.send((listener, address)).unwrap(),
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(300), follow).await;
+        assert!(looks.load(Ordering::SeqCst) > 3);
+        let (_listener, address) = receiver.try_recv().unwrap();
+        assert_eq!(address, joined);
+        assert!(receiver.try_recv().is_err());
+        assert!(tokio::net::TcpStream::connect(joined).await.is_ok());
     }
 
     #[tokio::test]

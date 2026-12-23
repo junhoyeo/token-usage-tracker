@@ -24,7 +24,8 @@ tokscale serve --qr
 - Every usage route needs the access token. It is created on first use and saved as `serve-token.json` in the [configuration directory](../README.md#configuration). It cannot sign in to Tokscale, submit usage, or delete it.
 - Every route is read-only.
 - The server accepts loopback, private network, and Tailscale addresses. It refuses public addresses and `0.0.0.0`.
-- `--qr` without `--bind` listens on this computer's Tailscale address and private network address, whichever it finds. Pass `--bind` to choose only one.
+- `--qr` without `--bind` listens on this computer's Tailscale address and private network address, whichever it finds. If the computer joins another network later, it adds that address too, as long as it is private. Pass `--bind` to choose only one.
+- A firewall can still block other devices. Windows asks separately about private and public networks, and marks many home Wi-Fi networks as public.
 - Traffic is plain HTTP. Tailscale encrypts it between devices. On a local network, use it only where you trust the other devices.
 - For HTTPS, keep the default address and put a reverse proxy with a valid certificate in front of it.
 
