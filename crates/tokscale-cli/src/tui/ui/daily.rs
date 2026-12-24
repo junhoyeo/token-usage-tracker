@@ -4,12 +4,15 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use tokscale_core::GroupBy;
 
+use super::click_areas;
 use super::widgets::{
     format_cost, format_cost_per_million, format_ms_per_1k, format_tokens,
     get_provider_display_name, period_source_display_name, period_source_header, total_tokens_cell,
     truncate_text, viewport_scrollbar_state,
 };
-use crate::tui::app::{App, ClickAction, DailyDetailRow, DailySelection, SortDirection, SortField};
+use crate::tui::app::{
+    App, ClickAction, ClickArea, DailyDetailRow, DailySelection, SortDirection, SortField,
+};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
 
@@ -253,24 +256,25 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let sort_column = |i: usize| match (i, is_narrow, is_very_narrow) {
+        (0, _, _) => Some(SortField::Date),
+        (8, false, false) if has_turn_data => Some(SortField::Tokens),
+        (7, false, false) if !has_turn_data => Some(SortField::Tokens),
+        (3, true, false) if has_turn_data => Some(SortField::Tokens),
+        (2, true, false) if !has_turn_data => Some(SortField::Tokens),
+        (9, false, false) if has_turn_data => Some(SortField::Cost),
+        (8, false, false) if !has_turn_data => Some(SortField::Cost),
+        (4, true, false) if has_turn_data => Some(SortField::Cost),
+        (3, true, false) if !has_turn_data => Some(SortField::Cost),
+        (1, _, true) => Some(SortField::Cost),
+        _ => None,
+    };
     let header = Row::new(
         header_cells
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let indicator = match (i, is_narrow, is_very_narrow) {
-                    (0, _, _) => sort_indicator(SortField::Date),
-                    (8, false, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (7, false, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (3, true, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (2, true, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (9, false, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (8, false, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (4, true, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (3, true, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (1, _, true) => sort_indicator(SortField::Cost),
-                    _ => "",
-                };
+                let indicator = sort_column(i).map_or("", sort_indicator);
                 Cell::from(format!("{}{}", h, indicator))
             })
             .collect::<Vec<_>>(),
@@ -418,11 +422,12 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, inner);
+    let mut sort_headers = click_areas::sort_headers(inner, &widths, sort_column);
 
     if let Some(first) = first_child.filter(|_| !details.is_empty()) {
         let rect = Rect::new(
@@ -436,7 +441,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             .rev()
             .take_while(|(_, row)| row.is_some())
             .count();
-        render_detail(
+        sort_headers.extend(render_detail(
             frame,
             app,
             rect,
@@ -444,9 +449,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             start + first,
             show_header,
             skipped,
-        );
+        ));
     }
     app.scroll_offset = start;
+    app.click_areas.extend(sort_headers);
     for (rect, key) in clicks {
         app.add_click_area(rect, ClickAction::DailyRow(key));
     }
@@ -456,14 +462,13 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
         let mut scrollbar_state = viewport_scrollbar_state(daily_len, start, end - start);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 
@@ -507,6 +512,7 @@ fn detail_header_widths(
     widths
 }
 
+/// Draw the expanded day's models and return its clickable header cells.
 fn render_detail(
     frame: &mut Frame,
     app: &App,
@@ -515,7 +521,7 @@ fn render_detail(
     first_index: usize,
     show_header: bool,
     skipped: usize,
-) {
+) -> Vec<ClickArea> {
     let lang = app.settings.tui_language;
     // The standard model columns require 127 cells plus 11 gaps.
     let is_narrow = inner.width < 138;
@@ -561,19 +567,20 @@ fn render_detail(
         }
     };
 
+    let sort_column = |i: usize| match (i, is_narrow, is_very_narrow) {
+        (10, false, false) => Some(SortField::Tokens),
+        (i, false, false) if i == cost_column => Some(SortField::Cost),
+        (3, true, false) => Some(SortField::Tokens),
+        (4, true, false) => Some(SortField::Cost),
+        (1, _, true) => Some(SortField::Cost),
+        _ => None,
+    };
     let header = Row::new(
         header_cells
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let indicator = match (i, is_narrow, is_very_narrow) {
-                    (10, false, false) => sort_indicator(SortField::Tokens),
-                    (i, false, false) if i == cost_column => sort_indicator(SortField::Cost),
-                    (3, true, false) => sort_indicator(SortField::Tokens),
-                    (4, true, false) => sort_indicator(SortField::Cost),
-                    (1, _, true) => sort_indicator(SortField::Cost),
-                    _ => "",
-                };
+                let indicator = sort_column(i).map_or("", sort_indicator);
                 Cell::from(format!("{}{}", h, indicator))
             })
             .collect::<Vec<_>>(),
@@ -675,11 +682,17 @@ fn render_detail(
         })
         .collect();
 
-    let mut table = Table::new(rows, widths);
+    let mut table = Table::new(rows, widths.iter().copied());
     if show_header {
         table = table.header(header);
     }
     frame.render_widget(table, inner);
+
+    if show_header {
+        click_areas::sort_headers(inner, &widths, sort_column)
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

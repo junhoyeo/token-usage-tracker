@@ -252,18 +252,41 @@ pub struct DailyDetailRow<'a> {
 pub enum ClickAction {
     Tab(Tab),
     Sort(SortField),
-    GraphCell { week: usize, day: usize },
+    GraphCell {
+        week: usize,
+        day: usize,
+    },
     HourlyRow(HourlyRowKey),
     DailyRow(DailySelection),
-    StatsPicker { picker: StatsPicker, anchor: Rect },
+    /// A row of the current tab's list, by its position in that list.
+    Row(usize),
+    /// Scroll the list by this many rows (the scrollbar's arrows).
+    ScrollBy(isize),
+    /// Grab the scrollbar track that fills this area.
+    ScrollTrack(Rect),
+    /// A shortcut shown on screen; clicking it presses the key.
+    Key(KeyEvent),
+    OpenRepository,
+    StatsPicker {
+        picker: StatsPicker,
+        anchor: Rect,
+    },
     UsageRefresh,
     CodexStartLogin,
     CodexDismissLogin,
-    UsageSelect { index: usize },
+    UsageSelect {
+        index: usize,
+    },
     UsageToggleEmailPrivacy,
-    CodexUseAccount { account_id: String },
-    CodexRemoveAccount { account_id: String },
-    CodexResetAccount { account_id: String },
+    CodexUseAccount {
+        account_id: String,
+    },
+    CodexRemoveAccount {
+        account_id: String,
+    },
+    CodexResetAccount {
+        account_id: String,
+    },
 }
 
 fn codex_reset_outcome_label(
@@ -394,6 +417,7 @@ struct HourlyViewport {
 }
 
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const REPOSITORY_URL: &str = "https://github.com/junhoyeo/tokscale";
 
 pub struct App {
     pub should_quit: bool,
@@ -477,6 +501,9 @@ pub struct App {
     pub(crate) expanded_hour: Option<NaiveDateTime>,
     saved_hourly_viewport: HourlyViewport,
     last_hour_click: Option<(NaiveDateTime, Instant)>,
+    last_row_click: Option<(usize, Instant)>,
+    /// The scrollbar track being dragged.
+    scrollbar_drag: Option<Rect>,
 
     /// When true, the Sessions tab shows subagent sessions rolled into their
     /// parent session (combined tokens/cost) instead of as separate rows.
@@ -666,6 +693,8 @@ impl App {
             expanded_hour: None,
             saved_hourly_viewport: HourlyViewport::default(),
             last_hour_click: None,
+            last_row_click: None,
+            scrollbar_drag: None,
             roll_up_subagents: false,
             model_shade_map: HashMap::new(),
             subscription_usage: {
@@ -726,6 +755,10 @@ impl App {
         let daily_selection = self.expanded_day.and_then(|_| self.daily_selection());
         let hourly_viewport = self.is_hourly_table().then(|| self.hourly_viewport());
         self.data = data;
+        // Positions from the last frame may name other rows in the new data.
+        self.last_row_click = None;
+        self.click_areas
+            .retain(|area| !matches!(area.action, ClickAction::Row(_)));
         if self.expanded_hour.is_some_and(|expanded| {
             !self
                 .data
@@ -1012,6 +1045,7 @@ impl App {
     pub fn handle_key_event(&mut self, key: KeyEvent) -> bool {
         self.last_hour_click = None;
         self.last_day_click = None;
+        self.last_row_click = None;
         // Remap the produced character to its US-QWERTY physical position so
         // single-letter hotkeys keep working under non-Latin layouts (Russian,
         // Greek, …). Modifiers and non-char keys are unaffected. Dialogs still
@@ -1501,11 +1535,26 @@ impl App {
         }
     }
 
-    fn handle_click_action(&mut self, action: ClickAction) {
+    fn handle_click_action(&mut self, action: ClickAction, at: Instant) {
         match action {
             ClickAction::Tab(tab) => self.navigate_to_tab(tab),
-            ClickAction::DailyRow(key) => self.click_daily_row(&key, Instant::now()),
-            ClickAction::HourlyRow(key) => self.click_hourly_row(&key, Instant::now()),
+            ClickAction::DailyRow(key) => self.click_daily_row(&key, at),
+            ClickAction::HourlyRow(key) => self.click_hourly_row(&key, at),
+            ClickAction::Row(index) => self.click_row(index, at),
+            ClickAction::ScrollBy(rows) => {
+                self.scroll_to(self.scroll_offset.saturating_add_signed(rows));
+            }
+            ClickAction::ScrollTrack(track) => self.scrollbar_drag = Some(track),
+            ClickAction::Key(key) => {
+                // The click is a shortcut, not text for an open project search.
+                self.project_search_active = false;
+                self.handle_key_event(key);
+            }
+            ClickAction::OpenRepository => {
+                if !crate::auth::open_browser(REPOSITORY_URL) {
+                    self.set_status(REPOSITORY_URL);
+                }
+            }
             ClickAction::Sort(field) => {
                 self.set_sort(field);
             }
@@ -1905,7 +1954,13 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_mouse_event(&mut self, event: MouseEvent) {
+        self.handle_mouse_event_at(event, Instant::now());
+    }
+
+    /// Handle a mouse event that arrived at `at`.
+    pub fn handle_mouse_event_at(&mut self, event: MouseEvent, at: Instant) {
         if self.dialog_stack.is_active() {
             self.dialog_stack.handle_mouse(event);
             self.consume_confirmed_codex_account_action();
@@ -1934,18 +1989,27 @@ impl App {
                 if !matches!(&action, Some(ClickAction::DailyRow(_))) {
                     self.last_day_click = None;
                 }
-                if let Some(action) = action {
-                    self.handle_click_action(action);
+                if !matches!(&action, Some(ClickAction::Row(_))) {
+                    self.last_row_click = None;
                 }
+                self.scrollbar_drag = None;
+                if let Some(action) = action {
+                    self.handle_click_action(action, at);
+                }
+                self.drag_scrollbar(y);
             }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_scrollbar(event.row),
+            MouseEventKind::Up(MouseButton::Left) => self.scrollbar_drag = None,
             MouseEventKind::ScrollUp => {
                 self.last_hour_click = None;
                 self.last_day_click = None;
+                self.last_row_click = None;
                 self.move_selection_up();
             }
             MouseEventKind::ScrollDown => {
                 self.last_hour_click = None;
                 self.last_day_click = None;
+                self.last_row_click = None;
                 self.move_selection_down();
             }
             _ => {}
@@ -1984,6 +2048,59 @@ impl App {
         self.selected_index = self.selected_index.min(len.saturating_sub(1));
         let max_scroll = len.saturating_sub(self.max_visible_items);
         self.scroll_offset = self.scroll_offset.min(max_scroll);
+    }
+
+    /// Scroll to where the pointer holds the scrollbar track, if it does.
+    fn drag_scrollbar(&mut self, pointer_row: u16) {
+        let Some(track) = self.scrollbar_drag else {
+            return;
+        };
+        let last = usize::from(track.height.saturating_sub(1));
+        let position = usize::from(pointer_row.saturating_sub(track.y)).min(last);
+        // The ends select the first and last row, like Home and End: Hourly's
+        // day separators make its page size vary, so an offset computed from
+        // the current page can stop short of the last rows.
+        if position == 0 {
+            self.move_to_top();
+        } else if position == last {
+            self.move_to_bottom();
+        } else {
+            let max_offset = self
+                .get_current_list_len()
+                .saturating_sub(self.max_visible_items);
+            self.scroll_to((position * max_offset + last / 2) / last);
+        }
+    }
+
+    /// Put row `offset` at the top of the list, keeping the selection visible.
+    fn scroll_to(&mut self, offset: usize) {
+        let len = self.get_current_list_len();
+        if len == 0 {
+            return;
+        }
+        let visible = self.max_visible_items.max(1);
+        self.scroll_offset = offset.min(len.saturating_sub(visible));
+        let last_visible = (self.scroll_offset + visible).min(len) - 1;
+        self.selected_index = self.selected_index.clamp(self.scroll_offset, last_visible);
+    }
+
+    /// Select a clicked row. A second click opens its details, as Enter does.
+    fn click_row(&mut self, index: usize, now: Instant) {
+        self.selected_index = index;
+        self.clamp_selection();
+        let previous = self.last_row_click.take();
+        if previous.is_some_and(|(row, first)| {
+            row == index && now.duration_since(first) <= DOUBLE_CLICK_INTERVAL
+        }) {
+            match self.current_tab {
+                Tab::Models => self.open_selected_model_trend(),
+                Tab::Monthly => self.open_selected_monthly_detail(),
+                Tab::Sessions => self.open_selected_session_detail(),
+                _ => {}
+            }
+        } else {
+            self.last_row_click = Some((index, now));
+        }
     }
 
     pub fn clear_click_areas(&mut self) {
@@ -5646,7 +5763,7 @@ mod tests {
         app.handle_key_event(key(KeyCode::Char('d')));
         app.save_pending_sort();
         app.switch_tab(Tab::Hourly);
-        app.handle_click_action(ClickAction::Sort(SortField::Tokens));
+        app.handle_click_action(ClickAction::Sort(SortField::Tokens), Instant::now());
         app.save_pending_sort();
         let config = TuiConfig {
             initial_tab: Some(Tab::Daily),

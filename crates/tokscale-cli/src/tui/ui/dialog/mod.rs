@@ -7,8 +7,13 @@ pub mod source_picker;
 pub mod stack;
 mod stats_picker;
 
+use std::rc::Rc;
+
 use crossterm::event::{KeyCode, MouseEvent};
-use ratatui::{layout::Rect, Frame};
+use ratatui::{
+    layout::{Constraint, Layout, Position, Rect},
+    Frame,
+};
 
 use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
@@ -26,6 +31,23 @@ fn centered_scroll_start(selected: usize, total: usize, rows: usize) -> usize {
     selected
         .saturating_sub(rows.saturating_sub(1) / 2)
         .min(total.saturating_sub(rows))
+}
+
+/// Header, divider, option list and hint rows of a bordered picker.
+fn picker_sections(area: Rect, header_height: u16) -> Rc<[Rect]> {
+    Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .split(ratatui::widgets::Block::bordered().inner(area))
+}
+
+/// The line of `list` under the pointer.
+fn line_at(list: Rect, event: MouseEvent) -> Option<usize> {
+    list.contains(Position::new(event.column, event.row))
+        .then(|| usize::from(event.row - list.y))
 }
 
 /// Result of handling a dialog event
@@ -76,6 +98,7 @@ mod tests {
     use std::collections::HashSet;
     use std::rc::Rc;
 
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
     use ratatui::{backend::TestBackend, Terminal};
     use tokscale_core::GroupBy;
     use unicode_width::UnicodeWidthStr;
@@ -84,6 +107,32 @@ mod tests {
     use crate::tui::i18n::TuiLanguage;
     use crate::tui::themes::{Theme, ThemeName};
     use crate::ClientFilter;
+
+    /// Draw `dialog` and return where `needle` appears, as a left click.
+    pub(super) fn click_on(dialog: &dyn DialogContent, area: Rect, needle: &str) -> MouseEvent {
+        let theme = Theme::from_name_for_current_terminal(ThemeName::Blue);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| dialog.render(frame, area, &theme, Glyphs::unicode()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for row in area.top()..area.bottom() {
+            for column in area.left()..area.right() {
+                let text: String = (column..area.right())
+                    .map(|x| buffer[(x, row)].symbol())
+                    .collect();
+                if text.starts_with(needle) {
+                    return MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    };
+                }
+            }
+        }
+        panic!("{needle:?} is not on screen");
+    }
 
     fn assert_chrome_rows_are_width_stable(name: &str, dialog: &dyn DialogContent) {
         let width = 60;

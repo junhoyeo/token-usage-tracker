@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use clap::ValueEnum;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
@@ -17,7 +17,9 @@ use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
 use crate::ClientFilter;
 
-use super::{DialogContent, DialogResult};
+use super::{line_at, picker_sections, DialogContent, DialogResult};
+
+const HEADER_HEIGHT: u16 = 2;
 
 /// Hotkey assigned to the Synthetic option in the dialog.
 ///
@@ -45,6 +47,9 @@ pub struct ClientPickerDialog {
     /// Indices into `sources` that match the current type-to-filter
     /// substring. `selected` indexes into this vec, not into `sources`.
     filtered_indices: Vec<usize>,
+    /// Holds the list still after a click, so clicking again in the same place
+    /// hits the same source instead of the one the cursor re-centered under it.
+    clicked_scroll_start: Option<usize>,
     lang: crate::tui::i18n::TuiLanguage,
 }
 
@@ -64,17 +69,23 @@ impl ClientPickerDialog {
             filter: String::new(),
             searching: false,
             filtered_indices,
+            clicked_scroll_start: None,
             lang,
         }
     }
 
     fn move_selection(&mut self, delta: isize) {
+        self.clicked_scroll_start = None;
         let last = self.filtered_indices.len().saturating_sub(1);
         self.selected = self.selected.saturating_add_signed(delta).min(last);
     }
 
     fn scroll_start(&self, visible_height: usize) -> usize {
-        super::centered_scroll_start(self.selected, self.filtered_indices.len(), visible_height)
+        let len = self.filtered_indices.len();
+        match self.clicked_scroll_start {
+            Some(start) => start.min(len.saturating_sub(visible_height)),
+            None => super::centered_scroll_start(self.selected, len, visible_height),
+        }
     }
 
     /// Toggle the currently highlighted source. Refuses to disable the
@@ -104,6 +115,7 @@ impl ClientPickerDialog {
     }
 
     fn rebuild_filter(&mut self) {
+        self.clicked_scroll_start = None;
         let needle = self.filter.to_lowercase();
         if needle.is_empty() {
             self.filtered_indices = (0..self.sources.len()).collect();
@@ -136,18 +148,9 @@ impl DialogContent for ClientPickerDialog {
             .borders(Borders::ALL)
             .border_set(glyphs.border)
             .border_style(Style::default().fg(theme.accent));
-        let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Length(1),
-                Constraint::Min(3),
-                Constraint::Length(1),
-            ])
-            .split(inner);
+        let rows = picker_sections(area, HEADER_HEIGHT);
 
         let placeholder = tr(self.lang, MessageKey::DialogFilterPlaceholder);
         let filter_text = if !self.searching {
@@ -271,6 +274,28 @@ impl DialogContent for ClientPickerDialog {
         DialogResult::None
     }
 
+    fn handle_mouse(&mut self, event: MouseEvent, area: Rect) -> DialogResult {
+        match event.kind {
+            MouseEventKind::ScrollUp => self.move_selection(-1),
+            MouseEventKind::ScrollDown => self.move_selection(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let sections = picker_sections(area, HEADER_HEIGHT);
+                if line_at(sections[0], event).is_some() {
+                    self.searching = true;
+                } else if let Some(line) = line_at(sections[2], event) {
+                    let start = self.scroll_start(usize::from(sections[2].height));
+                    if start + line < self.filtered_indices.len() {
+                        self.selected = start + line;
+                        self.clicked_scroll_start = Some(start);
+                        self.toggle_selected();
+                    }
+                }
+            }
+            _ => {}
+        }
+        DialogResult::None
+    }
+
     fn handle_escape(&mut self) -> DialogResult {
         if !self.searching {
             return DialogResult::Close;
@@ -309,6 +334,41 @@ fn hotkey(client: ClientFilter) -> char {
 mod tests {
     use super::*;
     use crate::tui::i18n::TuiLanguage;
+
+    #[test]
+    fn clicking_a_source_twice_toggles_that_source_back() {
+        let area = Rect::new(0, 0, 50, 18);
+        let enabled = Rc::new(RefCell::new(ClientFilter::default_set()));
+        let needs_reload = Rc::new(RefCell::new(false));
+        let mut picker = ClientPickerDialog::new(
+            Rc::clone(&enabled),
+            Rc::clone(&needs_reload),
+            TuiLanguage::En,
+        );
+        // Mid-list, where the view follows the cursor.
+        picker.move_selection(30);
+        let target = picker.sources[34];
+        let before = enabled.borrow().clone();
+        let click = super::super::tests::click_on(&picker, area, display_name(target));
+
+        picker.handle_mouse(click, area);
+        assert!(!enabled.borrow().contains(&target));
+        assert!(*needs_reload.borrow());
+        picker.handle_mouse(click, area);
+        assert_eq!(*enabled.borrow(), before);
+
+        // The wheel moves the cursor and lets the view follow it again.
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            ..click
+        };
+        picker.handle_mouse(wheel, area);
+        assert_eq!(picker.selected, 35);
+
+        let filter = super::super::tests::click_on(&picker, area, "[/]");
+        picker.handle_mouse(filter, area);
+        assert!(picker.searching);
+    }
 
     #[test]
     fn slash_focuses_search_and_escape_restores_the_original_hotkeys() {

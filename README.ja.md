@@ -328,7 +328,7 @@ tokscale models --json > report.json   # ファイルに保存
   - `r`: データを更新; `Shift+R` で自動更新の切り替え; `+`/`-` で間隔調整
   - `e`: JSONにエクスポート
   - `q` または `Ctrl+C`: 終了
-- **マウスサポート**: タブ、ボタン、フィルターをクリック
+- **マウスサポート**: タブ、ボタン、フィルター、列見出し（並べ替え）、行、スクロールバー、フッターのショートカットをクリック。行をダブルクリックすると詳細を表示
 - **テーマ**: Green、Halloween、Teal、Blue、Pink、Purple、Orange、Monochrome、YlGnBu、Graphite、Lagoon、Dusk、Terminal
 - **ターミナル背景**: `terminal` テーマ（`p` で選択、または `--theme terminal`）は、パネル、ダイアログ、空のチャートセル、選択行に背景を塗りません。そのため端末の背景と透過がそのまま見えます。チャートの色は維持されます。選択行は背景色ではなく太字と下線で示されます。
 - **設定の永続化**: 設定は`~/.config/tokscale/settings.json`に保存（[設定](#設定)を参照）
