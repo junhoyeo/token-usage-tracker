@@ -22,10 +22,12 @@ function request(query = "") {
 
 describe("Wrapped characters", () => {
   it.each([
-    [1, "Legendary", "overlord"],
-    [27, "Legendary", "overlord"],
-    [28, "Epic", "machine"],
-    [137, "Rare", "architect"],
+    [27, "Mythic", "overlord"],
+    [28, "Legendary", "overlord"],
+    [136, "Legendary", "overlord"],
+    [137, "Epic", "machine"],
+    [272, "Epic", "machine"],
+    [273, "Rare", "architect"],
     [408, "Uncommon", "collector"],
     [951, "Common", "speedrunner"],
   ] as const)("assigns rank %i to %s and its mascot", (rank, tier, id) => {
@@ -42,7 +44,7 @@ describe("Wrapped characters", () => {
   });
 
   it("only claims a weekend streak when the streak guarantees one", () => {
-    const epic = { ...stats, rank: 92, rankedUsers: 2715 };
+    const epic = { ...stats, rank: 137, rankedUsers: 2715 };
     expect(getCharacter({ ...epic, longestStreak: 1 }).line).toBe("Longest streak: 1 day.");
     expect(getCharacter({ ...epic, longestStreak: 120 }).line).toContain("Weekends included");
   });
@@ -51,7 +53,7 @@ describe("Wrapped characters", () => {
 describe("Wrapped rarity", () => {
   const rankedUsers = 2715;
 
-  it("uses rounded cumulative cutoffs and counts the podium inside Legendary", () => {
+  it("rounds cumulative cutoffs and assigns every ranked account to one tier", () => {
     const standings = Array.from({ length: rankedUsers }, (_, index) =>
       getRarity({ rank: index + 1, rankedUsers }),
     );
@@ -59,27 +61,22 @@ describe("Wrapped rarity", () => {
     for (const tier of standings) {
       if (tier) counts[tier.name] = (counts[tier.name] ?? 0) + 1;
     }
-    expect(counts).toEqual({ Legendary: 27, Epic: 109, Rare: 271, Uncommon: 543, Common: 1765 });
-    expect(standings.slice(0, 4).map((tier) => tier?.mythic)).toEqual([true, true, true, false]);
-    expect(standings[26]?.name).toBe("Legendary");
-    expect(standings[27]?.name).toBe("Epic");
-    expect(standings[135]?.name).toBe("Epic");
-    expect(standings[136]?.name).toBe("Rare");
+    expect(counts).toEqual({ Mythic: 27, Legendary: 109, Epic: 136, Rare: 135, Uncommon: 543, Common: 1765 });
   });
 
-  it("updates the mascot with the annual tier but keeps the same token milestone", () => {
-    const profile = { ...stats, tokens: 80_000_000_000, agentCount: 6, rank: 92, rankedUsers };
-    expect(getCharacter(profile).name).toBe("The Machine");
-    expect(getRarity(profile)).toEqual({ name: "Epic", topPercent: 5, mythic: false });
-    const larger = { ...profile, rankedUsers: 10_000 };
-    expect(getCharacter(larger).name).toBe("The Overlord");
+  it("awards the same rank a new tier as the cohort changes without moving the token milestone", () => {
+    const profile = { ...stats, tokens: 80_000_000_000, rank: 92, rankedUsers };
+    expect(getRarity(profile)).toEqual({ name: "Legendary", topPercent: 5 });
+    expect(getRarity({ ...profile, rankedUsers: 10_000 })).toEqual({ name: "Mythic", topPercent: 1 });
+    const smaller = { ...profile, rankedUsers: 1000 };
+    expect(getCharacter(smaller).name).toBe("The Machine");
     expect(tokenTier(profile.tokens)).toBe("The Singularity");
-    expect(tokenTier(larger.tokens)).toBe(tokenTier(profile.tokens));
-    expect(getRarity(larger)?.name).toBe("Legendary");
+    expect(tokenTier(smaller.tokens)).toBe(tokenTier(profile.tokens));
   });
 
-  it("handles small and missing cohorts without implying a false percentile", () => {
-    expect(getRarity({ rank: 2, rankedUsers: 10 })).toEqual({ name: "Legendary", topPercent: null, mythic: true });
+  it("does not reserve fixed ranks in small cohorts or award a tier without a valid rank", () => {
+    // 15% of 10 is 1.5, rounded to two accounts.
+    expect(getRarity({ rank: 2, rankedUsers: 10 })).toEqual({ name: "Rare", topPercent: 15 });
     expect(getRarity({ rank: null, rankedUsers })).toBeNull();
     expect(getRarity({ rank: 1, rankedUsers: null })).toBeNull();
     expect(getRarity({ rank: 12, rankedUsers: 11 })).toBeNull();
@@ -88,7 +85,7 @@ describe("Wrapped rarity", () => {
 
 describe("Wrapped card route", () => {
   it.each([
-    ["", 1600, 900, 1],
+    ["", 1600, 900, 27],
     ["?format=story&theme=light", 1080, 1920, 92],
     ["?theme=light", 1600, 900, null],
   ] as const)("renders a JPEG from bundled assets: %s", async (query, width, height, rank) => {

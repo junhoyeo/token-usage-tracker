@@ -30,6 +30,7 @@ export function getCharacter(stats: Omit<WrappedStats, "counts">) {
   if (!rarity) return { id: "slopie", name: "Slopie", line: summary, rarity };
 
   switch (rarity.name) {
+    case "Mythic":
     case "Legendary":
       return { id: "overlord", name: "The Overlord", line: summary, rarity };
     case "Epic":

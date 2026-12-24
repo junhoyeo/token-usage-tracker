@@ -55,7 +55,6 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
     ["Character", character.name],
     ["Rank", standing],
     ...(tier ? [["Rarity", tier]] : []),
-    ...(rarity?.mythic ? [["Distinction", "Mythic (top 3)"]] : []),
   ];
   const description = identity.map(([label, value]) => `${label}: ${value}.`).join(" ");
   const facts = [

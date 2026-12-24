@@ -33,6 +33,7 @@ function image(file: string) {
 
 // The glow and activity grid echo the badge, but the name carries the meaning.
 const accents = {
+  Mythic: { dark: "#ffe2a6", light: "#824109" },
   Legendary: { dark: "#ffcf83", light: "#96520d" },
   Epic: { dark: "#c5adff", light: "#643ec2" },
   Rare: { dark: "#84d9ff", light: "#095fae" },
@@ -51,7 +52,7 @@ const palettes = {
   },
 };
 
-// Mirror one laurel branch around the crowned mascot for the top three ranks.
+// Mirror one laurel branch around the Mythic mascot.
 function drawLaurels(g: SKRSContext2D, x: number, y: number, size: number) {
   g.save();
   g.translate(x, y);
@@ -106,7 +107,7 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
   const colors = palettes[theme];
   const { rarity } = character;
   const accent = rarity ? accents[rarity.name][theme] : colors.label;
-  const mythic = rarity?.mythic;
+  const mythic = rarity?.name === "Mythic";
   const { width, height } = cardSizes[format];
   const canvas = createCanvas(width, height);
   const g = canvas.getContext("2d");
@@ -190,8 +191,8 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
     g.beginPath();
     g.roundRect(16, 16, width - 32, height - 32, 32);
     g.stroke();
-    text("MYTHIC", width / 2, header, 180, accent);
-    for (const sign of [-1, 1]) sparkle(width / 2 + sign * 94, header - 8, 15, accent);
+    sparkle(width / 2, header - 8, 19, accent);
+    for (const sign of [-1, 1]) sparkle(width / 2 + sign * 40, header - 8, 10, accent);
   }
   font("Departure Mono", wide ? 22 : 28);
   g.letterSpacing = "0px";
