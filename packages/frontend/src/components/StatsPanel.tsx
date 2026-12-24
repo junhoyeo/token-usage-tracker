@@ -42,7 +42,6 @@ const Heading = styled.h3`
   color: var(--service-text);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const Body = styled.div`
@@ -96,7 +95,6 @@ const StatItemValue = styled.dd<{ $highlight?: boolean }>`
   font-size: ${({ $highlight }) => ($highlight ? "1.25rem" : "1.125rem")};
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
   overflow-wrap: anywhere;
 
   @media (max-width: 400px) {

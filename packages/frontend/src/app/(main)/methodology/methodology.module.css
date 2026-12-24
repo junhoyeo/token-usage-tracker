@@ -6,10 +6,9 @@
 
 .title {
   margin: 0 0 8px;
-  font-family: var(--font-display, inherit) !important;
   font-size: 2rem;
-  font-weight: 500;
-  letter-spacing: -0.02em;
+  font-weight: 600;
+  font-variation-settings: var(--v2-display-settings);
   line-height: 1.15;
 }
 
@@ -32,7 +31,6 @@
   border-top: 1px solid var(--service-border);
   font-size: 1.125rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
   scroll-margin-top: 96px;
 }
 

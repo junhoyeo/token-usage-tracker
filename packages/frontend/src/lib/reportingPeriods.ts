@@ -38,6 +38,15 @@ export function getProfileDateRange(
   return { start: start.toISOString().slice(0, 10), end: end.toISOString().slice(0, 10) };
 }
 
+/** The rolling year a lifetime profile charts: from the same day last year through `end`. */
+export function getRollingYearRange(end: Date): ReportDateRange {
+  const year = end.getUTCFullYear() - 1;
+  const month = end.getUTCMonth();
+  const lastValidDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const start = new Date(Date.UTC(year, month, Math.min(end.getUTCDate(), lastValidDay)));
+  return { start: start.toISOString().slice(0, 10), end: end.toISOString().slice(0, 10) };
+}
+
 /** Query string that selects a profile window; lifetime is the bare URL. */
 export function profilePeriodSearch(
   period: ProfilePeriod,

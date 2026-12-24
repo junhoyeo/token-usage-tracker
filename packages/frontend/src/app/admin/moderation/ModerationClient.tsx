@@ -284,7 +284,6 @@ const Title = styled.h1`
   margin: 0 0 8px;
   font-size: 1.75rem;
   font-weight: 650;
-  letter-spacing: -0.02em;
 `;
 
 const Intro = styled.p`

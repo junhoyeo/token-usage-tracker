@@ -995,7 +995,6 @@ const Heading = styled.h2`
   color: var(--service-text);
   font-size: 0.9375rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 /** Reads as underlined text next to the heading; the Select draws the chevron. */
@@ -1444,7 +1443,6 @@ const CellTooltipValue = styled.strong`
   color: var(--service-text);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: -0.02em;
 `;
 
 const TooltipDivider = styled.span`
@@ -1478,8 +1476,6 @@ const TooltipSectionLabel = styled.span`
   color: var(--service-text-muted);
   font-size: 0.625rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
 `;
 
 const DetailPanel = styled.section<{ $standalone: boolean }>`
@@ -1513,7 +1509,6 @@ const DetailTitle = styled.h3`
   color: var(--service-text);
   font-size: 0.875rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const DetailClose = styled.button`

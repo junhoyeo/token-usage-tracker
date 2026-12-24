@@ -1,7 +1,8 @@
 "use client";
 
 import styled from "styled-components";
-import type { CommunitySnapshot as Snapshot, Coverage, HumanRow, ModelUsageRow } from "@/lib/explore";
+import type { CommunitySnapshot as Snapshot, Coverage, DailyTokens, HumanRow } from "@/lib/explore";
+import type { HomeModels } from "@/lib/explore/home";
 import { PublicFooter } from "@/components/layout/PublicFooter";
 import { CapitalPreview } from "./CapitalPreview";
 import type { HomeCapital } from "@/lib/capital/ledger/home";
@@ -17,13 +18,13 @@ import { Container, DisplayTitle, Lead, PageShell, PrimaryButton, SecondaryButto
 export interface HomePageProps {
   snapshot: Snapshot | null;
   featuredHuman: HumanRow | null;
+  featuredDaily: DailyTokens | null;
   humansCoverage: Coverage | null;
-  models: ModelUsageRow[];
-  modelsCoverage: Coverage | null;
+  models: HomeModels | null;
   capital: HomeCapital | null;
 }
 
-export function HomePage({ snapshot, featuredHuman, humansCoverage, models, modelsCoverage, capital }: HomePageProps) {
+export function HomePage({ snapshot, featuredHuman, featuredDaily, humansCoverage, models, capital }: HomePageProps) {
   return (
     <PageShell>
       <main>
@@ -59,9 +60,11 @@ export function HomePage({ snapshot, featuredHuman, humansCoverage, models, mode
           </Container>
         </SnapshotStage>
 
-        <HumansSection human={featuredHuman} coverage={humansCoverage} />
-        <ModelsSection models={models} coverage={modelsCoverage} />
-        <CapitalPreview data={capital} />
+        <HumansSection human={featuredHuman} daily={featuredDaily} coverage={humansCoverage} />
+        <Night>
+          <ModelsSection data={models} />
+          <CapitalPreview data={capital} />
+        </Night>
         <InstagramSection />
 
         <Closing aria-labelledby="home-closing-title">
@@ -106,14 +109,13 @@ const Line = styled.span`
   }
 `;
 
-/* One line at 48px; narrow screens scale the size down so it never wraps (the line is ~9.6 em wide). */
+/* One line on wide screens, two balanced lines on phones. */
 const HeroTitle = styled(DisplayTitle)`
   font-size: 48px;
   line-height: 1.1;
-  white-space: nowrap;
 
-  @media (max-width: 520px) {
-    font-size: min(48px, calc((100vw - 32px) * 0.104));
+  @media (max-width: 720px) {
+    font-size: clamp(32px, 10.4vw, 44px);
   }
 `;
 
@@ -212,6 +214,14 @@ const Backdrop = styled.div`
     width: 175vw;
     opacity: 0.85;
   }
+`;
+
+/* Navy that rises out of the black page and sinks back into it. The logos are its light. */
+const Night = styled.div`
+  isolation: isolate;
+  margin-top: 40px;
+  padding-bottom: 80px;
+  background: linear-gradient(#000, #030a20 360px, #030a20 calc(100% - 480px), #000);
 `;
 
 const Closing = styled.section`

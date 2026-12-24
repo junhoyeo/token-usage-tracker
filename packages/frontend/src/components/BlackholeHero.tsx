@@ -183,7 +183,7 @@ const HeroTitle = styled.h1`
   font-weight: 700;
   color: white;
   text-align: center;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   line-height: 0.94em;
   letter-spacing: -0.05em;
   text-shadow: 0px 6px 12px 0px rgba(0, 30, 66, 0.6);
@@ -359,7 +359,7 @@ const StarText = styled.span`
   font-size: 18px;
   font-weight: 700;
   color: white;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
 
   @media (max-width: 560px) {
     font-size: 16px;
@@ -375,7 +375,7 @@ const GitHubLink = styled(Link)`
   font-weight: 600;
   transition: color 150ms;
   color: #4B6486;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   text-decoration: none;
 
   &:hover {

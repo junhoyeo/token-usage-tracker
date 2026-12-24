@@ -1,88 +1,58 @@
 import { describe, expect, it } from "vitest";
-import { modelRef } from "@/lib/explore/modelMeta";
-import type { Coverage, ModelUsageRow } from "@/lib/explore";
-import { formatTotal, ledger } from "@/lib/capital/ledger";
-import { buildHomeCapital } from "@/lib/capital/ledger/home";
-import type { UsageSnapshot } from "@/lib/capital/ledger/usage";
+import { formatTotal, ledger, type LedgerModel } from "@/lib/capital/ledger";
+import { getHomeCapital } from "@/lib/capital/ledger/home";
 
-const coverage: Coverage = {
-  period: "30d",
-  start: "2026-09-20",
-  end: "2026-10-19",
-  accounts: 250,
-  modelIdentifiedShare: 1,
-  lastDataAt: "2026-10-19T09:24:00.000Z",
-};
+/** Cells of a mosaic path: the lengths of its horizontal lines. */
+const cells = (path: string) => [...path.matchAll(/h(\d+)/g)].reduce((sum, [, length]) => sum + Number(length), 0);
 
-function row(key: string, activeUsers: number, tokens: number): ModelUsageRow {
-  return {
-    ...modelRef(key),
-    rank: 0,
-    activeUsers,
-    previousActiveUsers: null,
-    adoption: activeUsers / coverage.accounts,
-    tokens,
-    estimatedCost: 0,
-    isNew: false,
-    topAgents: [],
-  };
-}
-
-function snapshot(rows: ModelUsageRow[]): UsageSnapshot {
-  return { rows, coverage, totalTokens: rows.reduce((sum, r) => sum + r.tokens, 0) };
-}
-
-const SNAPSHOT = snapshot([
-  row("claude-opus-5-5", 165, 700),
-  row("claude-sonnet-5-5", 68, 100),
-  row("gpt-6.1-sol", 141, 150),
-  row("gemini-3-pro", 20, 40),
-  row("some-unknown-model", 5, 10),
-]);
+const home = getHomeCapital()!;
 
 describe("home capital", () => {
-  it("shows the four money types with the same numbers as /capital, never summed", () => {
-    const home = buildHomeCapital({ snapshot: null });
-    const year = ledger.reviewedAt().slice(0, 4);
-    expect(home.stats.map((s) => s.label)).toEqual([
-      `Equity raised · ${year} so far`,
-      `Compute deals · ${year}`,
-      expect.stringMatching(/^Cash capex · /),
-      "Largest valuation",
-    ]);
-    const usd = ledger.equityYtd(year).find((t) => t.currency === "USD");
-    expect(home.stats[0].value).toBe(usd ? formatTotal(usd) : "—");
-    const valuation = ledger.largestValuation();
-    expect(home.stats[3].value).toBe(valuation ? valuation.amount.short : "—");
-    const capex = ledger.capexCalendarQuarter();
-    expect(home.stats[2].value).toBe(capex ? formatTotal(capex.total) : "—");
+  it("shows the same totals as /capital, one per currency", () => {
+    const totals = ledger.equityYtd(home.year).map(formatTotal);
+    expect([home.total, ...home.otherTotals]).toEqual(totals);
   });
 
-  it("ranks labs by Tokscale tokens and links each to its profile and top model", () => {
-    const home = buildHomeCapital({ snapshot: SNAPSHOT });
-    expect(home.labs.map((l) => l.slug)).toEqual(["anthropic", "openai", "alphabet"]);
-    const anthropic = home.labs[0];
-    expect(anthropic.share).toBeCloseTo(800 / 1000, 5);
-    expect(anthropic.topModel?.key).toBe("claude-opus-5-5");
-    expect(anthropic.href).toBe("/capital/companies/anthropic");
-    expect(anthropic.round?.label).toBe("Series H");
-    expect(anthropic.round?.valuation).toBe("$965B");
-    expect(home.labsWindow).toEqual({ start: "2026-09-20", end: "2026-10-19", accounts: 250 });
+  it("lists the closed equity rounds of AI labs in the year, newest first", () => {
+    const rounds = home.rounds.map(({ id }) => ledger.getRounds().find((round) => round.id === id)!);
+    expect(rounds.length).toBeGreaterThan(0);
+    for (const round of rounds) {
+      expect(round.date.startsWith(home.year), round.title).toBe(true);
+      expect(round.issuer?.org.categories).toContain("ai-lab");
+      expect(round.amounts.some(({ amount }) => amount.measure === "equity_raised" && amount.status === "closed")).toBe(true);
+    }
+    expect(rounds.map((round) => round.date)).toEqual(rounds.map((round) => round.date).sort().reverse());
   });
 
-  it("omits the lab table without usage data", () => {
-    const home = buildHomeCapital({ snapshot: null });
-    expect(home.labs).toEqual([]);
-    expect(home.labsWindow).toBeNull();
+  it("draws bars at one scale that fits the biggest round", () => {
+    const billions = (id: string) => {
+      const round = ledger.getRounds().find((r) => r.id === id)!;
+      return round.amounts.find(({ amount }) => amount.measure === "equity_raised")!.amount.value! / 1e9;
+    };
+    for (const { id, bar } of home.rounds) {
+      expect(cells(bar.cells)).toBe(Math.max(1, Math.round(billions(id) / home.billionsPerCell)));
+      expect(bar.columns).toBeLessThanOrEqual(41);
+    }
   });
 
-  it("lists the four newest events with a source each", () => {
-    const home = buildHomeCapital({ snapshot: null });
-    const newest = ledger.getEvents().slice(0, 4);
-    expect(home.events.map((e) => e.id)).toEqual(newest.map((e) => e.id));
-    for (const e of home.events) {
-      expect(e.href).toMatch(/^\/capital\/(rounds|deals)\//);
-      expect(e.source?.url).toMatch(/^https?:\/\//);
+  it("leaves out a valuation that only the press reported", () => {
+    const stated = ledger.getRounds().find((round) => round.id === home.rounds.find(({ valuation }) => valuation)!.id)!;
+    const valuation = { ...stated.valuation!, amount: { ...stated.valuation!.amount, status: "reported" as const } };
+    const model: LedgerModel = {
+      ...ledger,
+      getRounds: () => ledger.getRounds().map((round) => (round.id === stated.id ? { ...round, valuation } : round)),
+    };
+    expect(getHomeCapital(model)!.rounds.find(({ id }) => id === stated.id)!.valuation).toBeNull();
+  });
+
+  it("names lead investors first and shows the stated valuation", () => {
+    for (const { id, investors, investorCount, valuation } of home.rounds) {
+      const round = ledger.getRounds().find((r) => r.id === id)!;
+      const leads = round.participants.filter((p) => p.roles.includes("lead_investor") || p.roles.includes("co_lead"));
+      const shownLeads = Math.min(leads.length, investors.length);
+      expect(investors.slice(0, shownLeads).map((org) => org.id)).toEqual(leads.slice(0, shownLeads).map((p) => p.org.id));
+      expect(investorCount).toBeGreaterThanOrEqual(investors.length);
+      expect(valuation).toBe(round.valuation?.short ?? null);
     }
   });
 });

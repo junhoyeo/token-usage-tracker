@@ -59,8 +59,7 @@
   --foreground: #ffffff;
 
   /* tokscale.ai v2. Additive: black canvas, thin rules, one accent blue,
-     cyan only for numbers that need emphasis. --font-display comes from
-     next/font in app/layout.tsx. */
+     cyan only for numbers that need emphasis. */
   --v2-canvas: #000000;
   --v2-surface: #07090d;
   --v2-surface-raised: #0d1016;
@@ -75,8 +74,11 @@
   --v2-accent-soft: rgba(0, 115, 255, 0.14);
   --v2-numeric: #53d1f3;
   --v2-focus: #75b6ff;
-  --v2-font-display: var(--font-display), "Iowan Old Style", Georgia, serif;
-  --v2-font-ui: var(--font-figtree), system-ui, -apple-system, sans-serif;
+  /* Cal Sans, from app/fonts. The extended file comes first: its unicode-range keeps it to
+     extended Latin letters, which would otherwise fall to the local fallback in --font-cal-sans. */
+  --v2-font-ui: var(--font-cal-sans-ext), var(--font-cal-sans), system-ui, -apple-system, sans-serif;
+  /* Headlines use the geometric cut of the same font; text keeps the default, 25. */
+  --v2-display-settings: "GEOM" 50;
   --v2-font-mono: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
   /* Faint blue light from the top edge, as behind the home hero. Paint it in
      the hero itself or in a 720px band at the top of a page shell. */
@@ -134,32 +136,20 @@
 }
 
 /* react-toastify loads after this file and sets --toastify-font-family to
-   sans-serif on :root. Set it on the container so toasts stay on Figtree. */
+   sans-serif on :root. Set it on the container so toasts use the site font. */
 .Toastify {
-  --toastify-font-family: var(--font-figtree), system-ui, -apple-system, sans-serif;
+  --toastify-font-family: var(--v2-font-ui);
 }
 
-/* Figtree is set on the document root and inherited. It used to be forced on
-   every element with `* { font-family: ... !important }`, which blocked any
-   component from choosing another face (for example the v2 display serif).
-   Form controls inherit through the global style in lib/providers. */
-html {
-  font-family:
-    var(--font-figtree),
-    system-ui,
-    -apple-system,
-    sans-serif;
+/* Set once and inherited. Form controls inherit through the global style in lib/providers. */
+html,
+body {
+  font-family: var(--v2-font-ui);
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family:
-    var(--font-figtree),
-    system-ui,
-    -apple-system,
-    sans-serif;
-  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -265,7 +255,6 @@ a:hover {
   margin: 0 0 8px;
   font-size: 2rem;
   font-weight: 650;
-  letter-spacing: -0.02em;
 }
 
 .legal-prose .legal-updated {
@@ -278,7 +267,6 @@ a:hover {
   margin: 40px 0 12px;
   font-size: 1.125rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 }
 
 .legal-prose p,

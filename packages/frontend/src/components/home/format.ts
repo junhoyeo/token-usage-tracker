@@ -1,7 +1,6 @@
 import { formatCompact } from "@/lib/format";
-import type { Coverage, ExplorePeriod, ModelUsageRow } from "@/lib/explore";
+import type { ExplorePeriod, ModelUsageRow } from "@/lib/explore";
 
-const MONTH_DAY = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const MONTH_DAY_YEAR = new Intl.DateTimeFormat("en-US", {
   month: "short",
   day: "numeric",
@@ -31,15 +30,10 @@ export function periodLabel(period: ExplorePeriod): string {
   return "All time";
 }
 
-/** Inclusive UTC range, e.g. "Sep 19 – Oct 18, 2026". */
-export function coverageRangeLabel(coverage: Pick<Coverage, "start" | "end">): string | null {
-  const start = parseIsoDate(coverage.start);
-  const end = parseIsoDate(coverage.end);
-  if (!start || !end) return null;
-  if (start.getUTCFullYear() === end.getUTCFullYear()) {
-    return `${MONTH_DAY.format(start)} – ${MONTH_DAY_YEAR.format(end)}`;
-  }
-  return `${MONTH_DAY_YEAR.format(start)} – ${MONTH_DAY_YEAR.format(end)}`;
+/** "Dec 19, 2025". */
+export function dateLabel(iso: string): string {
+  const date = parseIsoDate(iso);
+  return date ? MONTH_DAY_YEAR.format(date) : iso;
 }
 
 /** "Oct 19, 2026, 04:12 UTC", or null when there is no data time. */
@@ -47,14 +41,6 @@ export function updatedLabel(iso: string | null | undefined): string | null {
   const date = parseIsoDate(iso);
   if (!date) return null;
   return `${UPDATED.format(date)} UTC`;
-}
-
-/** Number of days in the coverage window, inclusive. */
-export function coverageDays(coverage: Pick<Coverage, "start" | "end">): number | null {
-  const start = parseIsoDate(coverage.start);
-  const end = parseIsoDate(coverage.end);
-  if (!start || !end) return null;
-  return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
 }
 
 export function compactNumber(value: number): string {
@@ -110,14 +96,4 @@ export function uniqueNames(items: ReadonlyArray<{ key: string; name: string }>)
     names.push(item.name);
   }
   return names;
-}
-
-/** Items without repeated keys, first occurrence wins. */
-export function uniqueByKey<T extends { key: string }>(items: readonly T[]): T[] {
-  const seen = new Set<string>();
-  return items.filter((item) => {
-    if (seen.has(item.key)) return false;
-    seen.add(item.key);
-    return true;
-  });
 }

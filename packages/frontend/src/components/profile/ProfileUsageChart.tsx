@@ -328,7 +328,6 @@ const Heading = styled.h2`
   margin: 0;
   font-size: 0.9375rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
   color: var(--service-text);
 `;
 

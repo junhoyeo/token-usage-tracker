@@ -31,7 +31,6 @@ const Title = styled.h1`
   color: var(--service-text);
   font-size: 1.5rem;
   font-weight: 600;
-  letter-spacing: -0.02em;
   text-wrap: balance;
 `;
 

@@ -735,8 +735,6 @@ const GroupLabel = styled.div`
   color: var(--v2-text-subtle);
   font-size: 0.6875rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
   cursor: default;
 `;
 

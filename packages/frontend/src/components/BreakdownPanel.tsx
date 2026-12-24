@@ -49,7 +49,6 @@ const PanelTitle = styled.h3`
   color: var(--service-text);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const CloseButton = styled.button`

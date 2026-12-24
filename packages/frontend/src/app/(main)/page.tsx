@@ -1,7 +1,8 @@
 import type { Metadata } from "next";
 import { Navigation } from "@/components/layout/Navigation";
 import { HomePage } from "@/components/home/HomePage";
-import { getCommunitySnapshot, getFeaturedHuman, getModelLeaderboard } from "@/lib/explore";
+import { getCommunitySnapshot, getFeaturedHuman } from "@/lib/explore";
+import { getHomeModels } from "@/lib/explore/home";
 import { getHomeCapital } from "@/lib/capital/ledger/home";
 import { isPrerenderedDeployment } from "@/lib/prerender";
 import { homeUrl } from "@/lib/seo/urls";
@@ -31,11 +32,10 @@ function section<T>(load: Promise<T>): Promise<T | null> {
 }
 
 export default async function Page() {
-  const [snapshot, featured, models, capital] = await Promise.all([
+  const [snapshot, featured, models] = await Promise.all([
     section(getCommunitySnapshot("30d")),
     section(getFeaturedHuman(FEATURED_HUMAN_USERNAME, "30d")),
-    section(getModelLeaderboard({ period: "30d", sort: "users", limit: 2 })),
-    section(getHomeCapital()),
+    section(getHomeModels()),
   ]);
 
   return (
@@ -44,10 +44,10 @@ export default async function Page() {
       <HomePage
         snapshot={snapshot}
         featuredHuman={featured?.human ?? null}
+        featuredDaily={featured?.daily ?? null}
         humansCoverage={featured?.coverage ?? null}
-        models={models?.rows ?? []}
-        modelsCoverage={models?.coverage ?? null}
-        capital={capital}
+        models={models}
+        capital={getHomeCapital()}
       />
     </>
   );

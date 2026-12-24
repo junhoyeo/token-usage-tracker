@@ -3,6 +3,7 @@
 import styled, { css } from "styled-components";
 import type { SupportedAgent } from "@/components/home/agents";
 import { Arrow, TextLink } from "@/components/home/primitives";
+import { displayType } from "@/components/ui/displayType";
 
 const ICON_COUNT = 4;
 /* Below this width the flow stacks and the arrows point down. */
@@ -179,9 +180,8 @@ const StepNumber = styled.span`
 const StepTitle = styled.h3`
   margin: 0;
   color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: 28px;
-  font-weight: 400;
+  font-size: 24px;
+  ${displayType}
   line-height: 1.15;
 `;
 

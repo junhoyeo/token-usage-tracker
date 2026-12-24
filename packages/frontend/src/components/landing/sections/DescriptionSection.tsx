@@ -55,7 +55,7 @@ const DescriptionSectionWrapper = styled.div`
 `;
 
 const DescriptionText = styled.p`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 40px;
   line-height: 1.2em;
@@ -147,7 +147,7 @@ const GitHubBtn = styled.a`
 `;
 
 const GitHubBtnText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 23px;
   line-height: 1.2em;

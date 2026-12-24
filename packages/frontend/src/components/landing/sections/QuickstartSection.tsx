@@ -180,7 +180,7 @@ const QuickstartLabel = styled.button`
 `;
 
 const QuickstartText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 20px;
   line-height: 1em;
@@ -283,7 +283,7 @@ const CardContent = styled.div`
 `;
 
 const CardTitle = styled.h3`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 20px;
   line-height: 1em;
@@ -408,7 +408,7 @@ const CopyBtn = styled.button`
 `;
 
 const CopyBtnText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 18px;
   line-height: 0.94em;

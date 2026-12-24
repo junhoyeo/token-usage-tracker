@@ -19,7 +19,7 @@ const GlobalStyle = createGlobalStyle`
   }
   
   body {
-    font-family: var(--font-figtree), "Figtree", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--v2-font-ui);
     line-height: 1.5;
   }
   

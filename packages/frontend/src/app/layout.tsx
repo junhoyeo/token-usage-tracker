@@ -1,28 +1,15 @@
 import type { Metadata, Viewport } from "next";
 import { connection } from "next/server";
-import { JetBrains_Mono, Figtree, Instrument_Serif } from "next/font/google";
+import { JetBrains_Mono } from "next/font/google";
 import NextTopLoader from "nextjs-toploader";
 import { ToastContainer } from "react-toastify";
 import { WebAnalytics } from "@/components/analytics/WebAnalytics";
 import { isPrerenderedDeployment } from "@/lib/prerender";
 import { Providers } from "@/lib/providers";
 import { getRootMetadata } from "@/lib/seo/rootMetadata";
+import { calSans, calSansExtended } from "./fonts";
 import "./globals.css";
 import "react-toastify/dist/ReactToastify.css";
-
-const figtree = Figtree({
-  variable: "--font-figtree",
-  subsets: ["latin"],
-  display: "swap",
-});
-
-// Display serif for v2 headlines. Exposed as --font-display; UI text stays Figtree.
-const instrumentSerif = Instrument_Serif({
-  variable: "--font-display",
-  weight: "400",
-  subsets: ["latin"],
-  display: "swap",
-});
 
 const jetbrainsMono = JetBrains_Mono({
   variable: "--font-mono",
@@ -46,8 +33,8 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className={`${figtree.variable} ${jetbrainsMono.variable} ${instrumentSerif.variable}`}>
-      <body className={figtree.className}>
+    <html lang="en" className={`${calSans.variable} ${calSansExtended.variable} ${jetbrainsMono.variable}`}>
+      <body>
         <NextTopLoader color="#3B82F6" showSpinner={false} />
         <Providers>
           {children}

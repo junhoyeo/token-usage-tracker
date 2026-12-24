@@ -2,8 +2,7 @@
 
 /**
  * Shared presentation pieces for the Humans / Models / Agents surfaces.
- * Thin 1px rules, tabular numbers, one accent. Page titles use the display
- * face when the v2 tokens define --font-display, and fall back to the UI font.
+ * Thin 1px rules, tabular numbers, one accent.
  */
 import Link from "next/link";
 import styled from "styled-components";
@@ -11,12 +10,11 @@ import { SegmentButton, SegmentedGroup } from "@/components/leaderboard/RankingU
 import { agentIconUrl } from "@/lib/agentIcons";
 import { SOURCE_LOGOS } from "@/lib/constants";
 import { InstantTooltip } from "@/components/ui/InstantTooltip";
+import { displayType } from "@/components/ui/displayType";
 import type { AgentRef, Coverage } from "@/lib/explore";
 import { clampShare, describeCoverage, formatShare, type UsersChange } from "./format";
 
 export { ModelMark } from "./ModelMark";
-
-export const DISPLAY_FONT = "var(--font-display, inherit) !important";
 
 export const PageHeader = styled.header`
   display: grid;
@@ -27,10 +25,8 @@ export const PageHeader = styled.header`
 export const PageTitle = styled.h1`
   margin: 0;
   color: var(--service-text);
-  font-family: ${DISPLAY_FONT};
   font-size: 2rem;
-  font-weight: 500;
-  letter-spacing: -0.02em;
+  ${displayType}
   line-height: 1.15;
   text-wrap: balance;
 
@@ -57,7 +53,6 @@ export const SectionTitle = styled.h2`
   color: var(--service-text);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 export const SectionNote = styled.p`
@@ -274,8 +269,6 @@ export const NewBadge = styled.span`
   color: var(--service-accent-hover);
   font-size: 0.6875rem;
   font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
   white-space: nowrap;
 `;
 

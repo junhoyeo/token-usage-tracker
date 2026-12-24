@@ -1,322 +1,153 @@
 "use client";
 
 import Link from "next/link";
+import type { CSSProperties } from "react";
 import styled from "styled-components";
-import type { Coverage, ModelUsageRow } from "@/lib/explore";
-import { ModelMark } from "@/components/explore/ModelMark";
-import { InstantTooltip } from "@/components/ui/InstantTooltip";
-import { agentLogoUrl } from "./agents";
-import {
-  compactCost,
-  compactNumber,
-  percent,
-  periodLabel,
-  userChange,
-  wholeNumber,
-} from "./format";
-import { Arrow, Container, Eyebrow, Lead, Section, SectionHeader, SectionTitle, TextLink, VisuallyHidden } from "./primitives";
+import type { HomeModels } from "@/lib/explore/home";
+import { percent, periodLabel, wholeNumber } from "./format";
+import { LogoMosaic } from "./LogoMosaic";
+import { Arrow, CenteredHead, Container, focusRing, Lead, Section, SectionTitle, TextLink } from "./primitives";
 
-interface ModelsSectionProps {
-  models: ModelUsageRow[];
-  coverage: Coverage | null;
-}
-
-export function ModelsSection({ models, coverage }: ModelsSectionProps) {
-  const pair = models.slice(0, 2);
+export function ModelsSection({ data }: { data: HomeModels | null }) {
+  if (!data) return null;
+  const { models, peoplePerCell, coverage } = data;
+  const [top] = models;
+  const columns = models.reduce((sum, { mark }) => sum + mark.columns, 0);
 
   return (
     <Section aria-labelledby="home-models-title">
       <Container>
-        <Head>
-          <SectionHeader>
-            <Eyebrow>Models</Eyebrow>
-            <SectionTitle id="home-models-title">Compare models before you build.</SectionTitle>
-            <Lead>
-              See how many people use a model, which agents they use it through, and how many tokens it handles.
-            </Lead>
-            <TextLink href="/models">
-              Compare models <Arrow />
-            </TextLink>
-          </SectionHeader>
-        </Head>
-
-        {pair.length > 0 && coverage ? (
-          <Comparison>
-            <Pair>
-              {pair.map((model) => (
-                <ModelColumn
-                  key={model.key}
-                  model={model}
-                  accounts={coverage.accounts}
-                  period={periodLabel(coverage.period).toLowerCase()}
-                />
-              ))}
-            </Pair>
-          </Comparison>
-        ) : null}
+        <CenteredHead>
+          <SectionTitle id="home-models-title">
+            {percent(top.adoption)} of Tokscale users run {top.name}.
+          </SectionTitle>
+          <Lead>
+            The most used model of each lab. Each square is {peoplePerCell === 1 ? "one person" : `${peoplePerCell} people`}{" "}
+            who used it in the {periodLabel(coverage.period).toLowerCase()}.
+          </Lead>
+          <TextLink href="/models">
+            Compare all models <Arrow />
+          </TextLink>
+        </CenteredHead>
+        <Fit>
+          <Marks style={{ "--columns": columns, "--gaps": models.length - 1 } as CSSProperties}>
+            {models.map((model) => (
+              <li key={model.key}>
+                <ModelLink href={`/models/${encodeURIComponent(model.key)}`} prefetch={false}>
+                  <LogoMosaic mosaic={model.mark} />
+                  <b>{model.name}</b>
+                  <span>
+                    {wholeNumber(model.activeUsers)} people, {percent(model.adoption)}
+                  </span>
+                </ModelLink>
+              </li>
+            ))}
+          </Marks>
+        </Fit>
       </Container>
     </Section>
   );
 }
 
-function ModelColumn({ model, accounts, period }: { model: ModelUsageRow; accounts: number; period: string }) {
-  const change = userChange(model);
-  const titleId = `home-model-${model.key.replace(/[^a-z0-9-]/gi, "-")}`;
-  return (
-    <Column aria-labelledby={titleId}>
-      <ModelHead href={`/models/${encodeURIComponent(model.key)}`} prefetch={false}>
-        <MarkSlot>
-          <ModelMark model={model} size={40} />
-        </MarkSlot>
-        <ModelName id={titleId}>
-          {model.name}{" "}
-          <Rank content={`#${model.rank} by active users, ${period}`} describe={false} openWithParentFocus>
-            #{model.rank}
-            <VisuallyHidden> by active users, {period}</VisuallyHidden>
-          </Rank>
-        </ModelName>
-        <ModelLab>{model.lab ?? "Unknown lab"}</ModelLab>
-      </ModelHead>
-      <Facts>
-        <Fact>
-          <dt>
-            Active users
-            <small>People who used it in the period</small>
-          </dt>
-          <dd>
-            {wholeNumber(model.activeUsers)}
-            {change.kind === "new" ? (
-              <Delta>New this period</Delta>
-            ) : change.kind === "none" ? null : (
-              <Delta>{change.label} vs previous period</Delta>
-            )}
-          </dd>
-        </Fact>
-        <Fact>
-          <dt>
-            Adoption
-            <small>Share of all {wholeNumber(accounts)} active accounts</small>
-          </dt>
-          <dd>{percent(model.adoption)}</dd>
-        </Fact>
-        <Fact>
-          <dt>
-            Tokens
-            <small>Input, output, cache, and reasoning tokens</small>
-          </dt>
-          <dd>{compactNumber(model.tokens)}</dd>
-        </Fact>
-        <Fact>
-          <dt>
-            Est. cost
-            <small>At public list prices, not what people paid</small>
-          </dt>
-          <dd>{compactCost(model.estimatedCost, model.tokens)}</dd>
-        </Fact>
-        <Fact $stack>
-          <dt>
-            Top agents
-            <small>Share of this model&apos;s tokens</small>
-          </dt>
-          <dd>
-            {model.topAgents.length ? (
-              <AgentList>
-                {model.topAgents.map((agent) => {
-                  const logo = agentLogoUrl(agent);
-                  return (
-                    <li key={agent.key}>
-                      {logo ? <AgentLogo src={logo} alt="" width={16} height={16} loading="lazy" /> : <i aria-hidden="true" />}
-                      <span>{agent.name}</span>
-                      <b>{percent(agent.share)}</b>
-                    </li>
-                  );
-                })}
-              </AgentList>
-            ) : (
-              "—"
-            )}
-          </dd>
-        </Fact>
-      </Facts>
-    </Column>
-  );
-}
-
-const Head = styled.div`
-  margin-bottom: 40px;
+const Fit = styled.div`
+  container-type: inline-size;
 `;
 
-/* Clips the header rows' hover background to the rounded corners. */
-const Comparison = styled.div`
-  overflow: hidden;
-  border: 1px solid var(--v2-rule-strong);
-  border-radius: 12px;
-  background: var(--v2-surface);
-`;
+/*
+ * One cell size for every mark, so their sizes compare. It is the largest that fits them in a row,
+ * with room for the labels, which are wider than the smallest marks.
+ * In a row they stand on a lit horizon; narrow screens wrap them and keep only the light.
+ */
+const Marks = styled.ul`
+  --gap: 40px;
+  --room: calc(100cqw - var(--gaps) * var(--gap) - 96px);
+  --cell: calc(var(--room) / var(--columns));
+  --label: 64px;
 
-const Pair = styled.div`
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-
-  @media (max-width: 820px) {
-    grid-template-columns: minmax(0, 1fr);
-  }
-`;
-
-const Column = styled.section`
+  position: relative;
   display: flex;
-  flex-direction: column;
-  min-width: 0;
-
-  & + & {
-    border-left: 1px solid var(--v2-rule);
-  }
-
-  @media (max-width: 820px) {
-    & + & {
-      border-top: 1px solid var(--v2-rule);
-      border-left: 0;
-    }
-  }
-`;
-
-/* The header row is the link to the model page. */
-const ModelHead = styled(Link)`
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  column-gap: 12px;
-  padding: 24px 24px 16px;
-  color: inherit;
-  text-decoration: none;
-  transition: background-color 120ms ease;
-
-  &:hover {
-    background: rgba(255, 255, 255, 0.04);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--v2-focus);
-    outline-offset: -2px;
-  }
-
-  @media (max-width: 520px) {
-    padding: 20px 16px 12px;
-  }
-`
-
-const MarkSlot = styled.span`
-  display: flex;
-  grid-row: span 2;
-  align-self: center;
-`;
-
-const ModelName = styled.h3`
-  margin: 0;
-  color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: 34px;
-  font-weight: 400;
-  line-height: 1.1;
-`;
-
-/* Rank by active users in the period, as on the featured human; the tooltip spells it out. */
-const Rank = styled(InstantTooltip)`
-  color: var(--v2-accent);
-  white-space: nowrap;
-`;
-
-const ModelLab = styled.p`
-  margin: 2px 0 0;
-  color: var(--v2-text-muted);
-  font-size: 14px;
-`;
-
-const Facts = styled.dl`
-  flex: 1;
-  margin: 0;
-  padding: 0 24px;
-
-  @media (max-width: 520px) {
-    padding: 0 16px;
-  }
-`;
-
-const Fact = styled.div<{ $stack?: boolean }>`
-  display: grid;
-  grid-template-columns: ${({ $stack }) => ($stack ? "minmax(0, 1fr)" : "minmax(0, 1fr) auto")};
-  gap: ${({ $stack }) => ($stack ? "10px" : "16px")};
-  align-items: baseline;
-  padding: 14px 0;
-  border-top: 1px solid var(--v2-rule);
-
-  dt {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    color: var(--v2-text);
-    font-size: 14px;
-    font-weight: 500;
-  }
-
-  dt small {
-    color: var(--v2-text-subtle);
-    font-size: 12px;
-    font-weight: 400;
-  }
-
-  dd {
-    display: flex;
-    flex-direction: column;
-    align-items: ${({ $stack }) => ($stack ? "stretch" : "flex-end")};
-    margin: 0;
-    color: var(--v2-text);
-    font-size: 24px;
-    font-weight: 500;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
-  }
-`;
-
-const Delta = styled.span`
-  color: var(--v2-numeric);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0;
-`;
-
-const AgentList = styled.ul`
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  gap: 40px var(--gap);
+  align-items: flex-end;
+  justify-content: center;
   margin: 0;
   padding: 0;
   list-style: none;
-  font-size: 14px;
-  letter-spacing: 0;
 
-  li {
-    display: grid;
-    grid-template-columns: 16px minmax(0, 1fr) auto;
-    gap: 8px;
-    align-items: center;
+  @supports (width: round(down, 1px, 1px)) {
+    --cell: round(down, var(--room) / var(--columns), 1px);
   }
 
-  span {
-    grid-column: 2;
-    color: var(--v2-text-muted);
-    font-weight: 400;
+  &::before,
+  &::after {
+    position: absolute;
+    z-index: -1;
+    left: 50%;
+    width: min(100vw, 1600px);
+    transform: translateX(-50%);
+    content: "";
+    pointer-events: none;
   }
 
-  b {
-    color: var(--v2-text);
-    font-weight: 500;
+  &::before {
+    bottom: var(--label);
+    height: 480px;
+    background: radial-gradient(50% 100% at 50% 100%, rgba(0, 102, 230, 0.62), rgba(0, 102, 230, 0.2) 48%, transparent 78%);
+  }
+
+  &::after {
+    bottom: calc(var(--label) - 1px);
+    height: 1px;
+    background: linear-gradient(90deg, transparent 6%, rgba(117, 182, 255, 0.95) 50%, transparent 94%);
+  }
+
+  @media (max-width: 960px) {
+    --gap: 32px;
+    --cell: 5px;
+
+    flex-wrap: wrap;
+
+    &::before {
+      top: -10%;
+      bottom: 0;
+      height: auto;
+      background: radial-gradient(60% 50% at 50% 40%, rgba(0, 102, 230, 0.4), transparent);
+    }
+
+    &::after {
+      content: none;
+    }
+  }
+
+  @media (max-width: 520px) {
+    --gap: 20px;
+    --cell: 4px;
+  }
+
+  @media (max-width: 374px) {
+    --cell: 3px;
   }
 `;
 
-const AgentLogo = styled.img`
-  grid-column: 1;
-  width: 16px;
-  height: 16px;
-  border-radius: 3px;
-  object-fit: contain;
+const ModelLink = styled(Link)`
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  border-radius: 4px;
+  color: var(--v2-text-muted);
+  font-size: 14px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+  white-space: nowrap;
+  ${focusRing}
+
+  b {
+    margin-top: 24px;
+    color: var(--v2-text);
+    font-weight: 500;
+  }
+
+  &:hover {
+    color: var(--v2-text);
+  }
 `;

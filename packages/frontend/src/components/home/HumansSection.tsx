@@ -1,342 +1,243 @@
 "use client";
 
-import Link from "next/link";
+import { useMemo, useState, type CSSProperties, type PointerEvent } from "react";
 import styled from "styled-components";
-import type { Coverage, HumanRow } from "@/lib/explore";
-import { ModelMark } from "@/components/explore/ModelMark";
-import { InstantTooltip } from "@/components/ui/InstantTooltip";
-import { agentLogoUrl } from "./agents";
-import {
-  compactCost,
-  compactNumber,
-  coverageDays,
-  coverageRangeLabel,
-  periodLabel,
-  uniqueByKey,
-  wholeNumber,
-} from "./format";
-import { Arrow, Container, Eyebrow, Lead, Section, SectionHeader, SectionTitle, TextLink, VisuallyHidden } from "./primitives";
 import { avatarSrc } from "@/lib/avatar";
+import type { Coverage, DailyTokens, HumanRow } from "@/lib/explore";
+import { dayGrid, HALF_WEEKS, WEEKDAYS, type HalfYear } from "./dayGrid";
+import { compactNumber, dateLabel, periodLabel, wholeNumber } from "./format";
+import { Mosaic } from "./Mosaic";
+import { Arrow, Container, Lead, Section, SectionCopy, SectionHead, SectionTitle, TextLink } from "./primitives";
 
 interface HumansSectionProps {
   human: HumanRow | null;
+  daily: DailyTokens | null;
   coverage: Coverage | null;
 }
 
-export function HumansSection({ human, coverage }: HumansSectionProps) {
+/** Opacity of a day by its level (see dayLevel). */
+const LEVEL_OPACITY = [0.14, 0.34, 0.47, 0.6, 0.74, 0.88, 1];
+
+export function HumansSection({ human, daily, coverage }: HumansSectionProps) {
+  if (!human || !daily || !coverage) return null;
+  const name = human.displayName || human.username;
+  const topModel = human.topModels[0];
+  const topAgent = human.topAgents[0];
+  const used = daily.tokens.filter((tokens) => tokens > 0).length;
+
   return (
     <Section aria-labelledby="home-humans-title">
       <Container>
-        <Layout>
-          <SectionHeader>
-            <Eyebrow>Humans</Eyebrow>
-            <SectionTitle id="home-humans-title">Find people building with the tools you use.</SectionTitle>
-            <Lead>
-              Every public profile shows which models and agents a person uses, how many tokens they run, and how
-              often they work with AI. Profiles come from usage people chose to submit.
-            </Lead>
-            <TextLink href="/leaderboard">
-              Browse the humans leaderboard <Arrow />
+        <Panel>
+          <Head>
+            <SectionCopy>
+              <Title>
+                <Avatar src={avatarSrc(human.avatarUrl, human.username, 56)} alt="" width={56} height={56} loading="lazy" />
+                <SectionTitle id="home-humans-title">
+                  {name} used AI on {used} of the last {daily.tokens.length} days.
+                </SectionTitle>
+              </Title>
+              <Lead>
+                {compactNumber(human.tokens)} tokens in the {periodLabel(coverage.period).toLowerCase()}, #{human.rank} of{" "}
+                {wholeNumber(coverage.accounts)} people.
+                {topModel && topAgent ? ` Most used: ${topModel.name} and ${topAgent.name}.` : null}
+              </Lead>
+            </SectionCopy>
+            <TextLink href={`/u/${encodeURIComponent(human.username)}`} prefetch={false}>
+              See the full profile <Arrow />
             </TextLink>
-          </SectionHeader>
-
-          {human && coverage ? <FeaturedProfile human={human} coverage={coverage} /> : null}
-        </Layout>
+          </Head>
+          <Year daily={daily} name={name} used={used} />
+        </Panel>
       </Container>
     </Section>
   );
 }
 
-function FeaturedProfile({ human, coverage }: { human: HumanRow; coverage: Coverage }) {
-  const name = human.displayName || human.username;
-  const range = coverageRangeLabel(coverage);
-  const days = coverageDays(coverage);
-  const profileHref = `/u/${encodeURIComponent(human.username)}`;
-  const rankBasis = `by tokens, ${periodLabel(coverage.period).toLowerCase()}`;
+function Year({ daily, name, used }: { daily: DailyTokens; name: string; used: number }) {
+  const { days, offset, weeks, biggest, halves } = useMemo(() => dayGrid(daily), [daily]);
+  const [active, setActive] = useState<number | null>(null);
+  const day = active === null ? null : days[active];
 
   return (
-    <Card aria-labelledby="featured-human-name">
-      <Identity href={profileHref} prefetch={false}>
-        <Avatar
-          src={avatarSrc(human.avatarUrl, human.username, 56)}
-          alt=""
-          width={56}
-          height={56}
-          loading="lazy"
-        />
-        <div>
-          <Name id="featured-human-name">
-            {name}{" "}
-            <Rank content={`#${human.rank} ${rankBasis}`} describe={false} openWithParentFocus>
-              #{human.rank}
-              <VisuallyHidden> {rankBasis}</VisuallyHidden>
-            </Rank>
-          </Name>
-          <Handle>@{human.username}</Handle>
-        </div>
-      </Identity>
-
-      <Block>
-        <BlockLabel>
-          Usage · {periodLabel(coverage.period)}
-          {range ? <span> ({range})</span> : null}
-        </BlockLabel>
-        <Facts>
-          <div>
-            <dt>Tokens</dt>
-            <dd>{compactNumber(human.tokens)}</dd>
-          </div>
-          <div>
-            <dt>Est. cost</dt>
-            <dd>{compactCost(human.estimatedCost, human.tokens)}</dd>
-          </div>
-          <div>
-            <dt>Active days</dt>
-            <dd>
-              {wholeNumber(human.activeDays)}
-              {days ? <small> of {days}</small> : null}
-            </dd>
-          </div>
-        </Facts>
-      </Block>
-
-      <Block>
-        <BlockLabel>Stack, by tokens in the period</BlockLabel>
-        <StackList>
-          <div>
-            <dt>Models</dt>
-            <dd>
-              {uniqueByKey(human.topModels).length ? (
-                <Chips>
-                  {uniqueByKey(human.topModels).map((model) => (
-                    <li key={model.key}>
-                      <ModelMark model={model} size={16} />
-                      {model.name}
-                      {model.lab ? <span>{model.lab}</span> : null}
-                    </li>
-                  ))}
-                </Chips>
-              ) : (
-                "—"
-              )}
-            </dd>
-          </div>
-          <div>
-            <dt>Agents</dt>
-            <dd>
-              {uniqueByKey(human.topAgents).length ? (
-                <Chips>
-                  {uniqueByKey(human.topAgents).map((agent) => {
-                    const logo = agentLogoUrl(agent);
-                    return (
-                      <li key={agent.key}>
-                        {logo ? <ChipLogo src={logo} alt="" width={16} height={16} loading="lazy" /> : null}
-                        {agent.name}
-                      </li>
-                    );
-                  })}
-                </Chips>
-              ) : (
-                "—"
-              )}
-            </dd>
-          </div>
-        </StackList>
-      </Block>
-
-    </Card>
+    <figure>
+      <Fit>
+        <Halves
+          role="img"
+          aria-label={`${name}'s tokens per day from ${dateLabel(daily.start)} to ${dateLabel(daily.end)}: usage on ${used} of ${days.length} days, most on ${dateLabel(biggest.date)} with ${compactNumber(biggest.tokens)} tokens.`}
+          style={{ "--weeks": weeks } as CSSProperties}
+        >
+          {halves.map((half) => (
+            <Half key={half.from} half={half} offset={offset} count={days.length} active={active} onActive={setActive} />
+          ))}
+        </Halves>
+      </Fit>
+      <Caption>
+        {day ? (
+          <>
+            <b>{dateLabel(day.date)}</b> {day.tokens > 0 ? `${compactNumber(day.tokens)} tokens` : "No usage"}
+          </>
+        ) : (
+          <>
+            One square per day, brighter with more tokens. The biggest was {dateLabel(biggest.date)}, with{" "}
+            {compactNumber(biggest.tokens)}.
+          </>
+        )}
+      </Caption>
+    </figure>
   );
 }
 
-const Layout = styled.div`
-  display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
-  gap: 64px;
-  align-items: start;
+interface HalfProps {
+  half: HalfYear;
+  offset: number;
+  count: number;
+  active: number | null;
+  onActive: (index: number | null) => void;
+}
 
-  @media (max-width: 960px) {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 40px;
-  }
-`;
+function Half({ half, offset, count, active, onActive }: HalfProps) {
+  const point = (event: PointerEvent<HTMLDivElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    const week = Math.floor(((event.clientX - box.left) / box.width) * half.weeks);
+    const weekday = Math.floor(((event.clientY - box.top) / box.height) * WEEKDAYS);
+    const index = (half.from + week) * WEEKDAYS + weekday - offset;
+    onActive(index >= 0 && index < count ? index : null);
+  };
+  const cell = active === null ? -1 : active + offset - half.from * WEEKDAYS;
 
-const Card = styled.article`
-  border: 1px solid var(--v2-rule-strong);
+  return (
+    <div>
+      <Months>
+        {half.months.map(({ label, week }) => (
+          <span key={week} style={{ "--week": week } as CSSProperties}>
+            {label}
+          </span>
+        ))}
+      </Months>
+      <Mosaic
+        columns={half.weeks}
+        rows={WEEKDAYS}
+        onPointerMove={point}
+        onPointerDown={point}
+        // A finger leaves as it lifts; keep the day it picked.
+        onPointerLeave={(event) => {
+          if (event.pointerType === "mouse") onActive(null);
+        }}
+      >
+        {half.levels.map((path, level) =>
+          path ? <path key={level} d={path} stroke="#fff" strokeOpacity={LEVEL_OPACITY[level]} /> : null,
+        )}
+        {cell >= 0 && cell < half.weeks * WEEKDAYS ? (
+          <rect x={Math.floor(cell / WEEKDAYS)} y={cell % WEEKDAYS} width={1} height={1} fill="#000" />
+        ) : null}
+      </Mosaic>
+    </div>
+  );
+}
+
+/* The main colour, in the step that keeps small white text readable. Phones get it edge to edge. */
+const Panel = styled.div`
+  padding: 40px 38px;
   border-radius: 12px;
-  background: var(--v2-surface);
-`;
+  background: var(--v2-accent-strong);
 
-/* The header row is the link to the profile. */
-const Identity = styled(Link)`
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 20px 24px;
-  border-radius: 11px 11px 0 0;
-  color: inherit;
-  text-decoration: none;
-  transition: background-color 120ms ease;
-
-  &:hover {
-    background: rgba(255, 255, 255, 0.04);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--v2-focus);
-    outline-offset: -2px;
+  @media (max-width: 720px) {
+    margin: 0 -32px;
+    padding: 32px;
+    border-radius: 0;
   }
 
   @media (max-width: 520px) {
-    padding: 16px;
+    margin: 0 -16px;
+    padding: 28px 16px;
   }
-`
+`;
+
+const Head = styled(SectionHead)`
+  h2,
+  p,
+  a,
+  a span[aria-hidden] {
+    color: #fff;
+  }
+
+  a:focus-visible {
+    outline-color: #fff;
+  }
+`;
+
+const Title = styled.div`
+  display: flex;
+  align-items: center;
+  gap: 16px;
+
+  @media (max-width: 720px) {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+`;
 
 const Avatar = styled.img`
   flex-shrink: 0;
   width: 56px;
   height: 56px;
   border-radius: 50%;
-  background: var(--v2-surface-raised);
-  box-shadow: 0 0 0 1px var(--v2-rule-strong);
+  background: rgba(255, 255, 255, 0.2);
 `;
 
-const Name = styled.h3`
-  margin: 0;
-  color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: 30px;
-  font-weight: 400;
-  line-height: 1.1;
-  overflow-wrap: anywhere;
+const Fit = styled.div`
+  container-type: inline-size;
 `;
 
-/* Rank by tokens in the period; the tooltip spells it out. */
-const Rank = styled(InstantTooltip)`
-  color: var(--v2-accent);
-  white-space: nowrap;
-`;
+/* The year fills the panel with the largest cells that are whole pixels. */
+const Halves = styled.div`
+  --across: var(--weeks);
+  --cell: calc(100cqw / var(--across));
 
-const Handle = styled.p`
-  margin: 2px 0 0;
-  color: var(--v2-text-muted);
-  font-size: 14px;
-  overflow-wrap: anywhere;
-`;
+  display: flex;
 
-const Block = styled.div`
-  padding: 16px 24px 20px;
-  border-top: 1px solid var(--v2-rule);
-
-  @media (max-width: 520px) {
-    padding: 16px;
+  @supports (width: round(down, 1px, 1px)) {
+    --cell: round(down, 100cqw / var(--across), 1px);
   }
+
+  @media (max-width: 720px) {
+    --across: ${HALF_WEEKS};
+
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  touch-action: pan-y;
 `;
 
-const BlockLabel = styled.p`
-  margin: 0 0 12px;
-  color: var(--v2-text-subtle);
+const Months = styled.div`
+  position: relative;
+  height: 26px;
+  color: #fff;
   font-size: 13px;
-  font-weight: 500;
+  line-height: 16px;
 
   span {
-    font-weight: 400;
+    position: absolute;
+    top: 0;
+    left: calc(var(--week) * var(--cell));
   }
 `;
 
-const Facts = styled.dl`
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-  margin: 0;
+/* Holds two lines on phones, so the readout never moves the page. */
+const Caption = styled.figcaption`
+  margin-top: 16px;
+  color: #fff;
+  font-size: 14px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
 
-  dt {
-    color: var(--v2-text-muted);
-    font-size: 13px;
+  b {
+    font-weight: 600;
   }
 
-  dd {
-    margin: 4px 0 0;
-    color: var(--v2-text);
-    font-size: 28px;
-    font-weight: 500;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
+  @media (max-width: 720px) {
+    min-height: 40px;
   }
-
-  small {
-    color: var(--v2-text-subtle);
-    font-size: 14px;
-    font-weight: 400;
-    letter-spacing: 0;
-  }
-
-  @media (max-width: 400px) {
-    dd {
-      font-size: 22px;
-    }
-  }
-`;
-
-const StackList = styled.dl`
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin: 0;
-
-  > div {
-    display: grid;
-    grid-template-columns: 72px minmax(0, 1fr);
-    gap: 12px;
-    align-items: baseline;
-  }
-
-  dt {
-    color: var(--v2-text-muted);
-    font-size: 13px;
-  }
-
-  dd {
-    margin: 0;
-    min-width: 0;
-  }
-
-  @media (max-width: 400px) {
-    > div {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 6px;
-    }
-  }
-`;
-
-const Chips = styled.ul`
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-
-  li {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 28px;
-    padding: 0 10px;
-    border: 1px solid var(--v2-rule-strong);
-    border-radius: 999px;
-    color: var(--v2-text);
-    font-size: 13px;
-  }
-
-  li span {
-    color: var(--v2-text-subtle);
-  }
-
-`;
-
-const ChipLogo = styled.img`
-  width: 16px;
-  height: 16px;
-  border-radius: 3px;
-  object-fit: contain;
 `;

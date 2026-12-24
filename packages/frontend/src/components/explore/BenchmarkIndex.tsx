@@ -54,7 +54,6 @@ const GroupTitle = styled.h2`
   color: var(--service-text);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const GroupCount = styled.span`
@@ -100,7 +99,6 @@ const nameStyles = `
   color: var(--service-text);
   font-size: 1rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
   overflow-wrap: anywhere;
 
   @media (max-width: 640px) {

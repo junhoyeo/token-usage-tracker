@@ -5,8 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EventFeed } from "@/app/(main)/capital/_components/EventFeed";
 import ComputePage from "@/app/(main)/capital/compute/page";
 import CompanyPage from "@/app/(main)/capital/companies/[slug]/page";
-import { ledger, type LedgerModel } from "@/lib/capital/ledger";
-import { buildHomeCapital } from "@/lib/capital/ledger/home";
+import { ledger } from "@/lib/capital/ledger";
 
 vi.mock("@/app/(main)/capital/_components/CapitalShell", () => ({
   CapitalShell: ({ children }: { children: ReactNode }) => <main>{children}</main>,
@@ -38,16 +37,5 @@ describe("Capital amount source links", () => {
     const profile = page.props.children;
     const document = parse(await profile.type(profile.props));
     expect(rowSource(document)).toBe(expectedSource);
-  });
-
-  it("serializes the headline amount source for the home Capital preview", () => {
-    const model = new Proxy(ledger, {
-      get(target, property, receiver) {
-        if (property === "getEvents") return () => [event];
-        return Reflect.get(target, property, receiver);
-      },
-    }) as LedgerModel;
-    const home = buildHomeCapital({ ledger: model, snapshot: null });
-    expect(home.events[0].source?.url).toBe(expectedSource);
   });
 });

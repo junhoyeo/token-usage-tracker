@@ -6,13 +6,22 @@
  * and tests without a database can use fixtures. Production fails clearly
  * when the database is not configured; it never publishes invented activity.
  */
-import { fixtureAgents, fixtureHumans, fixtureModelDetail, fixtureModels, fixtureSnapshot, fixtureCoverage } from "./fixtures";
+import {
+  fixtureAgents,
+  fixtureCoverage,
+  fixtureDailyTokens,
+  fixtureHumans,
+  fixtureModelDetail,
+  fixtureModels,
+  fixtureSnapshot,
+} from "./fixtures";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import { pageRows, rankRows, indexableModelKeys } from "./rollup";
 import type {
   AgentUsageRow,
   CommunitySnapshot,
   Coverage,
+  DailyTokens,
   HumanRow,
   LeaderboardQuery,
   ModelDetail,
@@ -67,19 +76,22 @@ export async function getHumansLeaderboard(q: LeaderboardQuery = {}): Promise<Ra
 
 /**
  * The profile the home page features: `username`'s row, with their real rank in
- * `period`. The period rollup keeps the top 1,000 humans by tokens. When the
+ * `period`, and their tokens per day over a year. The period rollup keeps the top 1,000 humans by tokens. When the
  * account is not among them, which includes having no public usage in the period,
  * the first-ranked human takes its place so the section is not empty.
  */
 export async function getFeaturedHuman(
   username: string,
   period: ExplorePeriod = "30d",
-): Promise<{ human: HumanRow | null; coverage: Coverage }> {
+): Promise<{ human: HumanRow | null; daily: DailyTokens | null; coverage: Coverage }> {
   const { humans, coverage } = hasDatabase()
     ? await (await loadDb()).getPeriodRollup(period)
     : { humans: fixtureHumans(period), coverage: fixtureCoverage(period) };
   const wanted = username.toLowerCase();
-  return { human: humans.find((h) => h.username.toLowerCase() === wanted) ?? humans[0] ?? null, coverage };
+  const human = humans.find((h) => h.username.toLowerCase() === wanted) ?? humans[0] ?? null;
+  if (!human) return { human, daily: null, coverage };
+  const daily = hasDatabase() ? await (await loadDb()).getDailyTokens(human.username) : fixtureDailyTokens();
+  return { human, daily, coverage };
 }
 
 /**

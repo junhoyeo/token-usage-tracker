@@ -194,7 +194,6 @@ const Title = styled.h2`
   color: var(--service-text);
   font-size: 1.125rem;
   font-weight: 500;
-  letter-spacing: -0.01em;
   line-height: 1.4;
 `;
 

@@ -294,7 +294,7 @@ const HeroContent = styled.div`
 `;
 
 const HeroTitle = styled.h1`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 48px;
   line-height: 0.94em;
@@ -387,7 +387,7 @@ const StarGlow = styled.div`
 `;
 
 const StarButtonText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 800;
   font-size: 18px;
   line-height: 1.33em;
@@ -418,7 +418,7 @@ const StarBadge = styled.div`
 `;
 
 const StarBadgeText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 16px;
   line-height: 1em;
@@ -443,7 +443,7 @@ const TrustedBySection = styled.div`
 `;
 
 const TrustedByLabel = styled.p`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 16px;
   line-height: 1.25em;
@@ -516,7 +516,7 @@ const CursorTooltip = styled.div<{ $visible: boolean }>`
   color: #e5e5e5;
   border-radius: 8px;
   padding: 10px 14px;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-size: 14px;
   line-height: 1.5;
   letter-spacing: -0.2px;
@@ -535,7 +535,7 @@ const CursorTooltip = styled.div<{ $visible: boolean }>`
 
 const TrustedByNote = styled.p`
   display: none;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-size: 14px;
   line-height: 1.5;
   color: #8292b1;

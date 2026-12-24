@@ -109,7 +109,7 @@ const SponsorEyebrow = styled.p`
 
 const SponsorTitle = styled.h2`
   max-width: 35ch;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 600;
   font-size: 36px;
   letter-spacing: -0.03em;
@@ -122,7 +122,7 @@ const SponsorTitle = styled.h2`
 
 const SponsorDescription = styled.p`
   max-width: 56ch;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 400;
   font-size: 16px;
   line-height: 1.5em;
@@ -159,7 +159,7 @@ const SponsorAction = styled.a`
 `;
 
 const SponsorActionText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 16px;
   line-height: 1.2em;
@@ -167,7 +167,7 @@ const SponsorActionText = styled.span`
 `;
 
 const SponsorActionArrow = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 600;
   font-size: 18px;
   line-height: 1em;
@@ -337,7 +337,7 @@ const TextGroup = styled.div`
 `;
 
 const HeadingText = styled.p`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 36px;
   line-height: 1.1em;
@@ -361,7 +361,7 @@ const FollowLink = styled.a`
   align-items: center;
   justify-content: center;
   min-height: 44px;
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 600;
   font-size: 24px;
   line-height: 1.2em;
@@ -415,7 +415,7 @@ const BlueBanner = styled.div`
 `;
 
 const RepoNameText = styled.span`
-  font-family: var(--font-figtree), "Figtree", sans-serif;
+  font-family: var(--v2-font-ui);
   font-weight: 700;
   font-size: 20px;
   line-height: 1em;

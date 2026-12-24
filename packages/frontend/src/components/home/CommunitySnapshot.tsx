@@ -6,6 +6,7 @@ import type { CommunitySnapshot as Snapshot, HumanRow, ModelUsageRow } from "@/l
 import { AgentMark } from "@/components/explore/ExploreUI";
 import { ModelMark } from "@/components/explore/ModelMark";
 import { InstantTooltip } from "@/components/ui/InstantTooltip";
+import { displayType } from "@/components/ui/displayType";
 import { Arrow, focusRing, VisuallyHidden } from "./primitives";
 import { compactCost, compactNumber, userChange, wholeNumber } from "./format";
 import { avatarSrc } from "@/lib/avatar";
@@ -209,10 +210,9 @@ const ColumnHead = styled.div`
 const ColumnTitle = styled.h3`
   margin: 0;
   color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: 20px;
-  font-weight: 400;
+  font-size: 18px;
   line-height: 1.2;
+  ${displayType}
 `;
 
 const ColumnLink = styled(Link)`

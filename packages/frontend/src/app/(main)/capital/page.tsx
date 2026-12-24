@@ -65,7 +65,6 @@ export default function CapitalPage() {
         }}
       />
       <header className={styles.hero}>
-        <Eyebrow>Capital</Eyebrow>
         <h1 className={`${styles.display} ${styles.heroTitle}`}>Where money moves in the AI economy.</h1>
         <p className={styles.heroLede}>
           Funding rounds, compute contracts and capital spending across AI labs, clouds, chips and power. Every number has a

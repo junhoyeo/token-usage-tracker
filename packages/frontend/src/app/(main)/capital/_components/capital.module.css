@@ -11,7 +11,6 @@
   --cap-accent: #0073ff;
   --cap-accent-text: #5aa5ff;
   --cap-cyan: #53d1f3;
-  --cap-display: var(--font-display, inherit);
 
   width: 100%;
   max-width: 1120px;
@@ -33,9 +32,8 @@
 /* ---------- type ---------- */
 
 .display {
-  font-family: var(--cap-display) !important;
-  font-weight: 500;
-  letter-spacing: -0.02em;
+  font-weight: 600;
+  font-variation-settings: var(--v2-display-settings);
   line-height: 1.08;
   text-wrap: balance;
 }
@@ -186,7 +184,6 @@
   margin: 0;
   font-size: 1.625rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
   line-height: 1.15;
   font-variant-numeric: tabular-nums;
 }
@@ -312,10 +309,9 @@
 
 .prose h2 {
   margin: 36px 0 12px;
-  font-family: var(--cap-display) !important;
   font-size: 1.375rem;
-  font-weight: 500;
-  letter-spacing: -0.01em;
+  font-weight: 600;
+  font-variation-settings: var(--v2-display-settings);
 }
 
 .prose h2:first-child {
@@ -557,11 +553,9 @@
   border-bottom: 1px solid var(--cap-rule-strong);
   background: var(--service-canvas, #000);
   color: var(--cap-muted);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-size: 0.75rem;
+  font-weight: 500;
   text-align: left;
-  text-transform: uppercase;
   white-space: nowrap;
 }
 
@@ -695,10 +689,8 @@
   display: inline-block;
   min-width: 64px;
   color: var(--cap-muted);
-  font-size: 0.6875rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .statusText {
@@ -829,7 +821,6 @@
   color: var(--cap-cyan);
   font-size: 1.75rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
 }
@@ -1034,10 +1025,8 @@
   gap: 4px;
   min-width: 0;
   color: var(--cap-muted);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .input {
