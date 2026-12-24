@@ -16,18 +16,21 @@ pub(super) fn sort_headers(
     widths: &[Constraint],
     sort_column: impl Fn(usize) -> Option<SortField>,
 ) -> Vec<ClickArea> {
-    let header = Rect {
-        height: table.height.min(1),
-        ..table
-    };
+    // Match Table's local layout before translating to screen coordinates. A
+    // second solve at a different origin can shrink different columns when tight.
     Layout::horizontal(widths.iter().copied())
         .spacing(1)
-        .split(header)
+        .split(Rect::new(0, 0, table.width, 1))
         .iter()
         .enumerate()
-        .filter_map(|(index, &rect)| {
+        .filter_map(|(index, column)| {
             sort_column(index).map(|field| ClickArea {
-                rect,
+                rect: Rect::new(
+                    table.x.saturating_add(column.x),
+                    table.y,
+                    column.width,
+                    table.height.min(1),
+                ),
                 action: ClickAction::Sort(field),
             })
         })
