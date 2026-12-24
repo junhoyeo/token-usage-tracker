@@ -10,11 +10,23 @@ export interface WrappedStats {
   activeDays: number;
   longestStreak: number;
   biggestDay: number;
+  peakDate: string | null;
   visibleTools: readonly string[];
   counts: number[];
 }
 
 export const WRAPPED_RANGE = { start: "2026-01-01", end: "2026-12-31" };
+
+// Match the star on the calendar: the first positive maximum in UTC day order.
+export function peakDay(counts: number[]) {
+  const tokens = Math.max(0, ...counts);
+  if (!tokens) return null;
+  const index = counts.indexOf(tokens);
+  const date = new Date(WRAPPED_RANGE.start);
+  date.setUTCDate(date.getUTCDate() + index);
+  const label = date.toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
+  return { index, tokens, label };
+}
 
 type PublicProfile = Extract<PublicProfilePageResult, { kind: "data" }>["data"];
 
@@ -35,6 +47,7 @@ export function getWrappedStats(profile: PublicProfile): WrappedStats {
     longestStreak = Math.max(longestStreak, streak);
   }
 
+  const peak = peakDay(counts);
   return {
     username: user.username,
     tokens: stats.totalTokens,
@@ -43,7 +56,8 @@ export function getWrappedStats(profile: PublicProfile): WrappedStats {
     rankedUsers: user.rank === null ? null : user.rankedUsers ?? null,
     activeDays: stats.activeDays,
     longestStreak,
-    biggestDay: Math.max(...counts),
+    biggestDay: peak?.tokens ?? 0,
+    peakDate: peak?.label ?? null,
     // The custom profile lists distinct visible clients, while totals retain hidden usage.
     visibleTools: clients.map(client => agentRef(client).name),
     counts,

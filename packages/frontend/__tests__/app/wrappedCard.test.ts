@@ -14,7 +14,7 @@ vi.mock("@/lib/wrapped/load", () => ({ loadWrapped: load }));
 
 const stats: WrappedStats = {
   username: "ada", tokens: 60, cost: 0.05, rank: null, rankedUsers: null, activeDays: 3,
-  longestStreak: 3, biggestDay: 20, visibleTools: ["Claude Code", "Codex CLI"],
+  longestStreak: 3, biggestDay: 20, peakDate: "Jan 1", visibleTools: ["Claude Code", "Codex CLI"],
   counts: Array.from({ length: 365 }, (_, i) => i < 3 ? 20 : 0),
 };
 

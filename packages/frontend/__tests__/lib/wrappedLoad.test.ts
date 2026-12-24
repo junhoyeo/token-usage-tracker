@@ -1,10 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import { loadWrapped } from "@/lib/wrapped/load";
+import { peakDay } from "@/lib/wrapped/stats";
 
 const generation = vi.hoisted(() => vi.fn(async () => "23"));
 vi.mock("@/lib/explore/revision", () => ({ getExploreCacheGeneration: generation }));
 const loadProfile = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/publicProfileData", () => ({ loadPublicProfileForPage: loadProfile }));
+
+describe("peakDay", () => {
+  it("selects the first tied peak and leaves a zero-token calendar undated", () => {
+    expect(peakDay([0, 9, 0, 9])).toEqual({ index: 1, tokens: 9, label: "Jan 2" });
+    expect(peakDay([0, 0])).toBeNull();
+  });
+});
 
 describe("loadWrapped", () => {
   it("uses the annual public totals, filtered clients and rank, with a complete UTC calendar", async () => {
@@ -43,6 +51,7 @@ describe("loadWrapped", () => {
         activeDays: 4,
         longestStreak: 2,
         biggestDay: 30,
+        peakDate: "Mar 1",
         visibleTools: ["Codex CLI"],
         counts,
       },

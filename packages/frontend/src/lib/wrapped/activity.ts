@@ -1,7 +1,7 @@
 import type { SKRSContext2D } from "@napi-rs/canvas";
 import type { Tier } from "./rarity";
 import { tierPalette } from "./tierPalette";
-import { WRAPPED_RANGE } from "./stats";
+import { peakDay, WRAPPED_RANGE } from "./stats";
 
 // Rank positive days against each other so a single huge day can't wash
 // out the year. Equal counts get the same level. Zero stays unlit.
@@ -25,7 +25,7 @@ export function drawActivity(
   const rowHeight = height / 7;
   const palette = tierPalette(tier);
   const ramp = dark ? ["#d7e0ff27", ...palette.dark] : ["#2037642b", ...palette.light];
-  const peak = counts.indexOf(Math.max(...counts));
+  const peak = peakDay(counts);
   const levels = activityLevels(counts);
   levels.forEach((level, i) => {
     const px = x + (Math.floor((i + offset) / 7) + 0.5) * week;
@@ -37,7 +37,7 @@ export function drawActivity(
     g.beginPath();
     if (level === 0) {
       g.arc(px, py, week * 0.21, 0, Math.PI * 2);
-    } else if (i === peak) {
+    } else if (i === peak?.index) {
       for (let j = 0; j < 8; j++) {
         const angle = j * Math.PI / 4;
         const r = j % 2 ? 0.26 : 0.54;
@@ -46,7 +46,7 @@ export function drawActivity(
     } else {
       g.roundRect(px - w / 2, py - h / 2, w, h, w * 0.25);
     }
-    g.fillStyle = i === peak && level ? (dark ? "#ffffff" : "#131735") : ramp[level];
+    g.fillStyle = i === peak?.index ? (dark ? "#ffffff" : "#131735") : ramp[level];
     g.fill();
   });
 
@@ -57,11 +57,9 @@ export function drawActivity(
     const col = Math.floor((first + offset) / 7);
     g.fillText(name, x + col * week, axisY);
   }
-  if (counts[peak] > 0) {
-    const date = new Date(start.getTime() + peak * 86400000);
-    const day = date.toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
+  if (peak) {
     g.textAlign = "right";
     g.fillStyle = dark ? "#fff" : "#131735";
-    g.fillText(`PEAK ${day.toUpperCase()}`, x + width, axisY, 9 * week);
+    g.fillText(`PEAK ${peak.label.toUpperCase()}`, x + width, axisY, 9 * week);
   }
 }

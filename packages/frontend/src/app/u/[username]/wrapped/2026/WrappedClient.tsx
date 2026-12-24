@@ -80,7 +80,9 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
     ["Estimated cost", stats.cost.toLocaleString("en-US", { style: "currency", currency: "USD" })],
     ["Active days", stats.activeDays],
     ["Longest streak", `${stats.longestStreak} ${stats.longestStreak === 1 ? "day" : "days"}`],
-    ["Biggest day", `${stats.biggestDay.toLocaleString("en-US")} tokens`],
+    ["Peak day", stats.peakDate
+      ? `${stats.biggestDay.toLocaleString("en-US")} ${stats.biggestDay === 1 ? "token" : "tokens"} on ${stats.peakDate}`
+      : "No token activity"],
     ["Coding tools on public profile", stats.visibleTools.length
       ? stats.visibleTools.join(", ")
       : "None shown"],

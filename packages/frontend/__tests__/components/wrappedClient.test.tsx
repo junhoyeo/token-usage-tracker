@@ -13,7 +13,7 @@ vi.mock("react-toastify", () => ({ toast: { success: vi.fn(), error: vi.fn() } }
 const shareUrl = "https://tokscale.ai/u/ada/wrapped/2026";
 const stats = {
   username: "ada", tokens: 12345, cost: 42.5, activeDays: 2, longestStreak: 1,
-  biggestDay: 12000, visibleTools: ["Claude Code", "Codex CLI"],
+  biggestDay: 12000, peakDate: "Dec 6", visibleTools: ["Claude Code", "Codex CLI"],
 };
 
 function showCard({ small = false, rank = null, rankedUsers = null }: {
@@ -93,6 +93,13 @@ describe("Wrapped 2026", () => {
     expect(screen.getByRole("img").getAttribute("alt")).toContain("The Speedrunner");
     fireEvent.click(screen.getByText("Copy link"));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(url));
+  });
+
+  it("includes the peak date and exact token count in both alt text and stats", () => {
+    showCard();
+    expect(screen.getByRole("img").getAttribute("alt")).toContain("Peak day: 12,000 tokens on Dec 6");
+    fireEvent.click(screen.getByText("2026 stats"));
+    expect(screen.getByText("12,000 tokens on Dec 6")).toBeTruthy();
   });
 
   it("identifies the public coding tools behind the count", () => {
