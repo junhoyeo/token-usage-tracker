@@ -4,6 +4,7 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use tokscale_core::GroupBy;
 
+use super::click_areas;
 use super::hourly_profile;
 use super::widgets::{
     display_width, format_cost, format_cost_per_million, format_tokens, period_source_header,
@@ -300,24 +301,25 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let sort_column = |i: usize| match (i, is_narrow, is_very_narrow) {
+        (0, _, _) => Some(SortField::Date),
+        (9, false, false) if has_turn_data => Some(SortField::Tokens),
+        (8, false, false) if !has_turn_data => Some(SortField::Tokens),
+        (4, true, false) if has_turn_data => Some(SortField::Tokens),
+        (3, true, false) if !has_turn_data => Some(SortField::Tokens),
+        (10, false, false) if has_turn_data => Some(SortField::Cost),
+        (9, false, false) if !has_turn_data => Some(SortField::Cost),
+        (5, true, false) if has_turn_data => Some(SortField::Cost),
+        (4, true, false) if !has_turn_data => Some(SortField::Cost),
+        (1, _, true) => Some(SortField::Cost),
+        _ => None,
+    };
     let header = Row::new(
         header_cells
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let indicator = match (i, is_narrow, is_very_narrow) {
-                    (0, _, _) => sort_indicator(SortField::Date),
-                    (9, false, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (8, false, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (4, true, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (3, true, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (10, false, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (9, false, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (5, true, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (4, true, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (1, _, true) => sort_indicator(SortField::Cost),
-                    _ => "",
-                };
+                let indicator = sort_column(i).map_or("", sort_indicator);
                 Cell::from(format!("{}{}", h, indicator))
             })
             .collect::<Vec<_>>(),
@@ -525,11 +527,13 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         app.add_click_area(rect, ClickAction::HourlyRow(row));
     }
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, inner);
+    app.click_areas
+        .extend(click_areas::sort_headers(inner, &widths, sort_column));
 
     if start > 0 || data_idx < hourly_len {
         let scrollbar = app.glyphs.scrollbar();
@@ -537,14 +541,13 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         let mut scrollbar_state =
             viewport_scrollbar_state(hourly_len, scroll_offset, data_rows_shown);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 

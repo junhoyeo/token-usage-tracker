@@ -252,7 +252,7 @@ fn should_auto_open_browser() -> bool {
     true
 }
 
-fn open_browser(url: &str) -> bool {
+pub(crate) fn open_browser(url: &str) -> bool {
     if !should_auto_open_browser() {
         return false;
     }

@@ -1,3 +1,4 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
@@ -278,7 +279,68 @@ fn current_count_label_with_project_count(
     }
 }
 
-fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
+/// The key a help label names, e.g. `esc` or `R`. Anything else in the row
+/// (separators, navigation arrows) is not a shortcut.
+fn shortcut_key(name: &str) -> Option<KeyEvent> {
+    let mut chars = name.chars();
+    let code = match (name, chars.next(), chars.next()) {
+        ("enter" | "↵", _, _) => KeyCode::Enter,
+        ("esc", _, _) => KeyCode::Esc,
+        (_, Some(c), None) if "/%Rbcdegijkpqrstvw".contains(c) => KeyCode::Char(c),
+        _ => return None,
+    };
+    let modifiers = if name == "R" {
+        KeyModifiers::SHIFT
+    } else {
+        KeyModifiers::NONE
+    };
+    Some(KeyEvent::new(code, modifiers))
+}
+
+/// Clickable parts of a help label as `(offset, width, key)`, most specific
+/// first. `[s:sources]` is one button; `v/↵` is one per key.
+fn shortcuts(label: &str) -> Vec<(u16, u16, KeyEvent)> {
+    let width = |text: &str| unicode_width::UnicodeWidthStr::width(text) as u16;
+    let (bracket, body) = match label.strip_prefix('[') {
+        Some(rest) => (1, rest.trim_end_matches(']')),
+        None => (0, label),
+    };
+    let names = body.split_once(':').map_or(body, |(names, _)| names);
+    let names: Vec<&str> = if names == "/" {
+        vec![names]
+    } else {
+        names.split('/').collect()
+    };
+
+    let mut offset = bracket;
+    let mut parts = Vec::new();
+    for name in &names {
+        let Some(key) = shortcut_key(name) else {
+            return Vec::new();
+        };
+        parts.push((offset, width(name), key));
+        offset += width(name) + 1;
+    }
+    // The rest of the label presses its first key, except on the sort label,
+    // whose three keys are three different sorts.
+    if names != ["d", "t", "c"] {
+        parts.push((0, width(label), parts[0].2));
+    }
+    parts
+}
+
+fn register_help_click_areas(app: &mut App, spans: &[Span], area: Rect) {
+    let mut x = area.x;
+    for span in spans {
+        for (offset, width, key) in shortcuts(&span.content) {
+            let rect = Rect::new(x + offset, area.y, width, 1).intersection(area);
+            app.add_click_area(rect, ClickAction::Key(key));
+        }
+        x = x.saturating_add(span.width() as u16);
+    }
+}
+
+fn render_help_row(frame: &mut Frame, app: &mut App, area: Rect) {
     let is_very_narrow = app.is_very_narrow();
     let hint_style = app.theme.hint_key_style();
     let count_style = app.theme.count_style();
@@ -617,10 +679,9 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(app.theme.muted),
         ));
         spans.push(Span::styled(tr(lang, MessageKey::HelpRefresh), hint_style));
-        spans.push(Span::styled(
-            format!("{}e{}", separator, separator),
-            Style::default().fg(app.theme.muted),
-        ));
+        for part in [separator, "e", separator] {
+            spans.push(Span::styled(part, Style::default().fg(app.theme.muted)));
+        }
         spans.push(Span::styled(
             tr(lang, MessageKey::HelpQuit),
             Style::default().fg(app.theme.muted),
@@ -644,6 +705,7 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
 
+    register_help_click_areas(app, &spans, area);
     let line = Line::from(spans);
     let paragraph = Paragraph::new(line);
     frame.render_widget(paragraph, area);
@@ -832,6 +894,82 @@ mod tests {
             x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
         }
         text.trim_end().to_string()
+    }
+
+    #[test]
+    fn every_shortcut_label_names_a_key_in_every_language() {
+        use MessageKey::*;
+        let labels = [
+            (HelpBack, vec!["esc"]),
+            (HelpDetails, vec!["enter"]),
+            (HelpToday, vec!["j"]),
+            (HelpProfile, vec!["v"]),
+            (HelpSources, vec!["s"]),
+            (HelpLanguage, vec!["k"]),
+            (HelpRefresh, vec!["r"]),
+            (HelpQuit, vec!["q"]),
+            (HelpRollupOn, vec!["b"]),
+            (HelpRollupOff, vec!["b"]),
+            (HelpSessionDetails, vec!["enter", "i"]),
+            (HelpSearch, vec!["/"]),
+            (HelpSort, vec!["d", "t", "c"]),
+        ];
+        for lang in TuiLanguage::ALL {
+            for (label, names) in &labels {
+                let text = tr(lang, *label);
+                let mut expected: Vec<_> = names
+                    .iter()
+                    .map(|name| shortcut_key(name).unwrap())
+                    .collect();
+                if *label != HelpSort {
+                    expected.push(expected[0]);
+                }
+                let keys: Vec<_> = shortcuts(text).into_iter().map(|part| part.2).collect();
+                assert_eq!(keys, expected, "{lang:?} {text}");
+            }
+        }
+        for text in ["↑↓", "◂▸", "·", " • ", "∙", " ", ""] {
+            assert!(shortcuts(text).is_empty(), "{text:?} is not a shortcut");
+        }
+    }
+
+    #[test]
+    fn help_row_clicks_land_on_the_key_they_press() {
+        for tab in Tab::all() {
+            for width in [50, 100, 126, 220] {
+                let mut app = make_app_on(*tab);
+                app.terminal_width = width;
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 5)).unwrap();
+                terminal
+                    .draw(|frame| render(frame, &mut app, frame.area()))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let mut keys = Vec::new();
+                for area in &app.click_areas {
+                    let ClickAction::Key(key) = &area.action else {
+                        continue;
+                    };
+                    let text: String = (area.rect.left()..area.rect.right())
+                        .map(|x| buffer[(x, area.rect.y)].symbol())
+                        .collect();
+                    let pressed = match key.code {
+                        KeyCode::Char(c) => text.contains(c),
+                        KeyCode::Enter => text.contains("enter") || text.contains('↵'),
+                        KeyCode::Esc => text.contains("esc"),
+                        _ => false,
+                    };
+                    assert!(pressed, "{tab:?} width={width}: {key:?} under {text:?}");
+                    keys.push(key.code);
+                }
+                for c in "dtcskgprq".chars() {
+                    assert!(
+                        keys.contains(&KeyCode::Char(c)),
+                        "{tab:?} width={width}: {c} is not clickable"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

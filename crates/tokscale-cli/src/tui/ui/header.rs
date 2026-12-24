@@ -6,6 +6,7 @@ use crate::tui::app::{App, ClickAction, Tab};
 const TAB_PADDING_LEFT_WIDTH: u16 = 1;
 const TAB_PADDING_RIGHT_WIDTH: u16 = 1;
 const TAB_DIVIDER_WIDTH: u16 = 3;
+const GITHUB_LABEL: &str = "GitHub";
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let is_very_narrow = app.is_very_narrow();
@@ -56,7 +57,8 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         block = block.title_top(
             Line::from(vec![
                 Span::styled(app.glyphs.tab_divider, app.theme.subtle_text_style()),
-                Span::styled("GitHub ", app.theme.subtle_text_style()),
+                Span::styled(GITHUB_LABEL, app.theme.subtle_text_style()),
+                Span::raw(" "),
             ])
             .right_aligned(),
         );
@@ -78,6 +80,15 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(tabs, area);
 
     register_tab_click_areas(app, area);
+
+    if !is_narrow {
+        // The title ends one cell short of the corner, after a trailing space.
+        let width = GITHUB_LABEL.len() as u16;
+        app.add_click_area(
+            Rect::new(area.right().saturating_sub(width + 2), area.y, width, 1),
+            ClickAction::OpenRepository,
+        );
+    }
 }
 
 fn register_tab_click_areas(app: &mut App, area: Rect) {

@@ -2,11 +2,12 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::bar_chart::{render_stacked_bar_chart, ModelSegment, StackedBarData};
+use super::click_areas;
 use super::widgets::{
     display_width, fit_workspace_label_to_width_with_marker, format_tokens,
     truncate_ellipsis_to_width_with_marker, truncate_to_width, viewport_scrollbar_state,
 };
-use crate::tui::app::{App, ChartGranularity};
+use crate::tui::app::{App, ChartGranularity, ClickAction};
 use crate::tui::i18n::{tr, MessageKey};
 use tokscale_core::GroupBy;
 
@@ -344,6 +345,12 @@ fn render_top_models(frame: &mut Frame, app: &mut App, area: Rect, items_per_pag
         return;
     }
 
+    let has_scrollbar = models_len > items_per_page;
+    if has_scrollbar {
+        // Drawn over the rows' last column, so it takes the click there.
+        app.click_areas.extend(click_areas::scrollbar(inner));
+    }
+
     let mut y = inner.y;
     for (i, model) in models_data[start..end].iter().enumerate() {
         if y + 1 >= inner.y + inner.height {
@@ -400,6 +407,8 @@ fn render_top_models(frame: &mut Frame, app: &mut App, area: Rect, items_per_pag
         } else {
             0.0
         };
+
+        app.add_click_area(Rect::new(inner.x, y, inner.width, 2), ClickAction::Row(idx));
 
         let line1_area = Rect::new(inner.x, y, inner.width, 1);
         frame.render_widget(Paragraph::new("").style(row_style), line1_area);
@@ -479,7 +488,7 @@ fn render_top_models(frame: &mut Frame, app: &mut App, area: Rect, items_per_pag
         y += 1;
     }
 
-    if models_len > items_per_page {
+    if has_scrollbar {
         let scrollbar = app.glyphs.scrollbar();
 
         let mut scrollbar_state =
