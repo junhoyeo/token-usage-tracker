@@ -21,18 +21,30 @@ function request(query = "") {
 }
 
 describe("Wrapped characters", () => {
-  it("prioritizes sustained and multi-agent use over a single big day", () => {
-    const burst = { ...stats, biggestDay: stats.tokens / 2 };
-    const many = { ...burst, agentCount: 4 };
-    const regular = { ...many, longestStreak: 30 };
-    expect(getCharacter(stats).id).toBe("architect");
-    expect(getCharacter(burst).id).toBe("speedrunner");
-    expect(getCharacter(many).id).toBe("collector");
-    expect(getCharacter(regular).id).toBe("machine");
-    const heavy = { ...regular, tokens: 50_000_000_000 };
-    expect(tokenTier(heavy.tokens)).toBe("The Singularity");
-    expect(getCharacter(heavy).id).toBe("machine");
-    expect(getCharacter({ ...heavy, agentCount: 5 }).id).toBe("overlord");
+  it.each([
+    [1, "Legendary", "overlord"],
+    [27, "Legendary", "overlord"],
+    [28, "Epic", "machine"],
+    [137, "Rare", "architect"],
+    [408, "Uncommon", "collector"],
+    [951, "Common", "speedrunner"],
+  ] as const)("assigns rank %i to %s and its mascot", (rank, tier, id) => {
+    const profile = { ...stats, rank, rankedUsers: 2715 };
+    const character = getCharacter(profile);
+    expect(character.rarity?.name).toBe(tier);
+    expect(character.id).toBe(id);
+    expect(getCharacter({ ...profile, tokens: 80_000_000_000, agentCount: 12, longestStreak: 90 }).id).toBe(id);
+  });
+
+  it("does not imply Common when the user is unranked or the cohort is missing", () => {
+    expect(getCharacter(stats)).toMatchObject({ id: "slopie", rarity: null });
+    expect(getCharacter({ ...stats, rank: 1 })).toMatchObject({ id: "slopie", rarity: null });
+  });
+
+  it("only claims a weekend streak when the streak guarantees one", () => {
+    const epic = { ...stats, rank: 92, rankedUsers: 2715 };
+    expect(getCharacter({ ...epic, longestStreak: 1 }).line).toBe("Longest streak: 1 day.");
+    expect(getCharacter({ ...epic, longestStreak: 120 }).line).toContain("Weekends included");
   });
 });
 
@@ -55,12 +67,14 @@ describe("Wrapped rarity", () => {
     expect(standings[136]?.name).toBe("Rare");
   });
 
-  it("keeps the character independent of rank as the leaderboard grows", () => {
+  it("updates the mascot with the annual tier but keeps the same token milestone", () => {
     const profile = { ...stats, tokens: 80_000_000_000, agentCount: 6, rank: 92, rankedUsers };
-    expect(getCharacter(profile).name).toBe("The Overlord");
+    expect(getCharacter(profile).name).toBe("The Machine");
     expect(getRarity(profile)).toEqual({ name: "Epic", topPercent: 5, mythic: false });
     const larger = { ...profile, rankedUsers: 10_000 };
-    expect(getCharacter(larger)).toEqual(getCharacter(profile));
+    expect(getCharacter(larger).name).toBe("The Overlord");
+    expect(tokenTier(profile.tokens)).toBe("The Singularity");
+    expect(tokenTier(larger.tokens)).toBe(tokenTier(profile.tokens));
     expect(getRarity(larger)?.name).toBe("Legendary");
   });
 
@@ -74,10 +88,11 @@ describe("Wrapped rarity", () => {
 
 describe("Wrapped card route", () => {
   it.each([
-    ["", 1600, 900],
-    ["?format=story&theme=light", 1080, 1920],
-  ] as const)("renders a JPEG from bundled assets: %s", async (query, width, height) => {
-    load.mockResolvedValueOnce({ kind: "data", stats });
+    ["", 1600, 900, 1],
+    ["?format=story&theme=light", 1080, 1920, 92],
+    ["?theme=light", 1600, 900, null],
+  ] as const)("renders a JPEG from bundled assets: %s", async (query, width, height, rank) => {
+    load.mockResolvedValueOnce({ kind: "data", stats: { ...stats, rank, rankedUsers: 2715 } });
     const response = await request(query);
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Type")).toBe("image/jpeg");

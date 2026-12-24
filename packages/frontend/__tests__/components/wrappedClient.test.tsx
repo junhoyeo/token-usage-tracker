@@ -27,7 +27,6 @@ function showCard({ small = false, rank = null, rankedUsers = null }: {
   render(
     <WrappedClient
       stats={{ ...stats, rank, rankedUsers }}
-      character={{ name: "The Architect", line: "One day at a time." }}
       shareUrl={shareUrl}
     />,
   );
@@ -84,21 +83,22 @@ describe("Wrapped 2026", () => {
     showCard({ rank: 3, rankedUsers: 1000 });
     const alt = screen.getByRole("img").getAttribute("alt");
     expect(alt).toContain("@ada’s Wrapped 2026");
-    expect(alt).toContain("Character: The Architect");
+    expect(alt).toContain("Character: The Overlord");
     expect(alt).toContain("Rank: #3 of 1,000");
     expect(alt).toContain("Rarity: Legendary");
     expect(alt).toContain("Distinction: Mythic (top 3)");
     fireEvent.click(screen.getByText("2026 stats"));
-    expect(screen.getByText("The Architect")).toBeTruthy();
+    expect(screen.getByText("The Overlord")).toBeTruthy();
     expect(screen.getByText("#3 of 1,000")).toBeTruthy();
     expect(screen.getByText(/^Legendary/)).toBeTruthy();
     expect(screen.getByText("Mythic (top 3)")).toBeTruthy();
   });
 
-  it("shows the annual tier independently of the character", () => {
+  it("matches the Epic mascot on the card and in accessible stats", () => {
     showCard({ rank: 50, rankedUsers: 1000 });
     const alt = screen.getByRole("img").getAttribute("alt");
-    expect(alt).toContain("Character: The Architect");
+    expect(alt).toContain("Character: The Machine");
+    expect(screen.getByText("The Machine")).toBeTruthy();
     expect(alt).toContain("Rarity: Epic (top 5%)");
     expect(alt).not.toContain("Mythic");
     expect(screen.getByText("Epic (top 5%)")).toBeTruthy();
@@ -123,7 +123,7 @@ describe("Wrapped 2026", () => {
     expect(screen.getByText("$42.50")).toBeTruthy();
     expect(screen.getByText("Unranked")).toBeTruthy();
     expect(screen.queryByText("Rarity")).toBeNull();
-    expect(screen.getByText("The Architect")).toBeTruthy();
+    expect(screen.getByText("Slopie")).toBeTruthy();
     fireEvent.click(screen.getByText("Try again"));
     expect(screen.getByRole("img")).toBeTruthy();
     fireEvent.click(screen.getByText("Copy link"));

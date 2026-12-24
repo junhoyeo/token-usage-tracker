@@ -5,7 +5,6 @@ import { Navigation } from "@/components/layout/Navigation";
 import { TOKSCALE_X_HANDLE } from "@/lib/community";
 import { getPublicOrigin } from "@/lib/seo/urls";
 import { cardSizes, wrappedPath } from "@/lib/wrapped/card";
-import { getCharacter } from "@/lib/wrapped/character";
 import { loadWrapped } from "@/lib/wrapped/load";
 import WrappedClient from "./WrappedClient";
 
@@ -57,7 +56,6 @@ export default async function WrappedPage({ params }: Props) {
   return (
     <WrappedClient
       stats={{ username, tokens, cost, rank, rankedUsers, activeDays, longestStreak, biggestDay, agentCount }}
-      character={getCharacter(result.stats)}
       shareUrl={wrappedUrl(username)}
     />
   );

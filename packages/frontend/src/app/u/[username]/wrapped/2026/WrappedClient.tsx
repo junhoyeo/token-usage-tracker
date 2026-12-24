@@ -6,12 +6,11 @@ import { toast } from "react-toastify";
 import styled from "styled-components";
 import { Navigation } from "@/components/layout/Navigation";
 import { cardSizes, wrappedPath, type CardFormat, type CardTheme } from "@/lib/wrapped/card";
-import { getRarity } from "@/lib/wrapped/rarity";
+import { getCharacter } from "@/lib/wrapped/character";
 import type { WrappedStats } from "@/lib/wrapped/stats";
 
 interface WrappedProps {
   stats: Omit<WrappedStats, "counts">;
-  character: { name: string; line: string };
   shareUrl: string;
 }
 
@@ -23,7 +22,7 @@ function subscribe(listener: () => void) {
   return () => query.removeEventListener("change", listener);
 }
 
-export default function WrappedClient({ stats, character, shareUrl }: WrappedProps) {
+export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
   const small = useSyncExternalStore(subscribe, () => window.matchMedia(mobile).matches, () => false);
   const [choice, setChoice] = useState<CardFormat>();
   const [theme, setTheme] = useState<CardTheme>("dark");
@@ -45,7 +44,8 @@ export default function WrappedClient({ stats, character, shareUrl }: WrappedPro
     }
   }
 
-  const rarity = getRarity(stats);
+  const character = getCharacter(stats);
+  const { rarity } = character;
   const rank = stats.rank === null ? "Unranked" : `#${stats.rank.toLocaleString("en-US")}`;
   const standing = rarity && stats.rankedUsers !== null
     ? `${rank} of ${stats.rankedUsers.toLocaleString("en-US")}`

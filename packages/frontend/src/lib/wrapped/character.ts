@@ -1,10 +1,9 @@
+import { getRarity } from "./rarity";
 import type { WrappedStats } from "./stats";
 
-// Slopie's original token tiers. Characters instead use public activity, never prompts.
-const SINGULARITY = 50_000_000_000;
-
+// Token milestones are independent of the annual leaderboard.
 export function tokenTier(tokens: number) {
-  if (tokens >= SINGULARITY) return "The Singularity";
+  if (tokens >= 50_000_000_000) return "The Singularity";
   if (tokens >= 20_000_000_000) return "Final Boss";
   if (tokens >= 10_000_000_000) return "Token Tycoon";
   if (tokens >= 1_000_000_000) return "Token Billionaire";
@@ -21,33 +20,41 @@ export function compactTokens(tokens: number) {
   return compact.format(tokens);
 }
 
-export function getCharacter({ tokens, longestStreak, agentCount, biggestDay, activeDays }: WrappedStats) {
-  if (tokens >= SINGULARITY && agentCount >= 5) {
-    return {
-      id: "overlord", name: "The Overlord",
-      line: `${agentCount} agents at your command. ${compactTokens(tokens)} tokens.`,
-    };
+export function getCharacter(stats: Omit<WrappedStats, "counts">) {
+  const rarity = getRarity(stats);
+  const { tokens, longestStreak, agentCount, biggestDay, activeDays } = stats;
+  const days = activeDays === 1 ? "day" : "days";
+  const summary = `${compactTokens(tokens)} ${tokens === 1 ? "token" : "tokens"} across ${activeDays} active ${days}.`;
+
+  // A hidden rank or a cached profile without a cohort must not imply a tier.
+  if (!rarity) return { id: "slopie", name: "Slopie", line: summary, rarity };
+
+  switch (rarity.name) {
+    case "Legendary":
+      return { id: "overlord", name: "The Overlord", line: summary, rarity };
+    case "Epic":
+      return {
+        id: "machine", name: "The Machine", rarity,
+        line: longestStreak >= 7
+          ? `${longestStreak} days in a row. Weekends included.`
+          : `Longest streak: ${longestStreak} ${longestStreak === 1 ? "day" : "days"}.`,
+      };
+    case "Rare":
+      return {
+        id: "architect", name: "The Architect", rarity,
+        line: `You built on ${activeDays} ${days} this year.`,
+      };
+    case "Uncommon":
+      return {
+        id: "collector", name: "The Collector", rarity,
+        line: agentCount > 0
+          ? `${agentCount} coding ${agentCount === 1 ? "agent" : "agents"} in your lineup.`
+          : summary,
+      };
+    case "Common":
+      return {
+        id: "speedrunner", name: "The Speedrunner", rarity,
+        line: `${compactTokens(biggestDay)} ${biggestDay === 1 ? "token" : "tokens"} in a single day.`,
+      };
   }
-  if (longestStreak >= 30) {
-    return {
-      id: "machine", name: "The Machine",
-      line: `${longestStreak} days in a row. Weekends included.`,
-    };
-  }
-  if (agentCount >= 4) {
-    return {
-      id: "collector", name: "The Collector",
-      line: `${agentCount} coding agents. Who needs a favorite?`,
-    };
-  }
-  if (tokens > 0 && biggestDay >= tokens / 2) {
-    return {
-      id: "speedrunner", name: "The Speedrunner",
-      line: `${compactTokens(biggestDay)} ${biggestDay === 1 ? "token" : "tokens"} in a single day.`,
-    };
-  }
-  return {
-    id: "architect", name: "The Architect",
-    line: `You built on ${activeDays} ${activeDays === 1 ? "day" : "days"} this year.`,
-  };
 }

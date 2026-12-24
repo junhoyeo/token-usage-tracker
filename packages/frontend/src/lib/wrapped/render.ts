@@ -1,11 +1,10 @@
 // Adapted from Slopie's Wrapped share card (MIT). See assets/NOTICES.txt.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createCanvas, GlobalFonts, loadImage, type Image } from "@napi-rs/canvas";
+import { createCanvas, GlobalFonts, loadImage, type Image, type SKRSContext2D } from "@napi-rs/canvas";
 import { getPublicOrigin } from "@/lib/seo/urls";
 import { cardSizes, type CardFormat, type CardTheme } from "./card";
 import { compactTokens, getCharacter, tokenTier } from "./character";
-import { getRarity } from "./rarity";
 import { WRAPPED_RANGE, type WrappedStats } from "./stats";
 
 const fonts = {
@@ -52,6 +51,48 @@ const palettes = {
   },
 };
 
+// Mirror one laurel branch around the crowned mascot for the top three ranks.
+function drawLaurels(g: SKRSContext2D, x: number, y: number, size: number) {
+  g.save();
+  g.translate(x, y);
+  g.scale(size / 480, size / 480);
+  const gold = g.createLinearGradient(0, -210, 0, 220);
+  gold.addColorStop(0, "#ffc05e");
+  gold.addColorStop(0.34, "#fff4c7");
+  gold.addColorStop(0.74, "#f5a847");
+  gold.addColorStop(1, "#ffdc85");
+  g.strokeStyle = g.fillStyle = gold;
+  g.lineWidth = 4.8;
+  g.lineCap = "round";
+  const radius = 242;
+  for (const side of [-1, 1]) {
+    g.save();
+    g.scale(side, 1);
+    g.beginPath();
+    g.arc(0, -26, radius, -0.59, 1.11);
+    g.stroke();
+    for (let i = 0; i < 12; i++) {
+      const angle = -0.59 + i * 0.143;
+      g.save();
+      g.translate(radius * Math.cos(angle), -26 + radius * Math.sin(angle));
+      g.rotate(angle);
+      for (const leaf of [-1, 1]) {
+        g.save();
+        g.rotate(leaf * 0.67);
+        g.beginPath();
+        g.moveTo(0, 0);
+        g.bezierCurveTo(-15, -11, -5, -32, 1, -44);
+        g.bezierCurveTo(12, -29, 13, -12, 0, 0);
+        g.fill();
+        g.restore();
+      }
+      g.restore();
+    }
+    g.restore();
+  }
+  g.restore();
+}
+
 export async function renderCard(stats: WrappedStats, format: CardFormat, theme: CardTheme) {
   const character = getCharacter(stats);
   fontsReady ??= Promise.all(Object.entries(fonts).map(async ([family, file]) => {
@@ -63,7 +104,7 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
   const wide = format === "wide";
   const dark = theme === "dark";
   const colors = palettes[theme];
-  const rarity = getRarity(stats);
+  const { rarity } = character;
   const accent = rarity ? accents[rarity.name][theme] : colors.label;
   const mythic = rarity?.mythic;
   const { width, height } = cardSizes[format];
@@ -166,6 +207,7 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
   const emblemSize = character.id === "overlord" ? size : size * 1.18;
   g.drawImage(hero, cx - yearWidth / 2, wide ? 65 : 90, yearWidth, yearWidth * hero.height / hero.width);
   glow(cx, cy, size * 0.78, `${accent}${dark ? "56" : "2a"}`);
+  if (mythic) drawLaurels(g, cx, cy, size);
   g.drawImage(emblem, cx - emblemSize / 2, cy - emblemSize / 2, emblemSize, emblemSize);
   for (const [x, y, r] of [[-0.59, -0.65, 7], [0.55, -0.53, 9], [-0.53, -0.18, 13], [0.53, 0.08, 6], [-0.60, 0.25, 6], [0.57, 0.37, 12]]) {
     if (wide || y > -0.5) sparkle(cx + x * size, cy + y * size, r, `${accent}aa`);
