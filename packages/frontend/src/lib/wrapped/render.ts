@@ -220,7 +220,7 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
   g.fill(flourishes);
   g.stroke(flourishes);
   g.restore();
-  const byline = "Designed by";
+  const byline = "Design by";
   font("Geist", wide ? 19 : 24);
   const bylineWidth = g.measureText(byline).width + 2;
   const bylineEnd = signatureX - (wide ? 9 : 12);

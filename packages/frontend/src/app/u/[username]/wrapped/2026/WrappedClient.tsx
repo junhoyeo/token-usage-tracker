@@ -153,8 +153,8 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
               ))}
             </dl>
           </details>
-          <a href="https://github.com/HulkInTherapy/slopie" aria-label="Designed by Slopie">
-            Designed by
+          <a href="https://github.com/HulkInTherapy/slopie" aria-label="Design by Slopie">
+            Design by
             <svg viewBox={`0 0 ${signature.width} ${signature.height}`} aria-hidden="true">
               <g transform="translate(0 11) rotate(-3)" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
                 <path d={signature.strokes} fill="none" strokeWidth={signature.strokeWidth} />

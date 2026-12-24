@@ -163,7 +163,7 @@ describe("Wrapped 2026", () => {
     expect(screen.getByText("Unranked")).toBeTruthy();
     expect(screen.queryByText("Rarity")).toBeNull();
     expect(screen.getByText("Slopie", { selector: "dd" })).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Designed by Slopie" }).getAttribute("href"))
+    expect(screen.getByRole("link", { name: "Design by Slopie" }).getAttribute("href"))
       .toBe("https://github.com/HulkInTherapy/slopie");
     fireEvent.click(screen.getByText("Try again"));
     expect(screen.getByRole("img")).toBeTruthy();
