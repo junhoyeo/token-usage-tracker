@@ -5,6 +5,7 @@ export interface WrappedStats {
   tokens: number;
   cost: number;
   rank: number | null;
+  rankedUsers: number | null;
   activeDays: number;
   longestStreak: number;
   biggestDay: number;
@@ -38,6 +39,7 @@ export function getWrappedStats(profile: PublicProfile): WrappedStats {
     tokens: stats.totalTokens,
     cost: stats.totalCost,
     rank: user.rank,
+    rankedUsers: user.rank === null ? null : user.rankedUsers ?? null,
     activeDays: stats.activeDays,
     longestStreak,
     biggestDay: Math.max(...counts),

@@ -9,7 +9,7 @@ describe("loadWrapped", () => {
     loadProfile.mockResolvedValueOnce({
       kind: "data",
       data: {
-        user: { username: "Ada", rank: 17 },
+        user: { username: "Ada", rank: 17, rankedUsers: 850 },
         stats: { totalTokens: 60, totalCost: 1.2345, activeDays: 4 },
         clients: ["codex"],
         hiddenUsage: { tokens: 50, cost: 1 },
@@ -37,6 +37,7 @@ describe("loadWrapped", () => {
         tokens: 60,
         cost: 1.2345,
         rank: 17,
+        rankedUsers: 850,
         activeDays: 4,
         longestStreak: 2,
         biggestDay: 30,
@@ -59,7 +60,23 @@ describe("loadWrapped", () => {
     });
     await expect(loadWrapped("Ada")).resolves.toMatchObject({
       kind: "data",
-      stats: { rank: null, agentCount: 0, tokens: 50, cost: 1 },
+      stats: { rank: null, rankedUsers: null, agentCount: 0, tokens: 50, cost: 1 },
+    });
+  });
+
+  it("preserves a cached annual rank without inventing a population", async () => {
+    loadProfile.mockResolvedValueOnce({
+      kind: "data",
+      data: {
+        user: { username: "Ada", rank: 7 },
+        stats: { totalTokens: 50, totalCost: 1, activeDays: 1 },
+        clients: ["codex"],
+        contributions: [{ date: "2026-05-01", totals: { tokens: 50, cost: 1 } }],
+      },
+    });
+    await expect(loadWrapped("Ada")).resolves.toMatchObject({
+      kind: "data",
+      stats: { rank: 7, rankedUsers: null },
     });
   });
 
