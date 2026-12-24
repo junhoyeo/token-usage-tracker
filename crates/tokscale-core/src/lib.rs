@@ -4251,47 +4251,29 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }),
         );
     }
-    let mut copilot_source_reads = SourceReadSummary::default();
     // The native parsers below report partial reads. Other Copilot lanes do
     // not yet do so; a mixed scan can submit growth but cannot prove a recount.
     let mut copilot_proof = (scan_result.get(ClientId::Copilot).is_empty()
         && scan_result.copilot_desktop_db.is_none()
         && scan_result.copilot_vscode_sessions.is_empty())
     .then(CopilotRecountBuilder::default);
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        let (state_rows, read_ok) =
-            sessions::copilot_session_state::parse_copilot_session_state_with_coverage(file_path);
-        copilot_source_reads.discovered += 1;
-        copilot_source_reads.unreadable += usize::from(!read_ok);
-        for usage in state_rows {
-            let message = &usage.message;
-            if copilot_desktop_sessions.contains(&message.session_id) {
-                continue;
-            }
-            // OTel may already cover this call, but its file copy is still
-            // needed to recognize the same call in the session store.
-            copilot_cli_turn_timestamps
-                .entry(message.session_id.clone())
-                .or_default()
-                .push(message.timestamp);
-            if copilot_otel_coverage.overlaps(&usage) {
-                continue;
-            }
-            let sessions::copilot_session_state::CopilotUsage {
-                mut message,
-                duplicated_output,
-            } = usage;
-            machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
-            apply_pricing_if_available(&mut message, pricing);
-            if let Some(proof) = &mut copilot_proof {
-                proof.record(&message, duplicated_output, &flush_context);
-            }
-            all_messages.push(message);
-        }
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
+    let (copilot_cli_turn_index, mut copilot_source_reads) = copilot_otel_coverage
+        .visit_session_state(
+            &scan_result.copilot_session_state_files,
+            &copilot_desktop_sessions,
+            |file_path, usage| {
+                let sessions::copilot_session_state::CopilotUsage {
+                    mut message,
+                    duplicated_output,
+                } = usage;
+                machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
+                apply_pricing_if_available(&mut message, pricing);
+                if let Some(proof) = &mut copilot_proof {
+                    proof.record(&message, duplicated_output, &flush_context);
+                }
+                all_messages.push(message);
+            },
+        );
     if let Some(db_path) = &scan_result.copilot_session_store_db {
         let (store_rows, read_ok) =
             sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
@@ -8985,26 +8967,11 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
             copilot_unified_msgs.push(message);
         }
     }
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        let (state_rows, _) =
-            sessions::copilot_session_state::parse_copilot_session_state_with_coverage(file_path);
-        for usage in state_rows {
-            let message = &usage.message;
-            if copilot_desktop_sessions.contains(&message.session_id) {
-                continue;
-            }
-            copilot_cli_turn_timestamps
-                .entry(message.session_id.clone())
-                .or_default()
-                .push(message.timestamp);
-            if !copilot_otel_coverage.overlaps(&usage) {
-                copilot_unified_msgs.push(usage.message);
-            }
-        }
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
+    let (copilot_cli_turn_index, _) = copilot_otel_coverage.visit_session_state(
+        &scan_result.copilot_session_state_files,
+        &copilot_desktop_sessions,
+        |_, usage| copilot_unified_msgs.push(usage.message),
+    );
     if let Some(db_path) = &scan_result.copilot_session_store_db {
         let (store_rows, _) =
             sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
@@ -12494,13 +12461,39 @@ mod tests {
                 }
             })
         };
+        let exact = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35,"serviceRequestId":"exact"}}}"#;
+        let parallel = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35}}}"#;
+        for (session, first, second) in [
+            ("exact-first", exact, parallel),
+            ("exact-last", parallel, exact),
+        ] {
+            std::fs::write(
+                copilot_dir.join(format!("session-state/{session}.jsonl")),
+                format!("{first}\n{second}\n"),
+            )
+            .unwrap();
+        }
+        // The summary covers only the middle turn. The earlier native request
+        // must survive even though a later chat shares this session.
+        let summary = serde_json::json!({
+            "type": "span", "name": "invoke_agent", "traceId": "trace-summary", "spanId": "agent",
+            "startTime": [1793534429, 0], "endTime": [1793534431, 0],
+            "attributes": {
+                "gen_ai.operation.name": "invoke_agent", "gen_ai.conversation.id": "aggregate",
+                "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": 12
+            }
+        });
+        let spans = [
+            span("mixed", "trace-a", 30, "overlap"),
+            span("store-only", "trace-b", 40, "store-overlap"),
+            span("exact-first", "trace-first", 35, "exact"),
+            span("exact-last", "trace-last", 35, "exact"),
+            summary,
+            span("aggregate", "trace-chat", 13, "chat"),
+        ];
         std::fs::write(
             otel_dir.join("partial.jsonl"),
-            format!(
-                "{}\n{}\n",
-                span("mixed", "trace-a", 30, "overlap"),
-                span("store-only", "trace-b", 40, "store-overlap")
-            ),
+            spans.map(|row| row.to_string()).join("\n"),
         )
         .unwrap();
 
@@ -12516,6 +12509,9 @@ mod tests {
              );
              INSERT INTO assistant_usage_events (session_id, model, input_tokens, created_at)
              VALUES ('mixed', 'gpt-4.1', 20, '2026-11-01T12:01:00.105Z'),
+                    ('aggregate', 'gpt-4.1', 11, '2026-11-01T12:00:00Z'),
+                    ('aggregate', 'gpt-4.1', 12, '2026-11-01T12:00:30Z'),
+                    ('aggregate', 'gpt-4.1', 13, '2026-11-01T12:01:00Z'),
                     ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
                     ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
                     ('store-only', 'gpt-4.1', 50, '2026-11-01T12:01:00.003Z'),
@@ -12525,6 +12521,13 @@ mod tests {
         drop(conn);
 
         let expected = vec![
+            ("aggregate".into(), "gpt-4.1".into(), 11),
+            ("aggregate".into(), "gpt-4.1".into(), 12),
+            ("aggregate".into(), "gpt-4.1".into(), 13),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
             ("mixed".into(), "gpt-4.1".into(), 30),
             ("mixed".into(), "gpt-4.1".into(), 30),
             ("mixed".into(), "gpt-4o".into(), 10),
@@ -12570,7 +12573,7 @@ mod tests {
             .collect();
         rows.sort_unstable();
         assert_eq!(rows, expected, "direct");
-        assert_eq!(direct.counts.get(ClientId::Copilot), 7);
+        assert_eq!(direct.counts.get(ClientId::Copilot), expected.len() as i32);
     }
 
     #[test]

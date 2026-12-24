@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const NANO_AIU_PER_USD: f64 = 1e11;
 const MAX_COPILOT_SESSION_STATE_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -31,13 +31,15 @@ pub(crate) struct OtelCoverage {
 #[derive(Default)]
 struct OtelSessionCoverage {
     has_requests: bool,
-    ids: HashSet<SharedStr>,
+    aggregate_spans: Vec<(i64, i64)>,
+    // True only when a native row claimed this ID, not merely when OTel supplied it.
+    ids: HashMap<SharedStr, bool>,
     completions: HashMap<SharedStr, Vec<OtelCompletion>>,
 }
 
 struct OtelCompletion {
     timestamp: i64,
-    has_id: bool,
+    id: Option<SharedStr>,
     input: i64,
     output: i64,
     matched: bool,
@@ -52,11 +54,25 @@ impl OtelCoverage {
                 .entry(message.session_id.clone())
                 .or_default();
             let Some(request) = &message.copilot_request else {
+                // A different trace in this session may still have per-request
+                // telemetry. Keep the aggregate's precedence inside its span;
+                // without bounds, retain the legacy session-wide fallback.
+                let span = match message.duration_ms {
+                    Some(ms) if ms > 0 => (
+                        message.timestamp.saturating_sub(MAX_TIMESTAMP_JITTER_MS),
+                        message
+                            .timestamp
+                            .saturating_add(ms)
+                            .saturating_add(MAX_TIMESTAMP_JITTER_MS),
+                    ),
+                    _ => (i64::MIN, i64::MAX),
+                };
+                session.aggregate_spans.push(span);
                 continue;
             };
             session.has_requests = true;
             if let Some(id) = &request.id {
-                session.ids.insert(id.clone());
+                session.ids.insert(id.clone(), false);
             }
             if let Some(timestamp) = request.completed_at {
                 session
@@ -65,7 +81,7 @@ impl OtelCoverage {
                     .or_default()
                     .push(OtelCompletion {
                         timestamp,
-                        has_id: request.id.is_some(),
+                        id: request.id.clone(),
                         input: message
                             .tokens
                             .input
@@ -76,6 +92,13 @@ impl OtelCoverage {
             }
         }
         for session in coverage.sessions.values_mut() {
+            // Prefix maxima keep containment checks logarithmic even for nested spans.
+            session.aggregate_spans.sort_unstable();
+            let mut latest_end = i64::MIN;
+            for (_, end) in &mut session.aggregate_spans {
+                latest_end = latest_end.max(*end);
+                *end = latest_end;
+            }
             for completions in session.completions.values_mut() {
                 completions.sort_unstable_by_key(|call| call.timestamp);
             }
@@ -85,6 +108,55 @@ impl OtelCoverage {
 
     pub(crate) fn contains_session(&self, session_id: &str) -> bool {
         self.sessions.contains_key(session_id)
+    }
+
+    pub(crate) fn visit_session_state(
+        &mut self,
+        files: &[PathBuf],
+        desktop_sessions: &HashSet<SharedStr>,
+        mut emit: impl FnMut(&Path, CopilotUsage),
+    ) -> (SessionStateTurnIndex, crate::SourceReadSummary) {
+        let mut reads = crate::SourceReadSummary::default();
+        let mut timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
+        let mut pending = Vec::new();
+        for path in files {
+            let (rows, read_ok) = parse_copilot_session_state_with_coverage(path);
+            reads.discovered += 1;
+            reads.unreadable += usize::from(!read_ok);
+            for usage in rows {
+                let message = &usage.message;
+                let session = &message.session_id;
+                if desktop_sessions.contains(session) {
+                    continue;
+                }
+                // Even a file copy covered by OTel must suppress its store copy.
+                timestamps
+                    .entry(session.clone())
+                    .or_default()
+                    .push(message.timestamp);
+                // Only ID-less calls can consume a later exact match. Defer them
+                // across files, not just within a single events.jsonl.
+                if message
+                    .copilot_request
+                    .as_ref()
+                    .is_some_and(|r| r.id.is_none())
+                    && self
+                        .sessions
+                        .get(session)
+                        .is_some_and(|s| !s.ids.is_empty())
+                {
+                    pending.push((path, usage));
+                } else if !self.overlaps(&usage) {
+                    emit(path, usage);
+                }
+            }
+        }
+        for (path, usage) in pending {
+            if !self.overlaps(&usage) {
+                emit(path, usage);
+            }
+        }
+        (SessionStateTurnIndex::new(timestamps), reads)
     }
 
     pub(crate) fn overlaps(&mut self, usage: &CopilotUsage) -> bool {
@@ -98,12 +170,20 @@ impl OtelCoverage {
         if !session.has_requests {
             return true;
         }
-        if request
-            .id
-            .as_ref()
-            .is_some_and(|id| session.ids.contains(id))
-        {
+        if let Some(reserved) = request.id.as_ref().and_then(|id| session.ids.get_mut(id)) {
+            *reserved = true;
             return true;
+        }
+        if !session.aggregate_spans.is_empty() {
+            let Some(timestamp) = request.completed_at else {
+                return true;
+            };
+            let n = session
+                .aggregate_spans
+                .partition_point(|&(start, _)| start <= timestamp);
+            if n > 0 && timestamp <= session.aggregate_spans[n - 1].1 {
+                return true;
+            }
         }
         let (Some(timestamp), Some(completions)) = (
             request.completed_at,
@@ -132,7 +212,9 @@ impl OtelCoverage {
             .take_while(|call| call.timestamp <= timestamp.saturating_add(MAX_TIMESTAMP_JITTER_MS))
             .filter(|call| {
                 !call.matched
-                    && (request.id.is_none() || !call.has_id)
+                    && call.id.as_ref().is_none_or(|id| {
+                        request.id.is_none() && session.ids.get(id) == Some(&false)
+                    })
                     && call.input == input
                     && call.output == output
             })
