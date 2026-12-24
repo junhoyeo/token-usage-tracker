@@ -57,6 +57,8 @@ const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(300);
 const SLOW_SCAN: Duration = Duration::from_secs(1);
 const REST_FACTOR: u32 = 4;
 const STALE_HEADER: &str = "tokscale-stale";
+/// Sent with `Age` when the report is older than `READY_LIMIT` and a check is running.
+const CHECKING_HEADER: &str = "tokscale-checking";
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 /// How often to look for a network this computer joined after starting.
 const ADDRESS_INTERVAL: Duration = Duration::from_secs(15);
@@ -117,6 +119,8 @@ struct Status {
     checked_at: String,
     /// The last check failed, so `revision` is older than `checked_at`.
     stale: bool,
+    /// Nothing asked for a while, and a check is running now. Another status follows.
+    checking: bool,
 }
 
 #[derive(Clone)]
@@ -128,6 +132,23 @@ struct Snapshot {
     sources: Option<String>,
     scanned: Instant,
     took: Duration,
+}
+
+impl Snapshot {
+    /// Time since the last check. `Instant` can stop while the computer sleeps, so the
+    /// wall clock counts too.
+    fn age(&self) -> Duration {
+        let wall = chrono::DateTime::parse_from_rfc3339(&self.status.checked_at)
+            .ok()
+            .and_then(|checked| {
+                chrono::Utc::now()
+                    .signed_duration_since(checked)
+                    .to_std()
+                    .ok()
+            })
+            .unwrap_or_default();
+        wall.max(self.checked.elapsed())
+    }
 }
 
 type Build = dyn Fn() -> Result<Report> + Send + Sync;
@@ -274,7 +295,7 @@ impl Server {
         let previous = self.latest.borrow().clone();
         if previous
             .as_ref()
-            .is_some_and(|snapshot| !self.due(snapshot))
+            .is_some_and(|snapshot| !self.due(snapshot) && snapshot.age() < READY_LIMIT)
         {
             return previous;
         }
@@ -293,6 +314,7 @@ impl Server {
             {
                 let mut unchanged = snapshot.clone();
                 unchanged.status.checked_at = checked_at;
+                unchanged.status.checking = false;
                 unchanged.checked = Instant::now();
                 self.latest.send_replace(Some(unchanged.clone()));
                 return Some(unchanged);
@@ -308,6 +330,7 @@ impl Server {
                     revision: report.revision,
                     checked_at,
                     stale: false,
+                    checking: false,
                 },
                 body: report.body.into(),
                 checked: Instant::now(),
@@ -319,6 +342,7 @@ impl Server {
                 eprintln!("  Usage scan failed; sharing the last result: {error}");
                 previous.status.checked_at = checked_at;
                 previous.status.stale = true;
+                previous.status.checking = false;
                 previous.checked = Instant::now();
                 previous.scanned = Instant::now();
                 previous.took = took;
@@ -333,14 +357,21 @@ impl Server {
         Some(snapshot)
     }
 
-    /// The snapshot to answer a device with. A recent one is returned at once and,
-    /// when it is due, checked again in the background; the event stream reports
-    /// what that finds. Without a recent one, wait for the scan.
-    async fn ready(self: &Arc<Self>) -> Option<Snapshot> {
+    /// The snapshot to answer a device with. One younger than `limit` is returned at
+    /// once and, when it is due, checked again in the background; the event stream
+    /// reports what that finds. Without one, wait for the scan.
+    async fn ready(self: &Arc<Self>, limit: Duration) -> Option<Snapshot> {
+        self.latest.send_if_modified(|latest| match latest {
+            Some(snapshot) if snapshot.age() >= READY_LIMIT && !snapshot.status.checking => {
+                snapshot.status.checking = true;
+                true
+            }
+            _ => false,
+        });
         let latest = self.latest.borrow().clone();
         match latest {
-            Some(snapshot) if snapshot.checked.elapsed() < READY_LIMIT => {
-                if self.due(&snapshot) {
+            Some(snapshot) if snapshot.age() < limit => {
+                if snapshot.status.checking || self.due(&snapshot) {
                     let server = Arc::clone(self);
                     tokio::spawn(async move { server.current().await });
                 }
@@ -418,17 +449,24 @@ impl Server {
     }
 
     async fn graph(self: Arc<Self>, headers: &HeaderMap) -> Response<Body> {
-        let Some(snapshot) = self.ready().await else {
+        let Some(snapshot) = self.ready(accepted_age(headers)).await else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
         };
-        tagged(headers, &snapshot.status.revision, snapshot.body)
+        let age = snapshot.age().as_secs();
+        let mut response = tagged(headers, &snapshot.status.revision, snapshot.body);
+        if snapshot.status.checking {
+            let headers = response.headers_mut();
+            headers.insert(header::AGE, HeaderValue::from(age));
+            headers.insert(CHECKING_HEADER, HeaderValue::from_static("true"));
+        }
+        response
     }
 
     async fn events(self: Arc<Self>) -> Response<Body> {
         let Ok(permit) = Arc::clone(&self.streams).try_acquire_owned() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "too_many_streams");
         };
-        if self.ready().await.is_none() {
+        if self.ready(Duration::MAX).await.is_none() {
             return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
         }
         let mut receiver = self.latest.subscribe();
@@ -461,6 +499,28 @@ fn event_stream(receiver: watch::Receiver<Option<Snapshot>>, permit: OwnedSemaph
         Some((Frame::data(Bytes::from(text)), (receiver, permit)))
     });
     StreamBody::new(events.map(Ok::<_, Infallible>)).boxed_unsync()
+}
+
+/// How old a report the device takes instead of waiting for a scan. `max-stale` is the
+/// standard way to ask for more than the default.
+fn accepted_age(headers: &HeaderMap) -> Duration {
+    headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|directive| {
+            let (name, seconds) = match directive.split_once('=') {
+                Some((name, seconds)) => (name, seconds.trim().parse().ok()),
+                None => (directive, Some(u64::MAX)),
+            };
+            name.trim()
+                .eq_ignore_ascii_case("max-stale")
+                .then_some(seconds)?
+        })
+        .map_or(READY_LIMIT, |seconds| {
+            Duration::from_secs(seconds).max(READY_LIMIT)
+        })
 }
 
 /// Send a body with its revision as the `ETag`, or `304` when the device has it.
@@ -1220,6 +1280,67 @@ mod tests {
         assert_eq!(next_status(&mut body).await["revision"], "0");
         assert!(asked.elapsed() < slow / 2);
         assert_eq!(next_status(&mut body).await["revision"], "1");
+    }
+
+    #[tokio::test]
+    async fn after_a_quiet_spell_a_device_can_have_the_last_usage_first() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&scans);
+        let slow = Duration::from_millis(400);
+        let server = graph_server(
+            move || {
+                let scan = counter.fetch_add(1, Ordering::SeqCst);
+                if scan > 0 {
+                    std::thread::sleep(slow);
+                }
+                Ok(report(&scan.to_string()))
+            },
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        let quiet = || {
+            server.latest.send_modify(|latest| {
+                let ago = chrono::Utc::now() - chrono::Duration::minutes(11);
+                latest.as_mut().unwrap().status.checked_at = ago.to_rfc3339();
+            });
+        };
+        let graph = |directive: &'static str| {
+            let headers = [bearer(), ("cache-control", directive)];
+            Arc::clone(&server).respond(request("GET", "/v1/graph", &headers))
+        };
+        server.current().await.unwrap();
+        quiet();
+
+        let asked = Instant::now();
+        let kept = graph("max-stale").await;
+        assert_eq!(kept.headers()[CHECKING_HEADER], "true");
+        let age = kept.headers()[header::AGE].to_str().unwrap();
+        assert!((660..670).contains(&age.parse::<u64>().unwrap()));
+        assert_eq!(text(kept).await, r#"{"revision":"0"}"#);
+        let events = Arc::clone(&server)
+            .respond(request("GET", "/v1/events", &[bearer()]))
+            .await;
+        let mut body = events.into_body();
+        let first = next_status(&mut body).await;
+        assert_eq!(
+            (&first["revision"], &first["checking"]),
+            (&"0".into(), &true.into())
+        );
+        assert!(asked.elapsed() < slow / 2);
+        let next = next_status(&mut body).await;
+        assert_eq!(
+            (&next["revision"], &next["checking"]),
+            (&"1".into(), &false.into())
+        );
+
+        // A device that did not ask for it, or takes less, waits for the new scan.
+        for (directive, revision) in [("no-cache", "2"), ("max-stale=60", "3")] {
+            quiet();
+            let fresh = graph(directive).await;
+            assert!(fresh.headers().get(CHECKING_HEADER).is_none());
+            assert!(fresh.headers().get(header::AGE).is_none());
+            assert_eq!(text(fresh).await, format!(r#"{{"revision":"{revision}"}}"#));
+        }
     }
 
     #[tokio::test]

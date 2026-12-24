@@ -91,12 +91,14 @@ Send the token as `Authorization: Bearer <token>`.
 
 ```
 event: status
-data: {"revision":"9de7f0ab…","checkedAt":"2026-12-21T19:00:00+00:00","stale":false}
+data: {"revision":"9de7f0ab…","checkedAt":"2026-12-21T19:00:00+00:00","stale":false,"checking":false}
 ```
 
 Request `/v1/graph` again when `revision` changes. `stale` means the last check failed and the revision is from an earlier one. Usage is checked once at startup, then on the interval while a device is connected here. A check first compares the session files' sizes and times, and reads them only when something changed or 5 minutes have passed. After a slow read, the next one waits at least four times as long as that read took.
 
 `/v1/graph` and `/v1/events` answer at once with the last report when it is under 10 minutes old, and check for newer usage in the background. `checkedAt` says when that report was read, and a new `revision` follows if usage changed.
+
+After a longer quiet spell, `/v1/graph` waits for a new scan, which can take many seconds with a large history. A device that would rather show the last report meanwhile sends `Cache-Control: max-stale`, or `max-stale=<seconds>` for a limit. An older report then comes at once with `tokscale-checking: true` and its age in seconds in `Age`. `/v1/events` always answers at once: `checking` is `true` in the first status, and another status follows when the scan ends.
 
 `/v1/usage`, `/v1/sessions`, and `/v1/hourly` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, sessions are scanned at most once a minute, and hours at most every 5 minutes. They use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. `routes` in `/v1/health` lists what this version can share.
 
