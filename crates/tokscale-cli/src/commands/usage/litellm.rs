@@ -15,13 +15,12 @@ use super::{
     UsageFetchReport, UsageMetric, UsageOutput,
 };
 
-// The proxy's own default port, as in `litellm --port`.
-const DEFAULT_BASE_URL: &str = "http://localhost:4000";
-
-// The same variables the LiteLLM SDK reads for its `litellm_proxy/` provider,
-// with the shorter names accepted as a fallback.
-const KEY_VARS: [&str; 2] = ["LITELLM_PROXY_API_KEY", "LITELLM_API_KEY"];
-const BASE_VARS: [&str; 2] = ["LITELLM_PROXY_API_BASE", "LITELLM_API_BASE"];
+// Keep the SDK variables and their shorter aliases paired. Never infer where
+// to send a key from a different variable family or a default address.
+const ENV_PAIRS: [(&str, &str); 2] = [
+    ("LITELLM_PROXY_API_KEY", "LITELLM_PROXY_API_BASE"),
+    ("LITELLM_API_KEY", "LITELLM_API_BASE"),
+];
 
 // Deliberately omit Debug so the key cannot reach a log.
 struct LiteLLMCredential {
@@ -39,35 +38,34 @@ struct KeyInfoResponse {
 struct KeyInfo {
     key_name: Option<String>,
     key_alias: Option<String>,
-    #[serde(default)]
-    spend: f64,
-    max_budget: Option<f64>,
-    budget_reset_at: Option<String>,
+    #[serde(flatten)]
+    budget: Budget,
     team_id: Option<String>,
     blocked: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct TeamInfoResponse {
-    team_info: TeamInfo,
+    team_info: Budget,
 }
 
 #[derive(Deserialize)]
-struct TeamInfo {
-    #[serde(default)]
-    spend: f64,
+struct Budget {
+    spend: Option<f64>,
+    // Require the field to be present. Only an explicit null means uncapped.
+    #[serde(deserialize_with = "Option::deserialize")]
     max_budget: Option<f64>,
     budget_reset_at: Option<String>,
 }
 
-fn first_env(names: &[&'static str]) -> Option<(String, &'static str)> {
-    names.iter().find_map(|name| {
-        std::env::var(name)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(|value| (value, *name))
-    })
+fn is_loopback(url: &Url) -> bool {
+    match url.host_str() {
+        Some("localhost" | "[::1]") => true,
+        Some(host) => host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
 }
 
 /// Accepts the address users already give the SDK or an OpenAI client:
@@ -76,36 +74,39 @@ fn parse_base_url(raw: &str) -> Result<Url> {
     let trimmed = raw.trim().trim_end_matches('/');
     let trimmed = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
     let url = Url::parse(trimmed).ok().filter(|url| {
-        matches!(url.scheme(), "http" | "https")
+        (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url)))
             && url.host_str().is_some()
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
     });
-    url.context("must be an http(s) URL without credentials, a query, or a fragment")
+    url.context("use HTTPS (HTTP only on loopback), without credentials, a query, or a fragment")
 }
 
 fn credential() -> Result<Option<LiteLLMCredential>> {
-    let Some((key, source)) = first_env(&KEY_VARS) else {
-        return Ok(None);
-    };
-    let base_url = match first_env(&BASE_VARS) {
-        Some((raw, name)) => {
-            parse_base_url(&raw).with_context(|| format!("{name} is not a valid proxy address"))?
-        }
-        None => parse_base_url(DEFAULT_BASE_URL)?,
-    };
-    Ok(Some(LiteLLMCredential {
-        key,
-        source,
-        base_url,
-    }))
+    use super::helpers::first_non_empty_env;
+
+    for (source, base_name) in ENV_PAIRS {
+        let Some(key) = first_non_empty_env(&[source]) else {
+            continue;
+        };
+        let raw = first_non_empty_env(&[base_name])
+            .with_context(|| format!("Set {base_name} to the LiteLLM proxy for {source}"))?;
+        let base_url = parse_base_url(&raw)
+            .with_context(|| format!("{base_name} is not a valid proxy address"))?;
+        return Ok(Some(LiteLLMCredential {
+            key,
+            source,
+            base_url,
+        }));
+    }
+    Ok(None)
 }
 
 pub fn has_credentials() -> bool {
-    // An invalid proxy address must reach fetch_report's diagnostic.
-    first_env(&KEY_VARS).is_some()
+    // An unmatched key or invalid address must reach fetch_report's diagnostic.
+    !matches!(credential(), Ok(None))
 }
 
 fn endpoint(base_url: &Url, path: &str) -> Url {
@@ -131,15 +132,13 @@ fn reset_time(raw: Option<&str>) -> Option<String> {
     Some(parsed.with_timezone(&Utc).to_rfc3339())
 }
 
-fn budget_metric(
-    label: &str,
-    spend: f64,
-    max_budget: Option<f64>,
-    budget_reset_at: Option<&str>,
-) -> UsageMetric {
-    let (remaining_percent, remaining_label) = match max_budget {
+fn budget_metric(label: &str, budget: &Budget) -> Result<UsageMetric> {
+    let (remaining_percent, remaining_label) = match budget.max_budget {
         None => (100.0, "Unlimited".to_string()),
         Some(limit) => {
+            let spend = budget
+                .spend
+                .context("LiteLLM omitted spend for a capped budget")?;
             let remaining = limit - spend;
             // A zero budget blocks every paid request, so it reads as exhausted.
             let percent = if limit > 0.0 {
@@ -151,19 +150,22 @@ fn budget_metric(
             (percent, label)
         }
     };
-    UsageMetric {
+    Ok(UsageMetric {
         label: label.to_string(),
         used_percent: 100.0 - remaining_percent,
         remaining_percent,
         remaining_label: Some(remaining_label),
-        resets_at: max_budget.and_then(|_| reset_time(budget_reset_at)),
-    }
+        resets_at: budget
+            .max_budget
+            .and_then(|_| reset_time(budget.budget_reset_at.as_deref())),
+    })
 }
 
-fn account(info: &KeyInfo) -> Option<UsageAccount> {
+fn account(info: &KeyInfo, key: &str) -> Option<UsageAccount> {
     let name = |value: &Option<String>| {
         value
             .as_deref()
+            .filter(|value| !value.contains(key) && !value.chars().any(char::is_control))
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
@@ -192,12 +194,9 @@ async fn get(
         .header("Accept", "application/json")
         .send()
         .await
-        .with_context(|| {
-            format!(
-                "LiteLLM proxy at {} is unreachable",
-                credential.base_url.as_str().trim_end_matches('/')
-            )
-        })
+        // Do not retain the reqwest error chain: URLs can contain a private
+        // base path or a server-supplied team ID.
+        .map_err(|_| anyhow::anyhow!("LiteLLM proxy is unreachable"))
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
@@ -246,7 +245,7 @@ async fn fetch_team(
     client: &reqwest::Client,
     credential: &LiteLLMCredential,
     team_id: &str,
-) -> Result<Option<TeamInfo>> {
+) -> Result<Option<UsageMetric>> {
     let mut url = endpoint(&credential.base_url, "/team/info");
     url.query_pairs_mut().append_pair("team_id", team_id);
     let response = get(client, url, credential).await?;
@@ -254,48 +253,54 @@ async fn fetch_team(
     if is_rejected(status) || status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    read_json::<TeamInfoResponse>(response)
-        .await
-        .map(|body| Some(body.team_info))
+    let team = read_json::<TeamInfoResponse>(response).await?.team_info;
+    // An uncapped team only limits rate, which this card does not show.
+    if team.max_budget.is_none() {
+        return Ok(None);
+    }
+    budget_metric("Team budget", &team).map(Some)
+}
+
+fn proxy_client(builder: reqwest::ClientBuilder, base: &Url) -> Result<reqwest::Client> {
+    let builder = if is_loopback(base) {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    Ok(builder
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?)
 }
 
 fn fetch_with(credential: &LiteLLMCredential) -> Result<UsageFetchReport> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = super::helpers::http_client()?;
-    let (info, team) = runtime.block_on(async {
+    let client = proxy_client(tokscale_core::http::client_builder(), &credential.base_url)?;
+    let (info, key, team) = runtime.block_on(async {
         let info = fetch_key(&client, credential).await?;
+        let key = budget_metric("Key budget", &info.budget)?;
         let team = match info.team_id.as_deref().map(str::trim) {
             Some(team_id) if !team_id.is_empty() => {
                 Some(fetch_team(&client, credential, team_id).await)
             }
             _ => None,
         };
-        anyhow::Ok((info, team))
+        anyhow::Ok((info, key, team))
     })?;
 
-    let mut metrics = vec![budget_metric(
-        "Key budget",
-        info.spend,
-        info.max_budget,
-        info.budget_reset_at.as_deref(),
-    )];
+    let account = account(&info, &credential.key);
+    let mut metrics = vec![key];
     let mut diagnostics = Vec::new();
     match team {
-        // A team without a budget only caps rate, which this card does not show.
-        Some(Ok(Some(team))) if team.max_budget.is_some() => metrics.push(budget_metric(
-            "Team budget",
-            team.spend,
-            team.max_budget,
-            team.budget_reset_at.as_deref(),
-        )),
+        Some(Ok(Some(metric))) => metrics.push(metric),
         Some(Err(error)) => diagnostics.push(UsageFetchDiagnostic::with_kind(
             "LiteLLM",
-            account(&info),
+            account.clone(),
             UsageFetchDiagnosticKind::PartialUsage,
             UsageFetchDiagnosticSeverity::Info,
-            format!("Team budget is unavailable: {error:#}"),
+            format!("Team budget is unavailable: {error}"),
         )),
         _ => {}
     }
@@ -303,7 +308,7 @@ fn fetch_with(credential: &LiteLLMCredential) -> Result<UsageFetchReport> {
     Ok(UsageFetchReport {
         outputs: vec![UsageOutput {
             provider: "LiteLLM".to_string(),
-            account: account(&info),
+            account,
             credential_source: Some(credential.source.to_string()),
             plan: info.blocked.unwrap_or(false).then(|| "Blocked".to_string()),
             email: None,
@@ -320,9 +325,8 @@ fn fetch_with(credential: &LiteLLMCredential) -> Result<UsageFetchReport> {
 pub fn fetch_report() -> UsageFetchReport {
     credential()
         .and_then(|credential| {
-            credential.context(
-                "No LiteLLM virtual key found. Set LITELLM_PROXY_API_KEY, and LITELLM_PROXY_API_BASE if the proxy is not on localhost:4000.",
-            )
+            credential
+                .context("Set LITELLM_PROXY_API_KEY and LITELLM_PROXY_API_BASE to use LiteLLM.")
         })
         .and_then(|credential| fetch_with(&credential))
         .unwrap_or_else(|error| UsageFetchReport::from_error("LiteLLM", None, error))
@@ -330,7 +334,7 @@ pub fn fetch_report() -> UsageFetchReport {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_server::spawn_server;
+    use super::super::test_server::{spawn_raw_server, spawn_server};
     use super::*;
 
     const TEAM_ID: &str = "2a109fda-264b-4384-b87d";
@@ -390,8 +394,7 @@ mod tests {
         let (url, seen) = spawn_server(|_, _| {
             (
                 200,
-                r#"{"info":{"key_alias":"solo","spend":0.5,"max_budget":null,"team_id":null}}"#
-                    .to_string(),
+                r#"{"info":{"key_alias":"solo","max_budget":null,"team_id":null}}"#.to_string(),
             )
         });
         let report = fetch_with(&credential_at(&url)).unwrap();
@@ -477,12 +480,88 @@ mod tests {
     }
 
     #[test]
-    fn unreachable_proxy_names_the_address() {
-        let message = fetch_with(&credential_at("http://127.0.0.1:9"))
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("http://127.0.0.1:9"), "{message}");
+    fn transport_errors_omit_the_url_and_team_query() {
+        let url = spawn_raw_server(|path| {
+            if path == "/private-path/key/info" {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{KEY_BODY}",
+                    KEY_BODY.len()
+                )
+                .into_bytes()
+            } else {
+                Vec::new()
+            }
+        });
+        let report = fetch_with(&credential_at(&format!("{url}/private-path"))).unwrap();
+        let message = &report.diagnostics[0].message;
         assert!(message.contains("unreachable"), "{message}");
+        assert!(!message.contains("private-path"), "{message}");
+        assert!(!message.contains(TEAM_ID), "{message}");
+        assert!(!message.contains(&url), "{message}");
+    }
+
+    #[tokio::test]
+    async fn loopback_bypasses_a_configured_proxy() {
+        let (proxy, intercepted) = spawn_server(|_, _| (403, String::new()));
+        let (url, seen) = spawn_server(|_, _| (200, KEY_BODY.to_string()));
+        let credential = credential_at(&url);
+        let builder =
+            tokscale_core::http::client_builder().proxy(reqwest::Proxy::all(proxy).unwrap());
+        let client = proxy_client(builder, &credential.base_url).unwrap();
+        fetch_key(&client, &credential).await.unwrap();
+        assert!(intercepted.lock().unwrap().is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refuses_redirects() {
+        let (target, seen) = spawn_server(|_, _| (200, KEY_BODY.to_string()));
+        let url = spawn_raw_server(move |_| {
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+            )
+            .into_bytes()
+        });
+        let message = fetch_with(&credential_at(&url)).unwrap_err().to_string();
+        assert!(message.contains("HTTP 307"), "{message}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drops_echoed_keys_and_terminal_controls_before_building_the_account() {
+        for (name, alias) in [
+            ("name: sk-virtual-secret", "\x1b[31mred"),
+            ("bad\nname", "Bearer sk-virtual-secret"),
+        ] {
+            let info: KeyInfo = serde_json::from_value(serde_json::json!({
+                "key_name": name, "key_alias": alias, "max_budget": null
+            }))
+            .unwrap();
+            assert!(account(&info, "sk-virtual-secret").is_none());
+        }
+    }
+
+    #[test]
+    fn incomplete_key_budget_is_not_unlimited_or_full() {
+        for body in [r#"{"info":{}}"#, r#"{"info":{"max_budget":20}}"#] {
+            let (url, _) = spawn_server(move |_, _| (200, body.to_string()));
+            assert!(fetch_with(&credential_at(&url)).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_team_spend_preserves_only_the_key_budget() {
+        let (url, _) = spawn_server(|path, _| match path {
+            "/key/info" => (200, KEY_BODY.to_string()),
+            _ => (200, r#"{"team_info":{"max_budget":20}}"#.to_string()),
+        });
+        let report = fetch_with(&credential_at(&url)).unwrap();
+        assert_eq!(report.outputs[0].metrics.len(), 1);
+        assert_eq!(report.outputs[0].metrics[0].label, "Key budget");
+        assert_eq!(
+            report.diagnostics[0].kind,
+            UsageFetchDiagnosticKind::PartialUsage
+        );
     }
 
     #[test]
@@ -505,6 +584,8 @@ mod tests {
     #[test]
     fn base_url_accepts_common_forms_and_rejects_unsafe_ones() {
         for (raw, expected) in [
+            ("http://127.0.0.1:4000", "http://127.0.0.1:4000/"),
+            ("http://[::1]:4000", "http://[::1]:4000/"),
             ("http://localhost:4000", "http://localhost:4000/"),
             ("http://localhost:4000/", "http://localhost:4000/"),
             ("https://llm.example.com/v1", "https://llm.example.com/"),
@@ -515,6 +596,9 @@ mod tests {
         }
         for raw in [
             "localhost:4000",
+            "http://llm.example.com",
+            "http://localhost.example.com",
+            "http://192.168.1.2",
             "ftp://llm.example.com",
             "https://user:pass@llm.example.com",
             "https://llm.example.com/?key=1",
@@ -526,23 +610,31 @@ mod tests {
 
     #[test]
     fn budget_metric_handles_zero_overspent_and_reset_formats() {
-        let zero = budget_metric("Key budget", 0.0, Some(0.0), None);
+        let metric = |spend, max_budget, reset: Option<&str>| {
+            let budget = Budget {
+                spend: Some(spend),
+                max_budget,
+                budget_reset_at: reset.map(str::to_string),
+            };
+            budget_metric("Key budget", &budget).unwrap()
+        };
+        let zero = metric(0.0, Some(0.0), None);
         assert_eq!(zero.remaining_label.as_deref(), Some("$0/$0"));
         assert_eq!(zero.remaining_percent, 0.0);
 
-        let overspent = budget_metric("Key budget", 10.25, Some(10.0), None);
+        let overspent = metric(10.25, Some(10.0), None);
         assert_eq!(overspent.remaining_label.as_deref(), Some("$-0.25/$10"));
         assert_eq!(overspent.used_percent, 100.0);
 
-        let reset = budget_metric("Key budget", 1.0, Some(2.0), Some("2026-12-28T00:00:00Z"));
+        let reset = metric(1.0, Some(2.0), Some("2026-12-28T00:00:00Z"));
         assert_eq!(
             reset.resets_at.as_deref(),
             Some("2026-12-28T00:00:00+00:00")
         );
-        let garbage = budget_metric("Key budget", 1.0, Some(2.0), Some("next week"));
+        let garbage = metric(1.0, Some(2.0), Some("next week"));
         assert_eq!(garbage.resets_at, None);
         // Without a budget there is nothing to reset.
-        let unlimited = budget_metric("Key budget", 1.0, None, Some("2026-12-28T00:00:00Z"));
+        let unlimited = metric(1.0, None, Some("2026-12-28T00:00:00Z"));
         assert_eq!(unlimited.resets_at, None);
     }
 
@@ -590,27 +682,35 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn credential_reads_sdk_variables_first_and_defaults_the_address() {
-        let _vars: Vec<_> = KEY_VARS
-            .iter()
-            .chain(BASE_VARS.iter())
+    fn credential_requires_the_selected_keys_own_base() {
+        let _vars: Vec<_> = ENV_PAIRS
+            .into_iter()
+            .flat_map(|(key, base)| [key, base])
             .map(|name| EnvVarGuard::set(name, None))
             .collect();
         assert!(!has_credentials());
         assert!(credential().unwrap().is_none());
 
         let _short = EnvVarGuard::set("LITELLM_API_KEY", Some(" sk-short "));
-        let credential = credential().unwrap().unwrap();
-        assert_eq!(credential.key, "sk-short");
-        assert_eq!(credential.source, "LITELLM_API_KEY");
-        assert_eq!(credential.base_url.as_str(), "http://localhost:4000/");
+        assert!(has_credentials());
+        assert!(credential().is_err());
+        {
+            let _mixed = EnvVarGuard::set("LITELLM_PROXY_API_BASE", Some("http://localhost:4000"));
+            assert!(credential().is_err());
+        }
+        let _short_base = EnvVarGuard::set("LITELLM_API_BASE", Some("http://localhost:4000"));
+        let short = credential().unwrap().unwrap();
+        assert_eq!(short.key, "sk-short");
+        assert_eq!(short.source, "LITELLM_API_KEY");
+        assert_eq!(short.base_url.as_str(), "http://localhost:4000/");
 
         let _sdk = EnvVarGuard::set("LITELLM_PROXY_API_KEY", Some("sk-sdk"));
+        assert!(credential().is_err());
         let _base = EnvVarGuard::set("LITELLM_PROXY_API_BASE", Some("https://llm.example.com/v1"));
-        let credential = super::credential().unwrap().unwrap();
-        assert_eq!(credential.key, "sk-sdk");
-        assert_eq!(credential.source, "LITELLM_PROXY_API_KEY");
-        assert_eq!(credential.base_url.as_str(), "https://llm.example.com/");
+        let sdk = credential().unwrap().unwrap();
+        assert_eq!(sdk.key, "sk-sdk");
+        assert_eq!(sdk.source, "LITELLM_PROXY_API_KEY");
+        assert_eq!(sdk.base_url.as_str(), "https://llm.example.com/");
     }
 
     #[test]
