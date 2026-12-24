@@ -1,0 +1,48 @@
+import type { PublicProfilePageResult } from "@/lib/publicProfileData";
+
+export interface WrappedStats {
+  username: string;
+  tokens: number;
+  cost: number;
+  rank: number | null;
+  activeDays: number;
+  longestStreak: number;
+  biggestDay: number;
+  agentCount: number;
+  counts: number[];
+}
+
+export const WRAPPED_RANGE = { start: "2026-01-01", end: "2026-12-31" };
+
+type PublicProfile = Extract<PublicProfilePageResult, { kind: "data" }>["data"];
+
+export function getWrappedStats(profile: PublicProfile): WrappedStats {
+  const { user, stats, clients, contributions } = profile;
+  const days = new Map(contributions.map((day) => [day.date, day.totals]));
+  const counts: number[] = [];
+  let streak = 0;
+  let longestStreak = 0;
+
+  const date = new Date(WRAPPED_RANGE.start);
+  const end = new Date(WRAPPED_RANGE.end);
+  for (; date <= end; date.setUTCDate(date.getUTCDate() + 1)) {
+    const day = days.get(date.toISOString().slice(0, 10));
+    counts.push(day?.tokens ?? 0);
+    // Match the public profile's active days, including cost-only usage.
+    streak = day && (day.tokens > 0 || day.cost > 0) ? streak + 1 : 0;
+    longestStreak = Math.max(longestStreak, streak);
+  }
+
+  return {
+    username: user.username,
+    tokens: stats.totalTokens,
+    cost: stats.totalCost,
+    rank: user.rank,
+    activeDays: stats.activeDays,
+    longestStreak,
+    biggestDay: Math.max(...counts),
+    // The custom profile lists distinct visible clients, while totals retain hidden usage.
+    agentCount: clients.length,
+    counts,
+  };
+}

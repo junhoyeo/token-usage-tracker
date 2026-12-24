@@ -1,0 +1,86 @@
+import { describe, expect, it, vi } from "vitest";
+import { loadWrapped } from "@/lib/wrapped/load";
+
+const loadProfile = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/publicProfileData", () => ({ loadPublicProfileForPage: loadProfile }));
+
+describe("loadWrapped", () => {
+  it("uses the annual public totals, filtered clients and rank, with a complete UTC calendar", async () => {
+    loadProfile.mockResolvedValueOnce({
+      kind: "data",
+      data: {
+        user: { username: "Ada", rank: 17 },
+        stats: { totalTokens: 60, totalCost: 1.2345, activeDays: 4 },
+        clients: ["codex"],
+        hiddenUsage: { tokens: 50, cost: 1 },
+        contributions: [
+          { date: "2026-01-01", totals: { tokens: 10, cost: 0 } },
+          { date: "2026-02-28", totals: { tokens: 0, cost: 0.2345 } },
+          { date: "2026-03-01", totals: { tokens: 30, cost: 1 } },
+          { date: "2026-12-31", totals: { tokens: 20, cost: 0 } },
+        ],
+      },
+    });
+    const result = await loadWrapped("Ada");
+    expect(loadProfile).toHaveBeenCalledWith("Ada", "custom", {
+      start: "2026-01-01",
+      end: "2026-12-31",
+    });
+    const counts = Array(365).fill(0);
+    counts[0] = 10;
+    counts[59] = 30;
+    counts[364] = 20;
+    expect(result).toEqual({
+      kind: "data",
+      stats: {
+        username: "Ada",
+        tokens: 60,
+        cost: 1.2345,
+        rank: 17,
+        activeDays: 4,
+        longestStreak: 2,
+        biggestDay: 30,
+        agentCount: 1,
+        counts,
+      },
+    });
+  });
+
+  it("keeps an unranked profile with only hidden usage and no visible agents", async () => {
+    loadProfile.mockResolvedValueOnce({
+      kind: "data",
+      data: {
+        user: { username: "Ada", rank: null },
+        stats: { totalTokens: 50, totalCost: 1, activeDays: 1 },
+        clients: [],
+        hiddenUsage: { tokens: 50, cost: 1 },
+        contributions: [{ date: "2026-05-01", totals: { tokens: 50, cost: 1 } }],
+      },
+    });
+    await expect(loadWrapped("Ada")).resolves.toMatchObject({
+      kind: "data",
+      stats: { rank: null, agentCount: 0, tokens: 50, cost: 1 },
+    });
+  });
+
+  it("distinguishes a year without activity from an unknown user", async () => {
+    loadProfile.mockResolvedValueOnce({
+      kind: "data",
+      data: { user: { username: "Ada" }, stats: { activeDays: 0 } },
+    });
+    await expect(loadWrapped("Ada")).resolves.toEqual({ kind: "empty", username: "Ada" });
+    loadProfile.mockResolvedValueOnce({ kind: "error", status: 404 });
+    await expect(loadWrapped("unknown")).resolves.toEqual({ kind: "notFound" });
+  });
+
+  it.each([307, 308])("preserves a %i canonical redirect", async (status) => {
+    const redirect = { kind: "redirect", username: "Ada", status };
+    loadProfile.mockResolvedValueOnce(redirect);
+    await expect(loadWrapped("old")).resolves.toEqual(redirect);
+  });
+
+  it("does not treat a profile service failure as a missing account", async () => {
+    loadProfile.mockResolvedValueOnce({ kind: "error", status: 500 });
+    await expect(loadWrapped("Ada")).rejects.toThrow("Failed to load public profile");
+  });
+});
