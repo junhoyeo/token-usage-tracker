@@ -65,12 +65,21 @@ async function shareColdLoad<T>(key: string, read: (computeOnce: (compute: () =>
   }
 }
 
+type DbExecutor = Pick<typeof db, "execute">;
+
 /** Visible (not leaderboard-hidden) day rows. */
 const VISIBLE_DAYS = sql`
   daily_breakdown d
   INNER JOIN submissions s ON s.id = d.submission_id
   INNER JOIN users u ON u.id = s.user_id
 `;
+
+// Guard the expansion itself: a separate object filter on daily_breakdown
+// can underestimate the row count and lead to a large sort.
+const CLIENT_CELLS = sql`jsonb_each(CASE
+  WHEN jsonb_typeof(d.source_breakdown) = 'object' THEN d.source_breakdown
+  ELSE '{}'::jsonb
+END) AS c(key, value)`;
 
 /**
  * Model cells of one client entry. Rows written before per-model maps existed
@@ -87,9 +96,9 @@ const CELL_TOKENS = sql`COALESCE((m.value->>'tokens')::float8, 0)`;
  * production's database without migrating it: until the column exists there,
  * nothing counts as hidden.
  */
-async function loadHideLists(): Promise<string> {
+async function loadHideLists(executor: DbExecutor = db): Promise<string> {
   try {
-    const rows = await db.execute<{ id: string; hidden_usage: unknown }>(sql`
+    const rows = await executor.execute<{ id: string; hidden_usage: unknown }>(sql`
       SELECT id::text AS id, hidden_usage FROM users WHERE hidden_usage IS NOT NULL
     `);
     return JSON.stringify(Object.fromEntries(rows.map((row) => [row.id, row.hidden_usage])));
@@ -128,8 +137,8 @@ interface Bounds {
   latestDate: string | null;
 }
 
-export async function computeBounds(now: Date = new Date()): Promise<Bounds> {
-  const rows = await db.execute<{ first_date: string | null; latest_date: string | null }>(sql`
+export async function computeBounds(now: Date = new Date(), executor: DbExecutor = db): Promise<Bounds> {
+  const rows = await executor.execute<{ first_date: string | null; latest_date: string | null }>(sql`
     SELECT to_char(MIN(d.date), 'YYYY-MM-DD') AS first_date, to_char(MAX(d.date), 'YYYY-MM-DD') AS latest_date
     FROM ${VISIBLE_DAYS}
     WHERE u.leaderboard_hidden = false AND d.tokens > 0 AND d.date <= ${maxAnchorDate(now)}
@@ -137,20 +146,23 @@ export async function computeBounds(now: Date = new Date()): Promise<Bounds> {
   return { firstDate: rows[0]?.first_date ?? null, latestDate: rows[0]?.latest_date ?? null };
 }
 
-export async function computeWindow(period: ExplorePeriod, now: Date = new Date()): Promise<ExploreWindow> {
-  const bounds = await computeBounds(now);
+export async function computeWindow(
+  period: ExplorePeriod,
+  now: Date = new Date(),
+  executor: DbExecutor = db,
+): Promise<ExploreWindow> {
+  const bounds = await computeBounds(now, executor);
   return resolveWindow(period, bounds, toIsoDate(now.getTime()));
 }
 
-export async function computeCatalogEntries(): Promise<CatalogEntry[]> {
-  const hideLists = await loadHideLists();
-  const rows = await db.execute<Record<string, unknown>>(sql`
+export async function computeCatalogEntries(executor: DbExecutor = db): Promise<CatalogEntry[]> {
+  const hideLists = await loadHideLists(executor);
+  const rows = await executor.execute<Record<string, unknown>>(sql`
     SELECT c.key AS client, m.key AS model, to_char(MIN(d.date), 'YYYY-MM-DD') AS first_seen, SUM(${CELL_TOKENS}) AS tokens
     FROM ${VISIBLE_DAYS}
-    CROSS JOIN LATERAL jsonb_each(d.source_breakdown) AS c(key, value)
+    CROSS JOIN LATERAL ${CLIENT_CELLS}
     CROSS JOIN LATERAL ${MODEL_CELLS}
     WHERE u.leaderboard_hidden = false
-      AND jsonb_typeof(d.source_breakdown) = 'object'
       AND jsonb_typeof(c.value) = 'object'
       AND ${CELL_TOKENS} > 0
       AND ${visibleCell(hideLists)}
@@ -159,12 +171,12 @@ export async function computeCatalogEntries(): Promise<CatalogEntry[]> {
   return rows.map((r) => ({ client: String(r.client), model: String(r.model), firstSeen: String(r.first_seen), tokens: num(r.tokens) }));
 }
 
-export async function computeCatalog(): Promise<ModelCatalog> {
-  return buildModelCatalog(await computeCatalogEntries());
+export async function computeCatalog(executor: DbExecutor = db): Promise<ModelCatalog> {
+  return buildModelCatalog(await computeCatalogEntries(executor));
 }
 
-export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> {
-  return (await computeFactsWithHidden(window)).facts.filter((fact) => !fact.modelHidden);
+export async function computeFacts(window: ExploreWindow, executor: DbExecutor = db): Promise<UsageFact[]> {
+  return (await computeFactsWithHidden(window, executor)).facts.filter((fact) => !fact.modelHidden);
 }
 
 /**
@@ -174,28 +186,39 @@ export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> 
  * not facts at all; only their identified tokens are returned, for coverage,
  * whose denominator (the per-user totals) includes them.
  */
-async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: UsageFact[]; hiddenIdentifiedTokens: number }> {
-  const hideLists = await loadHideLists();
-  const rows = await db.execute<Record<string, unknown>>(sql`
-    SELECT s.user_id::text AS user_id, c.key AS client, m.key AS model, (d.date >= ${window.start}) AS current,
-      ${isHiddenClientSql(hideListOf(hideLists), sql`c.key`)} AS hidden_client,
-      ${isHiddenModelSql(hideListOf(hideLists), sql`m.key`)} AS hidden_model,
-      SUM(${CELL_TOKENS}) AS tokens,
-      SUM(COALESCE((m.value->>'cost')::float8, 0)) AS cost,
-      SUM(COALESCE((m.value->>'input')::float8, 0)) AS input,
-      SUM(COALESCE((m.value->>'output')::float8, 0)) AS output,
-      SUM(COALESCE((m.value->>'cacheRead')::float8, 0)) AS cache_read,
-      SUM(COALESCE((m.value->>'cacheWrite')::float8, 0)) AS cache_write,
-      SUM(COALESCE((m.value->>'reasoning')::float8, 0)) AS reasoning
-    FROM ${VISIBLE_DAYS}
-    CROSS JOIN LATERAL jsonb_each(d.source_breakdown) AS c(key, value)
-    CROSS JOIN LATERAL ${MODEL_CELLS}
+async function computeFactsWithHidden(
+  window: ExploreWindow,
+  executor: DbExecutor = db,
+): Promise<{ facts: UsageFact[]; hiddenIdentifiedTokens: number }> {
+  const hideLists = await loadHideLists(executor);
+  // One submission per user: group all their devices together without sorting
+  // every account's cells at once. Visibility depends only on the raw keys and user.
+  const rows = await executor.execute<Record<string, unknown>>(sql`
+    SELECT s.user_id::text AS user_id, f.client, f.model, f.current,
+      ${isHiddenClientSql(hideListOf(hideLists), sql`f.client`)} AS hidden_client,
+      ${isHiddenModelSql(hideListOf(hideLists), sql`f.model`)} AS hidden_model,
+      f.tokens, f.cost, f.input, f.output, f.cache_read, f.cache_write, f.reasoning
+    FROM submissions s
+    INNER JOIN users u ON u.id = s.user_id
+    CROSS JOIN LATERAL (
+      SELECT c.key AS client, m.key AS model, (d.date >= ${window.start}) AS current,
+        SUM(${CELL_TOKENS}) AS tokens,
+        SUM(COALESCE((m.value->>'cost')::float8, 0)) AS cost,
+        SUM(COALESCE((m.value->>'input')::float8, 0)) AS input,
+        SUM(COALESCE((m.value->>'output')::float8, 0)) AS output,
+        SUM(COALESCE((m.value->>'cacheRead')::float8, 0)) AS cache_read,
+        SUM(COALESCE((m.value->>'cacheWrite')::float8, 0)) AS cache_write,
+        SUM(COALESCE((m.value->>'reasoning')::float8, 0)) AS reasoning
+      FROM daily_breakdown d
+      CROSS JOIN LATERAL ${CLIENT_CELLS}
+      CROSS JOIN LATERAL ${MODEL_CELLS}
+      WHERE d.submission_id = s.id
+        AND d.date >= ${queryStart(window)} AND d.date <= ${window.end}
+        AND jsonb_typeof(c.value) = 'object'
+        AND ${CELL_TOKENS} > 0
+      GROUP BY 1, 2, 3
+    ) f
     WHERE u.leaderboard_hidden = false
-      AND d.date >= ${queryStart(window)} AND d.date <= ${window.end}
-      AND jsonb_typeof(d.source_breakdown) = 'object'
-      AND jsonb_typeof(c.value) = 'object'
-      AND ${CELL_TOKENS} > 0
-    GROUP BY 1, 2, 3, 4, 5, 6
   `);
   const flag = (value: unknown) => value === true || value === "t";
   let hiddenIdentifiedTokens = 0;
@@ -223,8 +246,8 @@ async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: U
   return { facts, hiddenIdentifiedTokens };
 }
 
-export async function computeUserTotals(window: ExploreWindow): Promise<UserTotals[]> {
-  const rows = await db.execute<Record<string, unknown>>(sql`
+export async function computeUserTotals(window: ExploreWindow, executor: DbExecutor = db): Promise<UserTotals[]> {
+  const rows = await executor.execute<Record<string, unknown>>(sql`
     SELECT u.id::text AS user_id, u.username, u.display_name, u.avatar_url,
       SUM(d.tokens)::float8 AS tokens,
       SUM(d.cost)::float8 AS cost,
@@ -251,19 +274,29 @@ interface PeriodData {
   mixes: ModelMixRollup;
 }
 
-async function computePeriodData(period: ExplorePeriod, catalog: ModelCatalog, now: Date = new Date()): Promise<PeriodData> {
-  const window = await computeWindow(period, now);
-  const { facts, hiddenIdentifiedTokens } = await computeFactsWithHidden(window);
-  const users = await computeUserTotals(window);
+async function computePeriodData(
+  period: ExplorePeriod,
+  catalog: ModelCatalog,
+  now: Date = new Date(),
+  executor: DbExecutor = db,
+): Promise<PeriodData> {
+  const window = await computeWindow(period, now, executor);
+  const { facts, hiddenIdentifiedTokens } = await computeFactsWithHidden(window, executor);
+  const users = await computeUserTotals(window, executor);
   return {
     rollup: buildPeriodRollup({ window, facts, users, catalog, hiddenIdentifiedTokens }),
     mixes: foldModelMixes(window, facts),
   };
 }
 
-export async function computePeriodRollup(period: ExplorePeriod, catalog?: ModelCatalog, now: Date = new Date()): Promise<PeriodRollup> {
+export async function computePeriodRollup(
+  period: ExplorePeriod,
+  catalog?: ModelCatalog,
+  now: Date = new Date(),
+  executor: DbExecutor = db,
+): Promise<PeriodRollup> {
   // This uncached entry point does not call any cached dependencies either.
-  return (await computePeriodData(period, catalog ?? await computeCatalog(), now)).rollup;
+  return (await computePeriodData(period, catalog ?? await computeCatalog(executor), now, executor)).rollup;
 }
 
 type DetailQueryResult = {

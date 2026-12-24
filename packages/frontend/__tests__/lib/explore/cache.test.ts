@@ -22,9 +22,8 @@ vi.mock("@/lib/db", async () => {
   const execute = async (query: SQL) => {
     const { sql: text, params } = dialect.sqlToQuery(query);
     state.queries.push(text);
-    // recentIdle: every use is older than the 7-day window. Window queries bind
-    // their start date first, and only "all" starts at the first date with data.
-    const idle = state.recentIdle && params[0] !== "2026-10-01";
+    // Only the all-time window binds this first date. Facts bind hide lists before dates.
+    const idle = state.recentIdle && !params.includes("2026-10-01");
     if (text.includes("WHERE hidden_usage IS NOT NULL")) return []; // nobody hides anything here
     if (text.includes("SELECT revision::text")) {
       if (state.revisionError) throw new Error('relation "explore_cache_revision" does not exist');
