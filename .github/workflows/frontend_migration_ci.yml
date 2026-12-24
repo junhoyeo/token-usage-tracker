@@ -33,6 +33,8 @@ on:
       - "packages/frontend/__tests__/integration/leaderboardTotalsPostgres.test.ts"
       - "packages/frontend/src/lib/hiddenUsage/**"
       - "packages/frontend/src/lib/explore/db.ts"
+      - "packages/frontend/src/lib/explore/snapshot.ts"
+      - "packages/frontend/__tests__/integration/exploreRollupPostgres.test.ts"
       - "packages/frontend/src/lib/groups/getGroupLeaderboard.ts"
       - "packages/frontend/__tests__/integration/hiddenUsagePostgres.test.ts"
       - ".github/workflows/frontend_migration_ci.yml"
@@ -85,6 +87,9 @@ jobs:
 
       - name: Replay frontend database migrations
         run: bun run --cwd packages/frontend test:migrations
+
+      - name: Check Explore aggregates and concurrent refreshes against PostgreSQL
+        run: bun run --cwd packages/frontend test -- __tests__/integration/exploreRollupPostgres.test.ts
 
       - name: Execute reconciliation census against PostgreSQL
         env:

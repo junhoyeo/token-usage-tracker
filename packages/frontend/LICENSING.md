@@ -12,6 +12,8 @@ The full text is in [`LICENSE`](./LICENSE).
 - The Cal Sans font files in [`src/app/fonts`](./src/app/fonts) are under the [SIL Open Font License 1.1](./src/app/fonts/OFL.txt).
 - Separately developed programs, such as a model router, billing, or team features, are intended to keep their own licenses. Whether an integration forms a combined or derivative work depends on how it uses this app, not only its folder or deployment boundary. This document does not guarantee AGPL isolation for any integration; review its actual architecture and obligations.
 
+The Wrapped 2026 card adapts Slopie’s MIT-licensed design and artwork. The [Wrapped notices](./src/lib/wrapped/assets/NOTICES.txt) include the original MIT license and the OFL licenses for its bundled fonts.
+
 ## Earlier MIT releases
 
 Until the commit that added this file, this directory was published under the MIT License. Versions released before that commit stay available under MIT, and the MIT copyright and permission notice in [`../../LICENSE`](../../LICENSE) is kept for the code that came from them.

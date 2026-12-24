@@ -923,6 +923,7 @@ impl DataLoader {
         let mut model_session_ids: HashMap<String, HashSet<String>> = HashMap::new();
         let mut model_days: HashMap<String, BTreeMap<NaiveDate, ModelDayUsage>> = HashMap::new();
         let mut session_map: HashMap<String, SessionUsage> = HashMap::new();
+        let mut openclaw_titles: HashMap<&str, (Option<&str>, bool)> = HashMap::new();
         let mut project_map: HashMap<String, ProjectUsage> = HashMap::new();
         let mut project_session_ids: HashMap<String, HashSet<String>> = HashMap::new();
         // Memoizes the filesystem probes that resolve a workspace key to a label.
@@ -1375,6 +1376,15 @@ impl DataLoader {
             // views are built in the same pass because messages are dropped
             // after aggregation.
             if !is_recovery_floor && !msg.session_id.is_empty() {
+                if msg.client == "openclaw" {
+                    // An OpenClaw ID can belong to more than one agent. Each
+                    // agent resolves its own current title before aggregation.
+                    let title = msg.session_title.as_deref();
+                    let (first_title, conflicted) = openclaw_titles
+                        .entry(msg.session_id.as_str())
+                        .or_insert((title, false));
+                    *conflicted |= *first_title != title;
+                }
                 let session_project_key =
                     self.projects_enabled.then_some(project_group_key.as_str());
                 let session_key = format!("{}:{}", msg.client, msg.session_id);
@@ -1589,6 +1599,19 @@ impl DataLoader {
         for (key, children) in rolled_child_sessions {
             if let Some(entry) = session_rolled_map.get_mut(&key) {
                 entry.subagent_count = children.len() as u32;
+            }
+        }
+
+        for entry in session_map
+            .values_mut()
+            .chain(session_rolled_map.values_mut())
+        {
+            if entry.client == "openclaw"
+                && openclaw_titles
+                    .get(entry.session_id.as_str())
+                    .is_some_and(|(_, conflicted)| *conflicted)
+            {
+                entry.title = None;
             }
         }
 
@@ -2105,6 +2128,7 @@ mod tests {
             pricing_model_id: None,
             estimate_status: tokscale_core::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -2405,6 +2429,9 @@ mod tests {
         assert_eq!(clients[61], ClientId::Capy);
         assert_eq!(clients[62], ClientId::Raven);
         assert_eq!(clients[63], ClientId::Empryo);
+        assert_eq!(clients[64], ClientId::DevinCloud);
+        assert_eq!(clients[65], ClientId::FactoryCloud);
+        assert_eq!(clients[66], ClientId::Sable);
     }
 
     #[test]
@@ -2476,6 +2503,7 @@ mod tests {
             "Empryo",
             "Devin Cloud",
             "Factory Cloud",
+            "Sable",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2689,6 +2717,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('$'),
             Some(ClientId::FactoryCloud)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('%'),
+            Some(ClientId::Sable)
         );
     }
 

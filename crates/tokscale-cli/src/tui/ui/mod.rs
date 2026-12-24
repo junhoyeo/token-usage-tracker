@@ -1,5 +1,6 @@
 mod agents;
 mod bar_chart;
+mod click_areas;
 mod daily;
 pub mod dialog;
 mod footer;

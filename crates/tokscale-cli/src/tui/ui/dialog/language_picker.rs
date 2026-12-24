@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
@@ -15,7 +15,9 @@ use crate::tui::i18n::{tr, tr_with_glyphs, MessageKey, TuiLanguage};
 use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
 
-use super::{DialogContent, DialogResult};
+use super::{line_at, picker_sections, DialogContent, DialogResult};
+
+const HEADER_HEIGHT: u16 = 1;
 
 pub struct LanguagePickerDialog {
     options: Vec<TuiLanguage>,
@@ -36,6 +38,11 @@ impl LanguagePickerDialog {
             needs_save,
             cursor,
         }
+    }
+
+    fn scroll_start(&self, list: Rect) -> usize {
+        let visible = usize::from(list.height);
+        super::centered_scroll_start(self.cursor, self.options.len(), visible)
     }
 
     fn select_current(&mut self) {
@@ -60,18 +67,9 @@ impl DialogContent for LanguagePickerDialog {
             .borders(Borders::ALL)
             .border_set(glyphs.border)
             .border_style(Style::default().fg(theme.accent));
-        let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(3),
-                Constraint::Length(1),
-            ])
-            .split(inner);
+        let rows = picker_sections(area, HEADER_HEIGHT);
 
         let header = Paragraph::new(Line::from(vec![
             Span::styled(
@@ -92,7 +90,12 @@ impl DialogContent for LanguagePickerDialog {
         let list_area = rows[2];
         let mut items: Vec<ListItem> = Vec::new();
 
-        for (i, &lang) in self.options.iter().enumerate() {
+        for (i, &lang) in self
+            .options
+            .iter()
+            .enumerate()
+            .skip(self.scroll_start(list_area))
+        {
             let is_cursor = i == self.cursor;
             let is_active = current_lang == lang;
 
@@ -152,5 +155,57 @@ impl DialogContent for LanguagePickerDialog {
             }
             _ => DialogResult::None,
         }
+    }
+
+    fn handle_mouse(&mut self, event: MouseEvent, area: Rect) -> DialogResult {
+        match event.kind {
+            MouseEventKind::ScrollUp => self.handle_key(KeyCode::Up),
+            MouseEventKind::ScrollDown => self.handle_key(KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let list = picker_sections(area, HEADER_HEIGHT)[2];
+                match line_at(list, event).map(|line| self.scroll_start(list) + line) {
+                    Some(option) if option < self.options.len() => {
+                        self.cursor = option;
+                        self.select_current();
+                        DialogResult::Close
+                    }
+                    _ => DialogResult::None,
+                }
+            }
+            _ => DialogResult::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_scroll_reveals_clickable_languages_in_short_terminals() {
+        let area = Rect::new(0, 0, 48, 8);
+        let selected = Rc::new(RefCell::new(TuiLanguage::En));
+        let mut dialog = LanguagePickerDialog::new(selected.clone(), Rc::new(RefCell::new(false)));
+        let mut wheel = super::super::tests::click_on(&dialog, area, "---");
+        wheel.kind = MouseEventKind::ScrollUp;
+        dialog.handle_mouse(wheel, area);
+        let click = super::super::tests::click_on(&dialog, area, TuiLanguage::Fr.native_name());
+        dialog.handle_mouse(click, area);
+        assert_eq!(*selected.borrow(), TuiLanguage::Fr);
+    }
+
+    #[test]
+    fn clicking_a_language_chooses_it() {
+        let area = Rect::new(0, 0, 48, 15);
+        let selected = Rc::new(RefCell::new(TuiLanguage::En));
+        let needs_save = Rc::new(RefCell::new(false));
+        let mut dialog = LanguagePickerDialog::new(selected.clone(), needs_save.clone());
+        let click = super::super::tests::click_on(&dialog, area, TuiLanguage::Fr.native_name());
+        assert!(matches!(
+            dialog.handle_mouse(click, area),
+            DialogResult::Close
+        ));
+        assert_eq!(*selected.borrow(), TuiLanguage::Fr);
+        assert!(*needs_save.borrow());
     }
 }

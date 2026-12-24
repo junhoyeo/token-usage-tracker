@@ -4,6 +4,7 @@ const mockState = vi.hoisted(() => {
   const revalidateTag = vi.fn();
   const revalidatePath = vi.fn();
   const expireExploreCache = vi.fn();
+  const advanceExploreCacheRevision = vi.fn(async () => {});
   const revalidateUserGroupLeaderboards = vi.fn(async () => undefined);
   const updateWhere = vi.fn(async () => undefined);
   const updateSet = vi.fn(() => ({ where: updateWhere }));
@@ -19,6 +20,7 @@ const mockState = vi.hoisted(() => {
     revalidateTag,
     revalidatePath,
     expireExploreCache,
+    advanceExploreCacheRevision,
     revalidateUserGroupLeaderboards,
     updateWhere,
     updateSet,
@@ -27,6 +29,7 @@ const mockState = vi.hoisted(() => {
       revalidateTag.mockClear();
       revalidatePath.mockClear();
       expireExploreCache.mockClear();
+      advanceExploreCacheRevision.mockReset();
       revalidateUserGroupLeaderboards.mockClear();
       updateWhere.mockClear();
       updateSet.mockClear();
@@ -46,6 +49,10 @@ vi.mock("next/cache", () => ({
 
 vi.mock("@/lib/explore/cache", () => ({
   expireExploreCache: mockState.expireExploreCache,
+}));
+
+vi.mock("@/lib/explore/revision", () => ({
+  advanceExploreCacheRevision: mockState.advanceExploreCacheRevision,
 }));
 
 vi.mock("@/lib/groups/cache", () => ({
@@ -89,6 +96,49 @@ beforeEach(() => {
   mockState.reset();
   delete process.env.GITHUB_TOKEN;
 });
+
+function mockIdentityTransaction(rows: Array<Record<string, unknown>>) {
+  const observedProjections: Array<Record<string, unknown>> = [];
+  const projectRows = (fields: Record<string, unknown>) => {
+    observedProjections.push(fields);
+    return rows.map((row) =>
+      Object.fromEntries(Object.keys(fields).map((key) => [key, row[key]])),
+    );
+  };
+  mockState.db.select.mockImplementation((fields: Record<string, unknown>) => ({
+    from: () => ({ where: () => ({ orderBy: async () => projectRows(fields) }) }),
+  }));
+
+  const txUpdateSets: Array<Record<string, unknown>> = [];
+  const lookupHolder = vi.fn(async (): Promise<Array<{ id: string }>> => []);
+  const tx = {
+    select: (fields: Record<string, unknown>) => ({
+      from: () => ({
+        where: () => ({
+          orderBy: () => ({ for: async () => projectRows(fields) }),
+          limit: lookupHolder,
+        }),
+      }),
+    }),
+    delete: () => ({ where: () => ({ returning: async () => [] }) }),
+    update: () => ({
+      set: (values: Record<string, unknown>) => {
+        txUpdateSets.push(values);
+        return { where: async () => undefined };
+      },
+    }),
+    insert: () => ({
+      values: () => ({
+        onConflictDoUpdate: async () => undefined,
+        returning: async () => [{ id: "new-user" }],
+      }),
+    }),
+  };
+  mockState.db.transaction.mockImplementation(
+    (callback: (tx: unknown) => Promise<unknown>) => callback(tx),
+  );
+  return { tx, observedProjections, txUpdateSets, lookupHolder };
+}
 
 describe("syncGitHubUser helpers", () => {
   it("parses numeric GitHub user IDs from avatars.githubusercontent.com redirect headers", () => {
@@ -337,59 +387,7 @@ describe("syncGitHubUser helpers", () => {
       email: "old@example.com",
     };
 
-    const projectRow = (fields: Record<string, unknown>) =>
-      Object.fromEntries(
-        Object.keys(fields).map((key) => [key, existingRow[key]]),
-      );
-
-    const observedProjections: Array<Record<string, unknown>> = [];
-    mockState.db.select.mockImplementation((fields: Record<string, unknown>) => {
-      observedProjections.push(fields);
-      return {
-        from: vi.fn(() => ({
-          where: vi.fn(() => ({
-            orderBy: vi.fn(async () => [projectRow(fields)]),
-          })),
-        })),
-      };
-    });
-
-    const txUpdateSets: Array<Record<string, unknown>> = [];
-    mockState.db.transaction.mockImplementation(
-      async (callback: (tx: unknown) => Promise<unknown>) => {
-        const tx = {
-          select: vi.fn((fields: Record<string, unknown>) => {
-            observedProjections.push(fields);
-            return {
-              from: vi.fn(() => ({
-                where: vi.fn(() => ({
-                  orderBy: vi.fn(() => ({
-                    for: vi.fn(async () => [projectRow(fields)]),
-                  })),
-                })),
-              })),
-            };
-          }),
-          delete: vi.fn(() => ({
-            where: vi.fn(() => ({
-              returning: vi.fn(async () => []),
-            })),
-          })),
-          update: vi.fn(() => ({
-            set: vi.fn((values: Record<string, unknown>) => {
-              txUpdateSets.push(values);
-              return { where: vi.fn(async () => undefined) };
-            }),
-          })),
-          insert: vi.fn(() => ({
-            values: vi.fn(() => ({
-              onConflictDoUpdate: vi.fn(async () => undefined),
-            })),
-          })),
-        };
-        return callback(tx);
-      },
-    );
+    const { tx, observedProjections, txUpdateSets } = mockIdentityTransaction([existingRow]);
 
     const now = new Date("2026-12-07T00:00:00.000Z");
     const result = await upsertGitHubUserProfile(
@@ -403,6 +401,7 @@ describe("syncGitHubUser helpers", () => {
       { now },
     );
 
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledWith(tx);
     expect(observedProjections.length).toBeGreaterThanOrEqual(2);
     for (const projection of observedProjections) {
       expect(projection).toMatchObject({
@@ -438,47 +437,7 @@ describe("syncGitHubUser helpers", () => {
       email: "alice@example.com",
     };
 
-    const projectRow = (fields: Record<string, unknown>) =>
-      Object.fromEntries(
-        Object.keys(fields).map((key) => [key, existingRow[key]]),
-      );
-
-    mockState.db.select.mockImplementation((fields: Record<string, unknown>) => ({
-      from: vi.fn(() => ({
-        where: vi.fn(() => ({
-          orderBy: vi.fn(async () => [projectRow(fields)]),
-        })),
-      })),
-    }));
-
-    const txUpdateSets: Array<Record<string, unknown>> = [];
-    mockState.db.transaction.mockImplementation(
-      async (callback: (tx: unknown) => Promise<unknown>) => {
-        const tx = {
-          select: vi.fn((fields: Record<string, unknown>) => ({
-            from: vi.fn(() => ({
-              where: vi.fn(() => ({
-                orderBy: vi.fn(() => ({
-                  for: vi.fn(async () => [projectRow(fields)]),
-                })),
-              })),
-            })),
-          })),
-          delete: vi.fn(() => ({
-            where: vi.fn(() => ({
-              returning: vi.fn(async () => []),
-            })),
-          })),
-          update: vi.fn(() => ({
-            set: vi.fn((values: Record<string, unknown>) => {
-              txUpdateSets.push(values);
-              return { where: vi.fn(async () => undefined) };
-            }),
-          })),
-        };
-        return callback(tx);
-      },
-    );
+    const { tx, txUpdateSets } = mockIdentityTransaction([existingRow]);
 
     const now = new Date("2026-12-07T00:00:00.000Z");
     const result = await upsertGitHubUserProfile(
@@ -491,10 +450,58 @@ describe("syncGitHubUser helpers", () => {
       { now },
     );
 
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledWith(tx);
     expect(result.user.displayName).toBe("Updated GitHub Name");
     expect(result.user.displayNameCustom).toBe(false);
     expect(txUpdateSets[0]).toMatchObject({
       displayName: "Updated GitHub Name",
     });
+  });
+
+  it("keeps the revision on an ordinary signup while still expiring Next tags", async () => {
+    mockIdentityTransaction([]);
+    const result = await upsertGitHubUserProfile({
+      githubId: 1, login: "Alice", displayName: "Alice", avatarUrl: "alice.png",
+    });
+    expect(result.isNewUser).toBe(true);
+    expect(mockState.advanceExploreCacheRevision).not.toHaveBeenCalled();
+    expect(mockState.expireExploreCache).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { name: "email-only login", avatarUrl: "alice.png", advances: 0 },
+    { name: "avatar change", avatarUrl: "new.png", advances: 1 },
+  ])("advances the revision $advances times on $name", async ({ avatarUrl, advances }) => {
+    mockIdentityTransaction([{
+      id: "user-1", githubId: 1, username: "Alice", displayName: "Custom",
+      displayNameCustom: true, avatarUrl: "alice.png", email: "old@example.com",
+    }]);
+    await upsertGitHubUserProfile({
+      githubId: 1, login: "Alice", displayName: "GitHub", avatarUrl, email: "new@example.com",
+    });
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledTimes(advances);
+  });
+
+  it.each([
+    { name: "a signup displacing a prior holder", swap: false },
+    { name: "a two-way username swap", swap: true },
+  ])("advances the revision once for $name", async ({ swap }) => {
+    const claimant = { id: "user-1", githubId: 1, username: "OldName" };
+    const holder = { id: "user-2", githubId: 2, username: "Alice" };
+    const { tx, lookupHolder } = mockIdentityTransaction(swap ? [claimant, holder] : [holder]);
+    if (swap) lookupHolder.mockResolvedValueOnce([{ id: claimant.id }]);
+    const fetchImpl: typeof fetch = async (input) => {
+      const id = Number(String(input).split("/").at(-1));
+      const login = id === 1 ? "Alice" : swap ? "OldName" : "Released";
+      return Response.json({ id, login, name: login, avatar_url: `${id}.png` });
+    };
+
+    const result = await upsertGitHubUserProfile(
+      { githubId: 1, login: "Alice", displayName: "Alice", avatarUrl: "1.png" },
+      { fetchImpl },
+    );
+    expect(result.isNewUser).toBe(!swap);
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledOnce();
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledWith(tx);
   });
 });

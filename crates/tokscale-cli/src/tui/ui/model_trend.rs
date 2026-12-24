@@ -6,6 +6,7 @@ use chrono::Local;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
+use super::click_areas;
 use super::models::model_display_name;
 use super::widgets::{
     format_cost, format_cost_per_million, format_ms_per_1k, format_tokens, total_tokens_cell,
@@ -233,21 +234,26 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let table = Table::new(rows, header_widths(is_narrow, is_very_narrow))
+    let widths = header_widths(is_narrow, is_very_narrow);
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
     frame.render_widget(table, inner);
+    app.click_areas
+        .extend(click_areas::sort_headers(inner, &widths, |i| {
+            sort_column(i, is_narrow, is_very_narrow)
+        }));
+    app.click_areas.extend(click_areas::rows(inner, start..end));
 
     if days_len > visible_height {
         let mut scrollbar_state = viewport_scrollbar_state(days_len, scroll_offset, visible_height);
-        frame.render_stateful_widget(
-            app.glyphs.scrollbar(),
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(app.glyphs.scrollbar(), scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 

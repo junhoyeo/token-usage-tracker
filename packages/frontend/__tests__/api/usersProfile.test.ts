@@ -244,6 +244,18 @@ describe("public profile page cache", () => {
 });
 
 describe("public profile page cache (custom range)", () => {
+  it("separates cached annual reads across privacy changes", async () => {
+    unstableCacheMock.mockImplementation(() => async () => ({}));
+    const range = { start: "2026-01-01", end: "2026-12-31" };
+    for (const revision of ["23", "24"]) {
+      mockState.pushSelectResult([{ id: "user-alice", username: "alice" }]);
+      await loadPublicProfileForPage("alice", "custom", range, revision);
+      expect(unstableCacheMock).toHaveBeenLastCalledWith(
+        expect.any(Function), expect.arrayContaining([range.start, range.end, revision]), expect.any(Object),
+      );
+    }
+  });
+
   it("keys a custom window by its dates", async () => {
     unstableCacheMock.mockImplementation(
       () => async () => ({ kind: "error", status: 599 }),
@@ -1395,6 +1407,9 @@ describe("GET /api/users/[username]", () => {
     // has to match it term for term.
     expect(periodRankSql).toBeDefined();
     expect(collapseSql(periodRankSql)).toContain(
+      "COUNT(*) OVER () as ranked_users FROM user_totals ) SELECT rank, ranked_users FROM ranked WHERE user_id",
+    );
+    expect(collapseSql(periodRankSql)).toContain(
       "ROW_NUMBER() OVER (ORDER BY total_tokens DESC, total_cost DESC, LOWER(username) ASC, user_id ASC) as rank",
     );
     // Shared RANK is what this window used to emit, and it is what made a tie
@@ -1518,6 +1533,7 @@ describe("GET /api/users/[username]", () => {
     // A user with no rows in the window has no row in the ranked CTE either,
     // so the answer is known without scanning every user's daily rows.
     expect(body.user.rank).toBeNull();
+    expect(body.user.rankedUsers).toBeNull();
     expect(mockState.db.execute).not.toHaveBeenCalled();
     expect(unstableCacheMock).not.toHaveBeenCalled();
   });
@@ -1614,7 +1630,7 @@ describe("GET /api/users/[username]", () => {
       { date: "2026-06-10", tokens: 200, cost: "2.0000", inputTokens: 120, outputTokens: 80, sourceBreakdown: {} },
       { date: "2026-06-12", tokens: 300, cost: "3.0000", inputTokens: 180, outputTokens: 120, sourceBreakdown: {} },
     ]);
-    mockState.pushExecuteResult([{ rank: 7 }]);
+    mockState.pushExecuteResult([{ rank: "7", ranked_users: "350" }]);
 
     const response = await GET(
       new Request(
@@ -1631,7 +1647,8 @@ describe("GET /api/users/[username]", () => {
     expect(body.period).toBe("custom");
     expect(body.dateRange).toEqual(range);
     expect(body.chartRange).toEqual(range);
-    expect(body.user).toEqual(expect.objectContaining({ rank: 7, rankDateRange: range }));
+    expect(body.user).toMatchObject({ rank: 7, rankedUsers: 350, rankDateRange: range });
+    expect(mockState.db.execute).toHaveBeenCalledTimes(1);
     expect(body.stats).toEqual(
       expect.objectContaining({ totalTokens: 500, totalCost: 5, activeDays: 2, sessionCount: 0 }),
     );

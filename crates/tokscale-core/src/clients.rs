@@ -1279,6 +1279,23 @@ define_clients!(
         // already logs locally, so a default submit would double-count.
         // Include explicitly with --client factory-cloud to submit them.
         submit_default: false
+    },
+    // Sable appends one counts-only record per model turn to a single
+    // append-only log in its config directory; `SABLE_HOME` relocates that
+    // directory, so it is the scan root and the log is its direct child.
+    Sable = 66 => {
+        id: "sable",
+        display: "Sable",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-sable.png"),
+        root: PathRoot::EnvVar {
+            var: "SABLE_HOME",
+            fallback_relative: ".sable",
+        },
+        relative: "",
+        pattern: "usage.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 

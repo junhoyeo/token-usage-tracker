@@ -1,13 +1,15 @@
 use chrono::{Local, NaiveDateTime, TimeZone};
+use crossterm::event::KeyCode;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
+use super::click_areas;
 use super::widgets::{
     display_width, fit_workspace_label_to_width_with_marker, format_cost, format_tokens,
     get_compact_client_display_name, prefix_to_width, suffix_to_width, truncate_text,
     truncate_to_width, viewport_scrollbar_state,
 };
-use crate::tui::app::{App, SortDirection, SortField};
+use crate::tui::app::{App, ClickAction, ClickArea, SortDirection, SortField};
 use crate::tui::data::{ProjectUsage, SessionModel};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
@@ -325,6 +327,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let visible_height = table_area.height.saturating_sub(1) as usize;
     app.set_max_visible_items(visible_height);
 
+    app.click_areas.push(ClickArea {
+        rect: search_area,
+        action: ClickAction::Key(KeyCode::Char('/').into()),
+    });
     let total_projects_len = app.data.projects.len();
     let projects = app.get_filtered_projects();
     render_search_bar(frame, app, search_area, projects.len(), total_projects_len);
@@ -373,6 +379,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         .then(|| admit_and_distribute(inner.width))
         .filter(|layout| !layout.chosen.is_empty());
 
+    let sort_column = |i: usize| match &wide {
+        Some(layout) => layout.chosen.get(i).and_then(|c| c.sort_field()),
+        None => (i == 1).then_some(SortField::Cost),
+    };
+
     let header_cells: Vec<String> = if let Some(layout) = &wide {
         // Headers carry the sort arrow, so this is one derivation and not two.
         layout
@@ -390,14 +401,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         ]
         .iter()
         .enumerate()
-        .map(|(i, h)| {
-            let indicator = if i == 1 {
-                sort_indicator(SortField::Cost)
-            } else {
-                ""
-            };
-            format!("{}{}", h, indicator)
-        })
+        .map(|(i, h)| format!("{}{}", h, sort_column(i).map_or("", sort_indicator)))
         .collect()
     };
 
@@ -460,12 +464,16 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         vec![Constraint::Percentage(60), Constraint::Percentage(40)]
     };
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .column_spacing(COLUMN_SPACING)
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, table_area);
+    app.click_areas
+        .extend(click_areas::sort_headers(table_area, &widths, sort_column));
+    app.click_areas
+        .extend(click_areas::rows(table_area, start..end));
 
     if projects_len > visible_height {
         let scrollbar = app.glyphs.scrollbar();
@@ -480,6 +488,8 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             height: table_area.height,
         };
         frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 

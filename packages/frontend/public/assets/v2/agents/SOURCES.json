@@ -433,6 +433,15 @@
       "source": ".github/assets/client-empryo.png",
       "readme_row": "Empryo",
       "retrieved": "2026-11-18"
+    },
+    "client-sable.webp": {
+      "clients": [
+        "sable"
+      ],
+      "source": ".github/assets/client-sable.png",
+      "readme_row": "Sable",
+      "retrieved": "2026-12-24",
+      "note": "Original placeholder mark; see .github/assets/client-sable.source.md."
     }
   }
 }

@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
@@ -15,7 +15,11 @@ use tokscale_core::GroupBy;
 use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
 
-use super::{DialogContent, DialogResult};
+use super::{line_at, picker_sections, DialogContent, DialogResult};
+
+const HEADER_HEIGHT: u16 = 1;
+/// Each option is a label line and a description line.
+const LINES_PER_OPTION: usize = 2;
 
 pub struct GroupByPickerDialog {
     options: Vec<GroupByOption>,
@@ -88,6 +92,11 @@ impl GroupByPickerDialog {
         }
     }
 
+    fn scroll_start(&self, list: Rect) -> usize {
+        let visible = usize::from(list.height) / LINES_PER_OPTION;
+        super::centered_scroll_start(self.cursor, self.options.len(), visible)
+    }
+
     fn select_current(&mut self) {
         let new_value = self.options[self.cursor].value.clone();
         let changed = *self.selected.borrow() != new_value;
@@ -117,18 +126,9 @@ impl DialogContent for GroupByPickerDialog {
             .borders(Borders::ALL)
             .border_set(glyphs.border)
             .border_style(Style::default().fg(theme.accent));
-        let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(3),
-                Constraint::Length(1),
-            ])
-            .split(inner);
+        let rows = picker_sections(area, HEADER_HEIGHT);
 
         let current = self.selected.borrow();
         let current_display = self
@@ -153,7 +153,12 @@ impl DialogContent for GroupByPickerDialog {
         let list_area = rows[2];
         let mut items: Vec<ListItem> = Vec::new();
 
-        for (i, opt) in self.options.iter().enumerate() {
+        for (i, opt) in self
+            .options
+            .iter()
+            .enumerate()
+            .skip(self.scroll_start(list_area))
+        {
             let is_cursor = i == self.cursor;
             let is_active = *current == opt.value;
 
@@ -227,6 +232,27 @@ impl DialogContent for GroupByPickerDialog {
             _ => DialogResult::None,
         }
     }
+
+    fn handle_mouse(&mut self, event: MouseEvent, area: Rect) -> DialogResult {
+        match event.kind {
+            MouseEventKind::ScrollUp => self.handle_key(KeyCode::Up),
+            MouseEventKind::ScrollDown => self.handle_key(KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let list = picker_sections(area, HEADER_HEIGHT)[2];
+                match line_at(list, event)
+                    .map(|line| self.scroll_start(list) + line / LINES_PER_OPTION)
+                {
+                    Some(option) if option < self.options.len() => {
+                        self.cursor = option;
+                        self.select_current();
+                        DialogResult::Close
+                    }
+                    _ => DialogResult::None,
+                }
+            }
+            _ => DialogResult::None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +293,49 @@ mod tests {
         dialog.select_current();
         assert_eq!(*selected.borrow(), GroupBy::MachineModel);
         assert!(*needs_reload.borrow());
+    }
+
+    #[test]
+    fn clicking_either_line_of_an_option_chooses_it() {
+        let area = Rect::new(0, 0, 52, 20);
+        for (needle, expected) in [
+            ("Machine + Model", GroupBy::MachineModel),
+            ("One row per session_id and model", GroupBy::Session),
+        ] {
+            let mut dialog = picker(GroupBy::Model);
+            let click = super::super::tests::click_on(&dialog, area, needle);
+            assert!(matches!(
+                dialog.handle_mouse(click, area),
+                DialogResult::Close
+            ));
+            assert_eq!(*dialog.selected.borrow(), expected);
+            assert!(*dialog.needs_reload.borrow());
+        }
+
+        let mut dialog = picker(GroupBy::Model);
+        let mut click = super::super::tests::click_on(&dialog, area, "---");
+        assert!(matches!(
+            dialog.handle_mouse(click, area),
+            DialogResult::None
+        ));
+        click.row = area.bottom() - 2;
+        assert!(matches!(
+            dialog.handle_mouse(click, area),
+            DialogResult::None
+        ));
+        assert_eq!(*dialog.selected.borrow(), GroupBy::Model);
+    }
+
+    #[test]
+    fn mouse_scroll_reveals_clickable_groups_in_short_terminals() {
+        let area = Rect::new(0, 0, 52, 13);
+        let mut dialog = picker(GroupBy::Model);
+        let mut wheel = super::super::tests::click_on(&dialog, area, "---");
+        wheel.kind = MouseEventKind::ScrollUp;
+        dialog.handle_mouse(wheel, area);
+        let click = super::super::tests::click_on(&dialog, area, "Machine + Model");
+        dialog.handle_mouse(click, area);
+        assert_eq!(*dialog.selected.borrow(), GroupBy::MachineModel);
     }
 
     #[test]

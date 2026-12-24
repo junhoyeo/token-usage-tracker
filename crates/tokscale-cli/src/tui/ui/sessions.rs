@@ -2,6 +2,7 @@ use chrono::{Local, NaiveDateTime, TimeZone};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
+use super::click_areas;
 use super::widgets::{
     display_width, format_cost, format_cost_per_million, format_tokens,
     get_compact_client_display_name, prefix_to_width, total_tokens_cell, truncate_text,
@@ -528,30 +529,28 @@ fn narrow_header_cells(
     has_turn_data: bool,
     sort_indicator: impl Fn(SortField) -> &'static str,
 ) -> Vec<String> {
-    let labels = narrow_header_labels(lang, is_very_narrow, has_turn_data);
-    // The narrow layouts keep their hand-picked indices, and `usize::MAX`
-    // still stands for "this sort has no column here".
-    let (total_idx, cost_idx) = if is_very_narrow {
-        (usize::MAX, 1)
-    } else if has_turn_data {
-        (4, 5)
-    } else {
-        (3, 4)
-    };
-    labels
+    narrow_header_labels(lang, is_very_narrow, has_turn_data)
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            let indicator = if i == total_idx {
-                sort_indicator(SortField::Tokens)
-            } else if i == cost_idx {
-                sort_indicator(SortField::Cost)
-            } else {
-                ""
-            };
+            let indicator =
+                narrow_sort_column(i, is_very_narrow, has_turn_data).map_or("", &sort_indicator);
             format!("{}{}", h, indicator)
         })
         .collect()
+}
+
+/// The sort field whose arrow belongs on narrow header column `index`.
+fn narrow_sort_column(
+    index: usize,
+    is_very_narrow: bool,
+    has_turn_data: bool,
+) -> Option<SortField> {
+    match (index, is_very_narrow, has_turn_data) {
+        (1, true, _) | (5, false, true) | (4, false, false) => Some(SortField::Cost),
+        (4, false, true) | (3, false, false) => Some(SortField::Tokens),
+        _ => None,
+    }
 }
 
 /// The human-readable title when the source client stored one, falling back to
@@ -791,11 +790,18 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         ]
     };
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, inner);
+    let sort_column = |i: usize| match &wide {
+        Some((_, layout)) => layout.chosen.get(i).and_then(|c| c.sort_field()),
+        None => narrow_sort_column(i, is_very_narrow, has_turn_data),
+    };
+    app.click_areas
+        .extend(click_areas::sort_headers(inner, &widths, sort_column));
+    app.click_areas.extend(click_areas::rows(inner, start..end));
 
     if sessions_len > visible_height {
         let scrollbar = app.glyphs.scrollbar();
@@ -803,14 +809,13 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         let mut scrollbar_state =
             viewport_scrollbar_state(sessions_len, scroll_offset, visible_height);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 

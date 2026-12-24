@@ -15,6 +15,7 @@ const noticeFiles = [
   "packages/frontend/src/content/LICENSE.md",
   "packages/frontend/src/content/third-party/models-dev/LICENSE",
   "packages/frontend/src/content/third-party/models-dev/README.md",
+  "packages/frontend/src/lib/wrapped/assets/NOTICES.txt",
 ];
 
 const index = `# Tokscale frontend notices
@@ -25,6 +26,7 @@ Start with the [frontend licensing scope](./packages/frontend/LICENSING.md).
 - [Content-data license and third-party terms](./packages/frontend/src/content/LICENSE.md)
 - [models.dev MIT notice](./packages/frontend/src/content/third-party/models-dev/LICENSE) and [retrieval provenance](./packages/frontend/src/content/third-party/models-dev/README.md)
 - [Cal Sans font license (SIL OFL 1.1)](./packages/frontend/src/app/fonts/OFL.txt)
+- [Slopie Wrapped artwork, drawing code and font notices](./packages/frontend/src/lib/wrapped/assets/NOTICES.txt)
 - [Inherited MIT copyright and permission notice](./LICENSE)
 - [Trademark policy](./TRADEMARKS.md)
 - [Contributor License Agreement](./CLA.md)

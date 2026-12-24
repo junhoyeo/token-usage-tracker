@@ -22,9 +22,8 @@ vi.mock("@/lib/db", async () => {
   const execute = async (query: SQL) => {
     const { sql: text, params } = dialect.sqlToQuery(query);
     state.queries.push(text);
-    // recentIdle: every use is older than the 7-day window. Window queries bind
-    // their start date first, and only "all" starts at the first date with data.
-    const idle = state.recentIdle && params[0] !== "2026-10-01";
+    // Only the all-time window binds this first date. Facts bind hide lists before dates.
+    const idle = state.recentIdle && !params.includes("2026-10-01");
     if (text.includes("WHERE hidden_usage IS NOT NULL")) return []; // nobody hides anything here
     if (text.includes("SELECT revision::text")) {
       if (state.revisionError) throw new Error('relation "explore_cache_revision" does not exist');
@@ -92,6 +91,12 @@ vi.mock("@/lib/db", async () => {
   return { ...schema, db: { execute, delete: remove, transaction: async (cb: (transaction: typeof tx) => Promise<unknown>) => cb(tx) } };
 });
 
+// Keep these tests focused on Next's cache. PostgreSQL transaction coordination
+// is exercised separately with real independent connections.
+vi.mock("@/lib/explore/snapshot", () => ({
+  refreshSnapshot: async (_slot: string, _version: string, _revision: string, compute: () => Promise<unknown>) => compute(),
+}));
+
 // Exercise the installed Next cache, not a mock that simply calls callbacks.
 const require = createRequire(import.meta.url);
 const { IncrementalCache } = require("next/dist/server/lib/incremental-cache/index.js");
@@ -149,8 +154,9 @@ afterEach(() => vi.restoreAllMocks());
 beforeEach(async () => {
   // Millisecond-granularity expiration must be after prior writes. Advance
   // the cache clock deterministically, without sleeping or changing TTLs.
+  // Next stamps writes and expirations with the monotonic clock, so both tick.
   vi.spyOn(Date, "now").mockImplementation(() => ++cacheTime);
-  vi.spyOn(performance, "now").mockImplementation(() => cacheTime - performance.timeOrigin);
+  vi.spyOn(performance, "now").mockImplementation(() => ++cacheTime - performance.timeOrigin);
   state.hidden = false;
   state.deleted = false;
   state.revision = 0;
