@@ -75,7 +75,7 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Billing fields change CachedSourceEntry's positional layout. Copilot's
 // released v12 envelope must reparse rather than decode it as the new layout.
 // Copilot is dispatched by namespace before the other envelope versions.
-const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
+const COPILOT_CACHE_FORMAT_VERSION: u32 = 21;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
 // Store confirmed response IDs outside the shared message layout. This
 // preserves unrelated clients' shards, especially retained Claude history.
@@ -2415,7 +2415,7 @@ fn parser_version(client: ClientId) -> u32 {
         // v15->v16: subtract inclusive reasoning_tokens from output_tokens in
         // Copilot session-store.db and session-state events so reasoning tokens are
         // not double-counted.
-        ClientId::Copilot => 16,
+        ClientId::Copilot => 17,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -3029,6 +3029,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -3126,6 +3127,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -3221,6 +3223,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -3393,6 +3396,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -5299,6 +5303,7 @@ fn read_shard_with_limit_unchecked(
             Vec<(
                 Option<crate::sessions::copilot::CopilotContextProvenance>,
                 bool,
+                Option<crate::sessions::copilot::CopilotRequestEvidence>,
             )>,
         );
         return match bincode::options()
@@ -5311,10 +5316,12 @@ fn read_shard_with_limit_unchecked(
                     if entry.messages.len() != contexts.len() {
                         return ShardReadStatus::Invalid("Copilot context length mismatch".into());
                     }
-                    for (message, (context, incomplete)) in entry.messages.iter_mut().zip(contexts)
+                    for (message, (context, incomplete, request)) in
+                        entry.messages.iter_mut().zip(contexts)
                     {
                         message.copilot_context = context;
                         message.cache_hit_rate_incomplete = incomplete;
+                        message.copilot_request = request;
                     }
                     restored.push(entry);
                 }
@@ -5764,7 +5771,13 @@ fn write_shard_with_limit(
                 let contexts: Vec<_> = entry
                     .messages
                     .iter()
-                    .map(|message| (message.copilot_context, message.cache_hit_rate_incomplete))
+                    .map(|message| {
+                        (
+                            message.copilot_context,
+                            message.cache_hit_rate_incomplete,
+                            message.copilot_request.as_ref(),
+                        )
+                    })
                     .collect();
                 (entry, contexts)
             })
@@ -8554,7 +8567,9 @@ mod tests {
 
     #[test]
     fn copilot_context_cache_round_trip_and_legacy_rejection() {
-        use crate::sessions::copilot::{ContextOrigin, CopilotContextProvenance};
+        use crate::sessions::copilot::{
+            ContextOrigin, CopilotContextProvenance, CopilotRequestEvidence,
+        };
         let dir = TempDir::new().unwrap();
         let source = dir.path().join("source.jsonl");
         fs::write(&source, "{}").unwrap();
@@ -8572,6 +8587,10 @@ mod tests {
             crate::sessions::BillingIdentityOrigin::ExplicitRecord,
         );
         entry.messages[0].cache_hit_rate_incomplete = true;
+        entry.messages[0].copilot_request = Some(CopilotRequestEvidence {
+            id: Some("request-id".into()),
+            completed_at: Some(1_765_000_000_000),
+        });
         entry.messages[0].pricing_model_id = Some("raw-model".into());
         entry.messages[0].estimate_status = crate::sessions::EstimateStatus::CurrentEstimate;
         write_shard_with_limit(&path, identity, &[entry.clone()], MAX_CACHE_SHARD_BYTES).unwrap();
@@ -8648,7 +8667,11 @@ mod tests {
             payload: bincode::options()
                 .serialize(&vec![(
                     entry,
-                    Vec::<(Option<CopilotContextProvenance>, bool)>::new(),
+                    Vec::<(
+                        Option<CopilotContextProvenance>,
+                        bool,
+                        Option<CopilotRequestEvidence>,
+                    )>::new(),
                 )])
                 .unwrap(),
         };
@@ -8661,7 +8684,7 @@ mod tests {
 
     #[test]
     fn test_copilot_parser_version_invalidates_pre_coverage_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 16);
+        assert_eq!(parser_version(ClientId::Copilot), 17);
     }
 
     #[test]

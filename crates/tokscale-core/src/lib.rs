@@ -4234,11 +4234,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
     for message in &mut all_messages {
         apply_pricing_if_available(message, pricing);
     }
-    let copilot_otel_sessions: HashSet<SharedStr> = all_messages
-        .iter()
-        .filter(|message| message.client == "copilot")
-        .map(|message| message.session_id.clone())
-        .collect();
+    let mut copilot_otel_coverage =
+        sessions::copilot_session_state::OtelCoverage::new(&all_messages);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         let mut desktop_msgs = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
@@ -4246,7 +4243,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         all_messages.extend(
             desktop_msgs
                 .into_iter()
-                .filter(|message| !copilot_otel_sessions.contains(&message.session_id))
+                .filter(|message| !copilot_otel_coverage.contains_session(&message.session_id))
                 .map(|mut message| {
                     copilot_desktop_sessions.insert(message.session_id.clone());
                     apply_pricing_if_available(&mut message, pricing);
@@ -4254,61 +4251,46 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }),
         );
     }
-    let mut copilot_source_reads = SourceReadSummary::default();
     // The native parsers below report partial reads. Other Copilot lanes do
     // not yet do so; a mixed scan can submit growth but cannot prove a recount.
     let mut copilot_proof = (scan_result.get(ClientId::Copilot).is_empty()
         && scan_result.copilot_desktop_db.is_none()
         && scan_result.copilot_vscode_sessions.is_empty())
     .then(CopilotRecountBuilder::default);
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        let (state_rows, read_ok) =
-            sessions::copilot_session_state::parse_copilot_session_state_with_coverage(file_path);
-        copilot_source_reads.discovered += 1;
-        copilot_source_reads.unreadable += usize::from(!read_ok);
-        for sessions::copilot_session_state::CopilotUsage {
-            mut message,
-            duplicated_output,
-        } in state_rows
-        {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
-            {
-                continue;
-            }
-            copilot_cli_turn_timestamps
-                .entry(message.session_id.clone())
-                .or_default()
-                .push(message.timestamp);
-            machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
-            apply_pricing_if_available(&mut message, pricing);
-            if let Some(proof) = &mut copilot_proof {
-                proof.record(&message, duplicated_output, &flush_context);
-            }
-            all_messages.push(message);
-        }
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
+    let (copilot_cli_turn_index, mut copilot_source_reads) = copilot_otel_coverage
+        .visit_session_state(
+            &scan_result.copilot_session_state_files,
+            &copilot_desktop_sessions,
+            |file_path, usage| {
+                let sessions::copilot_session_state::CopilotUsage {
+                    mut message,
+                    duplicated_output,
+                } = usage;
+                machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
+                apply_pricing_if_available(&mut message, pricing);
+                if let Some(proof) = &mut copilot_proof {
+                    proof.record(&message, duplicated_output, &flush_context);
+                }
+                all_messages.push(message);
+            },
+        );
     if let Some(db_path) = &scan_result.copilot_session_store_db {
         let (store_rows, read_ok) =
             sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
         copilot_source_reads.discovered += 1;
         copilot_source_reads.unreadable += usize::from(!read_ok);
-        for sessions::copilot_session_state::CopilotUsage {
-            mut message,
-            duplicated_output,
-        } in store_rows
-        {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
+        for usage in store_rows {
+            let message = &usage.message;
+            if copilot_desktop_sessions.contains(&message.session_id)
+                || copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp)
+                || copilot_otel_coverage.overlaps(&usage)
             {
                 continue;
             }
-            if copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp) {
-                continue;
-            }
+            let sessions::copilot_session_state::CopilotUsage {
+                mut message,
+                duplicated_output,
+            } = usage;
             machine_labeler.label_messages(db_path, std::slice::from_mut(&mut message));
             apply_pricing_if_available(&mut message, pricing);
             if let Some(proof) = &mut copilot_proof {
@@ -8973,51 +8955,35 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         })
         .collect();
     copilot_unified_msgs = sessions::copilot::merge_copilot_messages(copilot_unified_msgs);
-    let copilot_otel_sessions: HashSet<SharedStr> = copilot_unified_msgs
-        .iter()
-        .map(|message| message.session_id.clone())
-        .collect();
+    let mut copilot_otel_coverage =
+        sessions::copilot_session_state::OtelCoverage::new(&copilot_unified_msgs);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         for message in sessions::copilot_desktop::parse_copilot_desktop_db(db_path)
             .into_iter()
-            .filter(|message| !copilot_otel_sessions.contains(&message.session_id))
+            .filter(|message| !copilot_otel_coverage.contains_session(&message.session_id))
         {
             copilot_desktop_sessions.insert(message.session_id.clone());
             copilot_unified_msgs.push(message);
         }
     }
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        for message in sessions::copilot_session_state::parse_copilot_session_state_file(file_path)
-            .into_iter()
-            .filter(|message| {
-                !copilot_otel_sessions.contains(&message.session_id)
-                    && !copilot_desktop_sessions.contains(&message.session_id)
-            })
-        {
-            copilot_cli_turn_timestamps
-                .entry(message.session_id.clone())
-                .or_default()
-                .push(message.timestamp);
-            copilot_unified_msgs.push(message);
-        }
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
+    let (copilot_cli_turn_index, _) = copilot_otel_coverage.visit_session_state(
+        &scan_result.copilot_session_state_files,
+        &copilot_desktop_sessions,
+        |_, usage| copilot_unified_msgs.push(usage.message),
+    );
     if let Some(db_path) = &scan_result.copilot_session_store_db {
-        let session_store_msgs =
-            sessions::copilot_session_store::parse_copilot_session_store_db(db_path);
-        for message in session_store_msgs {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
+        let (store_rows, _) =
+            sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
+        for usage in store_rows {
+            let message = &usage.message;
+            if copilot_desktop_sessions.contains(&message.session_id)
+                || copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp)
+                || copilot_otel_coverage.overlaps(&usage)
             {
                 continue;
             }
-            if copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp) {
-                continue;
-            }
-            copilot_unified_msgs.push(message);
+            copilot_unified_msgs.push(usage.message);
         }
     }
     {
@@ -10962,6 +10928,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         pricing_model_id: msg.pricing_model_id.clone(),
         estimate_status: msg.estimate_status,
         copilot_context: None,
+        copilot_request: None,
         claude_entry_uuid: Default::default(),
         codex_response_id: None,
         grok_snapshot_updated_at: None,
@@ -12460,6 +12427,153 @@ mod tests {
         direct_rows.sort_unstable();
         assert_eq!(direct_rows, streamed_rows);
         assert_eq!(direct.counts.get(ClientId::Copilot), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_partial_otel_preserves_native_requests_in_both_scan_paths() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let copilot_dir = source_home.path().join(".copilot");
+        let event_dir = copilot_dir.join("session-state/mixed");
+        let otel_dir = copilot_dir.join("otel");
+        std::fs::create_dir_all(&event_dir).unwrap();
+        std::fs::create_dir_all(&otel_dir).unwrap();
+        std::fs::write(
+            event_dir.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","data":{"sessionId":"mixed"}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:00:00Z","data":{"usage":{"model":"gpt-4o","inputTokens":10,"serviceRequestId":"before","copilotUsage":{"totalNanoAiu":50000000000}}}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00.100Z","data":{"usage":{"model":"gpt-4.1","inputTokens":20,"serviceRequestId":"overlap"}}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":30,"serviceRequestId":"parallel"}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let span = |session, trace, input, request_id| {
+            serde_json::json!({
+                "type": "span", "name": "chat", "traceId": trace, "spanId": "chat",
+                "startTime": [1793534459, 0], "endTime": [1793534460, 0],
+                "attributes": {
+                    "gen_ai.operation.name": "chat", "gen_ai.conversation.id": session,
+                    "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": input,
+                    "github.copilot.service_request_id": request_id
+                }
+            })
+        };
+        let exact = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35,"serviceRequestId":"exact"}}}"#;
+        let parallel = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35}}}"#;
+        for (session, first, second) in [
+            ("exact-first", exact, parallel),
+            ("exact-last", parallel, exact),
+        ] {
+            std::fs::write(
+                copilot_dir.join(format!("session-state/{session}.jsonl")),
+                format!("{first}\n{second}\n"),
+            )
+            .unwrap();
+        }
+        // The summary covers only the middle turn. The earlier native request
+        // must survive even though a later chat shares this session.
+        let summary = serde_json::json!({
+            "type": "span", "name": "invoke_agent", "traceId": "trace-summary", "spanId": "agent",
+            "startTime": [1793534429, 0], "endTime": [1793534431, 0],
+            "attributes": {
+                "gen_ai.operation.name": "invoke_agent", "gen_ai.conversation.id": "aggregate",
+                "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": 12
+            }
+        });
+        let spans = [
+            span("mixed", "trace-a", 30, "overlap"),
+            span("store-only", "trace-b", 40, "store-overlap"),
+            span("exact-first", "trace-first", 35, "exact"),
+            span("exact-last", "trace-last", 35, "exact"),
+            summary,
+            span("aggregate", "trace-chat", 13, "chat"),
+        ];
+        std::fs::write(
+            otel_dir.join("partial.jsonl"),
+            spans.map(|row| row.to_string()).join("\n"),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, created_at TEXT);
+             CREATE TABLE assistant_usage_events (
+                 id INTEGER PRIMARY KEY, session_id TEXT, turn_index INTEGER,
+                 model TEXT, copilot_usage_model TEXT, input_tokens INTEGER,
+                 output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                 reasoning_tokens INTEGER, total_nano_aiu INTEGER, duration_ms INTEGER,
+                 created_at TEXT
+             );
+             INSERT INTO assistant_usage_events (session_id, model, input_tokens, created_at)
+             VALUES ('mixed', 'gpt-4.1', 20, '2026-11-01T12:01:00.105Z'),
+                    ('aggregate', 'gpt-4.1', 11, '2026-11-01T12:00:00Z'),
+                    ('aggregate', 'gpt-4.1', 12, '2026-11-01T12:00:30Z'),
+                    ('aggregate', 'gpt-4.1', 13, '2026-11-01T12:01:00Z'),
+                    ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 50, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 60, '2026-11-01T12:02:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let expected = vec![
+            ("aggregate".into(), "gpt-4.1".into(), 11),
+            ("aggregate".into(), "gpt-4.1".into(), 12),
+            ("aggregate".into(), "gpt-4.1".into(), 13),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
+            ("mixed".into(), "gpt-4.1".into(), 30),
+            ("mixed".into(), "gpt-4.1".into(), 30),
+            ("mixed".into(), "gpt-4o".into(), 10),
+            ("store-only".into(), "gpt-4.1".into(), 40),
+            ("store-only".into(), "gpt-4.1".into(), 40),
+            ("store-only".into(), "gpt-4.1".into(), 50),
+            ("store-only".into(), "gpt-4.1".into(), 60),
+        ];
+        let clients = ["copilot".to_string()];
+        for pass in ["cold", "warm"] {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &clients,
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            let mut rows: Vec<_> = messages
+                .iter()
+                .map(|m| (m.session_id.clone(), m.model_id.clone(), m.tokens.input))
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected, "{pass}");
+            assert!(messages
+                .iter()
+                .any(|m| m.model_id == "gpt-4o" && m.cost == 0.5));
+        }
+
+        let direct = parse_local_clients(LocalParseOptions {
+            home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(clients.to_vec()),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: scanner::ScannerSettings::default(),
+        })
+        .unwrap();
+        let mut rows: Vec<_> = direct
+            .messages
+            .into_iter()
+            .map(|m| (m.session_id, m.model_id, m.input))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "direct");
+        assert_eq!(direct.counts.get(ClientId::Copilot), expected.len() as i32);
     }
 
     #[test]

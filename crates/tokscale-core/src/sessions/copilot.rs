@@ -5,7 +5,7 @@
 //! aggregate agent records are only used as a fallback to avoid double counting.
 
 use super::utils::{file_modified_timestamp_ms, for_each_json_line};
-use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use super::{normalize_workspace_key, workspace_label_from_key, SharedStr, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde_json::{Map, Value};
@@ -132,6 +132,12 @@ pub struct CopilotContextProvenance {
     pub workspace: Option<WorkspaceRank>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CopilotRequestEvidence {
+    pub(crate) id: Option<SharedStr>,
+    pub(crate) completed_at: Option<i64>,
+}
+
 /// How a workspace was identified, weakest first.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -170,6 +176,7 @@ struct CopilotUsageCandidate {
     source: CopilotUsageSource,
     trace_id: Option<String>,
     response_id: Option<String>,
+    request_id: Option<SharedStr>,
     model: String,
     provider_id: String,
     session_id: String,
@@ -196,6 +203,7 @@ struct PendingUsageCandidate {
     trace_id: Option<String>,
     span_id: Option<String>,
     response_id: Option<String>,
+    request_id: Option<SharedStr>,
     /// The record's own model attribute; the trace's model fills in when
     /// absent.
     model: Option<String>,
@@ -314,6 +322,7 @@ impl PendingUsageCandidate {
             source: self.source,
             trace_id: self.trace_id,
             response_id: self.response_id,
+            request_id: self.request_id,
             model,
             provider_id,
             session_id,
@@ -360,6 +369,20 @@ impl CopilotUsageCandidate {
             message.set_workspace(Some(workspace.key), workspace.label);
         }
         message.copilot_context = Some(context);
+        if matches!(
+            self.source,
+            CopilotUsageSource::ChatSpan | CopilotUsageSource::InferenceLog
+        ) {
+            message.copilot_request = Some(CopilotRequestEvidence {
+                id: self.request_id,
+                completed_at: match self.source {
+                    CopilotUsageSource::InferenceLog => {
+                        self.end_timestamp_ms.or(self.start_timestamp_ms)
+                    }
+                    _ => self.end_timestamp_ms,
+                },
+            });
+        }
         message.cache_hit_rate_incomplete = self.cache_hit_rate_incomplete;
         message
     }
@@ -379,6 +402,7 @@ impl CopilotUsageCandidate {
             (current, candidate) => current.or(candidate),
         };
         self.end_timestamp_ms = self.end_timestamp_ms.max(duplicate.end_timestamp_ms);
+        self.request_id = preferred_request_id(self.request_id.take(), duplicate.request_id);
         self.timestamp_ms = self.start_timestamp_ms.unwrap_or(fallback_timestamp_ms);
         self.duration_ms = self
             .start_timestamp_ms
@@ -724,6 +748,8 @@ fn candidate_from_attributes(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    let request_id = first_non_empty_attr(attributes, &["github.copilot.service_request_id"])
+        .map(SharedStr::from);
 
     let model = first_non_empty_attr(attributes, MODEL_ATTRS).map(str::to_string);
     let session_id = best_session_attr(attributes).map(|(session_id, _)| session_id.to_string());
@@ -754,6 +780,7 @@ fn candidate_from_attributes(
         trace_id,
         span_id,
         response_id,
+        request_id,
         model,
         session_id,
         turn_index,
@@ -1336,6 +1363,14 @@ pub(crate) fn merge_copilot_messages(mut messages: Vec<UnifiedMessage>) -> Vec<U
             );
             existing.duration_ms = existing.duration_ms.max(message.duration_ms);
             merge_message_workspace(existing, &message);
+            if let Some(other) = message.copilot_request {
+                if let Some(request) = &mut existing.copilot_request {
+                    request.id = preferred_request_id(request.id.take(), other.id);
+                    request.completed_at = request.completed_at.max(other.completed_at);
+                } else {
+                    existing.copilot_request = Some(other);
+                }
+            }
             // These OTEL rows have no provider-reported cost. The cached
             // lane must price the merged usage, not either earlier snapshot.
             existing.cost = 0.0;
@@ -1349,6 +1384,13 @@ pub(crate) fn merge_copilot_messages(mut messages: Vec<UnifiedMessage>) -> Vec<U
     // Enrichment may change the sort fields, so canonicalize the result too.
     merged.sort_by(compare_messages);
     merged
+}
+
+fn preferred_request_id(a: Option<SharedStr>, b: Option<SharedStr>) -> Option<SharedStr> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn dedup_key(
@@ -3011,6 +3053,7 @@ mod tests {
             source: CopilotUsageSource::ChatSpan,
             trace_id: Some("trace-merge-helper".to_string()),
             response_id: None,
+            request_id: None,
             model: "primary-model".to_string(),
             provider_id: "primary-provider".to_string(),
             session_id: "primary-session".to_string(),
@@ -3042,6 +3085,7 @@ mod tests {
             source: CopilotUsageSource::AgentSummarySpan,
             trace_id: Some("trace-duplicate".to_string()),
             response_id: Some("response-duplicate".to_string()),
+            request_id: None,
             model: "duplicate-model".to_string(),
             provider_id: "duplicate-provider".to_string(),
             session_id: "duplicate-session".to_string(),

@@ -3,6 +3,7 @@
 //! Copilot CLI writes per-turn usage to `~/.copilot/session-store.db` table
 //! `assistant_usage_events`. This is a different schema from Desktop `data.db`.
 
+use super::copilot::CopilotRequestEvidence;
 use super::copilot_session_state::{inclusive_output_details, CopilotUsage};
 use super::utils::{open_readonly_sqlite_opt, parse_timestamp_str, sqlite_for_each_row_on};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
@@ -146,10 +147,8 @@ fn usage_event_to_message(event: UsageEvent, inclusive: bool) -> Option<CopilotU
     let provider_id = inferred_provider_from_model(&model_id)
         .unwrap_or("github-copilot")
         .to_string();
-    let timestamp = event
-        .created_at
-        .as_deref()
-        .and_then(parse_timestamp_str)
+    let completed_at = event.created_at.as_deref().and_then(parse_timestamp_str);
+    let timestamp = completed_at
         .or_else(|| {
             event
                 .session_created_at
@@ -188,6 +187,10 @@ fn usage_event_to_message(event: UsageEvent, inclusive: bool) -> Option<CopilotU
         Some(dedup_key),
     );
     message.duration_ms = event.duration_ms;
+    message.copilot_request = Some(CopilotRequestEvidence {
+        id: None,
+        completed_at,
+    });
     if nano_aiu > 0 {
         message.mark_provider_reported_cost();
     }
