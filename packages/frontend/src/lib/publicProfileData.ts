@@ -218,6 +218,7 @@ async function getPublicProfileData(
   period: ProfilePeriod,
   customRange: ReportDateRange | null,
   now: Date,
+  privacyRevision?: string,
 ) {
   // One clock reading for the whole request, so a UTC midnight crossed
   // mid-request cannot put the query and the window on different days.
@@ -426,6 +427,7 @@ async function getPublicProfileData(
               user.id,
               rankingRange.start,
               rankingRange.end,
+              ...(privacyRevision ? [privacyRevision] : []),
             ],
             {
               revalidate: 60,
@@ -962,6 +964,7 @@ export async function loadPublicProfileForPage(
   username: string,
   period: PublicProfilePeriod,
   customRange: ReportDateRange | null = null,
+  privacyRevision?: string,
 ): Promise<PublicProfilePageResult> {
   try {
     const user = await resolvePublicUsernameOwner(db, username);
@@ -978,7 +981,7 @@ export async function loadPublicProfileForPage(
     const utcDateKey =
       period === "all" ? "all" : toUtcDateString(getUtcToday(now));
     const data = await unstable_cache(
-      () => getPublicProfileData(user, period, customRange, now),
+      () => getPublicProfileData(user, period, customRange, now, privacyRevision),
       [
         "public-profile-page",
         user.id,
@@ -986,6 +989,7 @@ export async function loadPublicProfileForPage(
         period,
         utcDateKey,
         ...(customRange ? [customRange.start, customRange.end] : []),
+        ...(privacyRevision ? [privacyRevision] : []),
       ],
       {
         revalidate: 60,

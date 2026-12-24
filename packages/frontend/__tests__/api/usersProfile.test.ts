@@ -244,6 +244,18 @@ describe("public profile page cache", () => {
 });
 
 describe("public profile page cache (custom range)", () => {
+  it("separates cached annual reads across privacy changes", async () => {
+    unstableCacheMock.mockImplementation(() => async () => ({}));
+    const range = { start: "2026-01-01", end: "2026-12-31" };
+    for (const revision of ["23", "24"]) {
+      mockState.pushSelectResult([{ id: "user-alice", username: "alice" }]);
+      await loadPublicProfileForPage("alice", "custom", range, revision);
+      expect(unstableCacheMock).toHaveBeenLastCalledWith(
+        expect.any(Function), expect.arrayContaining([range.start, range.end, revision]), expect.any(Object),
+      );
+    }
+  });
+
   it("keys a custom window by its dates", async () => {
     unstableCacheMock.mockImplementation(
       () => async () => ({ kind: "error", status: 599 }),
