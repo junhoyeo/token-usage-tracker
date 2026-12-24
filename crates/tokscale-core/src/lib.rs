@@ -4234,11 +4234,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
     for message in &mut all_messages {
         apply_pricing_if_available(message, pricing);
     }
-    let copilot_otel_sessions: HashSet<SharedStr> = all_messages
-        .iter()
-        .filter(|message| message.client == "copilot")
-        .map(|message| message.session_id.clone())
-        .collect();
+    let mut copilot_otel_coverage =
+        sessions::copilot_session_state::OtelCoverage::new(&all_messages);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         let mut desktop_msgs = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
@@ -4246,7 +4243,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         all_messages.extend(
             desktop_msgs
                 .into_iter()
-                .filter(|message| !copilot_otel_sessions.contains(&message.session_id))
+                .filter(|message| !copilot_otel_coverage.contains_session(&message.session_id))
                 .map(|mut message| {
                     copilot_desktop_sessions.insert(message.session_id.clone());
                     apply_pricing_if_available(&mut message, pricing);
@@ -4254,61 +4251,46 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }),
         );
     }
-    let mut copilot_source_reads = SourceReadSummary::default();
     // The native parsers below report partial reads. Other Copilot lanes do
     // not yet do so; a mixed scan can submit growth but cannot prove a recount.
     let mut copilot_proof = (scan_result.get(ClientId::Copilot).is_empty()
         && scan_result.copilot_desktop_db.is_none()
         && scan_result.copilot_vscode_sessions.is_empty())
     .then(CopilotRecountBuilder::default);
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        let (state_rows, read_ok) =
-            sessions::copilot_session_state::parse_copilot_session_state_with_coverage(file_path);
-        copilot_source_reads.discovered += 1;
-        copilot_source_reads.unreadable += usize::from(!read_ok);
-        for sessions::copilot_session_state::CopilotUsage {
-            mut message,
-            duplicated_output,
-        } in state_rows
-        {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
-            {
-                continue;
-            }
-            copilot_cli_turn_timestamps
-                .entry(message.session_id.clone())
-                .or_default()
-                .push(message.timestamp);
-            machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
-            apply_pricing_if_available(&mut message, pricing);
-            if let Some(proof) = &mut copilot_proof {
-                proof.record(&message, duplicated_output, &flush_context);
-            }
-            all_messages.push(message);
-        }
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
+    let (copilot_cli_turn_index, mut copilot_source_reads) = copilot_otel_coverage
+        .visit_session_state(
+            &scan_result.copilot_session_state_files,
+            &copilot_desktop_sessions,
+            |file_path, usage| {
+                let sessions::copilot_session_state::CopilotUsage {
+                    mut message,
+                    duplicated_output,
+                } = usage;
+                machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
+                apply_pricing_if_available(&mut message, pricing);
+                if let Some(proof) = &mut copilot_proof {
+                    proof.record(&message, duplicated_output, &flush_context);
+                }
+                all_messages.push(message);
+            },
+        );
     if let Some(db_path) = &scan_result.copilot_session_store_db {
         let (store_rows, read_ok) =
             sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
         copilot_source_reads.discovered += 1;
         copilot_source_reads.unreadable += usize::from(!read_ok);
-        for sessions::copilot_session_state::CopilotUsage {
-            mut message,
-            duplicated_output,
-        } in store_rows
-        {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
+        for usage in store_rows {
+            let message = &usage.message;
+            if copilot_desktop_sessions.contains(&message.session_id)
+                || copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp)
+                || copilot_otel_coverage.overlaps(&usage)
             {
                 continue;
             }
-            if copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp) {
-                continue;
-            }
+            let sessions::copilot_session_state::CopilotUsage {
+                mut message,
+                duplicated_output,
+            } = usage;
             machine_labeler.label_messages(db_path, std::slice::from_mut(&mut message));
             apply_pricing_if_available(&mut message, pricing);
             if let Some(proof) = &mut copilot_proof {
@@ -4855,7 +4837,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 .iter()
                 .chain(openclaw_transcripts.iter().copied()),
         );
-        let openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
+        let mut openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
             .openclaw_dbs
             .par_iter()
             .map(|db_path| {
@@ -4879,7 +4861,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 (db_path.clone(), outcome)
             })
             .collect();
-        let openclaw_jsonl_outcomes: Vec<(PathBuf, CachedParseOutcome)> = openclaw_transcripts
+        let mut openclaw_jsonl_outcomes: Vec<(PathBuf, CachedParseOutcome)> = openclaw_transcripts
             .par_iter()
             .map(|path| {
                 let mut outcome = load_or_parse_source(
@@ -4893,9 +4875,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 ((*path).clone(), outcome)
             })
             .collect();
+        sessions::openclaw::apply_session_titles(
+            openclaw_db_outcomes
+                .iter_mut()
+                .map(|(path, outcome)| (path.as_path(), outcome.messages.as_mut_slice())),
+            openclaw_jsonl_outcomes
+                .iter_mut()
+                .map(|(path, outcome)| (path.as_path(), outcome.messages.as_mut_slice())),
+        );
         let mut openclaw_seen: HashSet<String> = HashSet::new();
-        // Codex thread id -> the OpenClaw session that mirrored it.
-        let mut mirrored_thread_sessions: HashMap<String, String> = HashMap::new();
+        // Codex thread id -> the OpenClaw session that mirrored it and its title.
+        let mut mirrored_thread_sessions = HashMap::new();
         for (path, outcome) in openclaw_db_outcomes
             .into_iter()
             .chain(openclaw_jsonl_outcomes)
@@ -4906,9 +4896,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     .as_deref()
                     .and_then(sessions::openclaw::codex_mirror_turn_from_dedup_key)
                 {
-                    mirrored_thread_sessions
+                    let (session_id, title) = mirrored_thread_sessions
                         .entry(mirror.thread.to_string())
-                        .or_insert_with(|| message.session_id.to_string());
+                        .or_insert_with(|| {
+                            (message.session_id.clone(), message.session_title.clone())
+                        });
+                    // Keep the first session ID, but only show a title all mirrors agree on.
+                    if *session_id != message.session_id || *title != message.session_title {
+                        *title = None;
+                    }
                     if recorded_codex_turns.covers(mirror.thread, mirror.turn) {
                         continue;
                     }
@@ -4924,11 +4920,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
         for mut message in rollout_messages {
-            if let Some(session_id) = mirrored_thread_sessions
-                .get(message.session_id.as_str())
-                .cloned()
+            if let Some((session_id, title)) =
+                mirrored_thread_sessions.get(message.session_id.as_str())
             {
-                message.session_id = session_id.into();
+                message.session_id.clone_from(session_id);
+                message.session_title.clone_from(title);
             }
             if should_keep_deduped_message(&mut openclaw_seen, &message) {
                 all_messages.push(message);
@@ -5434,6 +5430,19 @@ fn parse_all_messages_streaming<S: MessageSink>(
         &machine_labeler,
         ClientId::Empryo,
         sessions::empryo::parse_empryo_file,
+    );
+
+    // Sable's usage log is a single append-only file; rows carry a stable
+    // event id, so the dedup pass collapses copies of the log synced between
+    // machines.
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::Sable,
+        sessions::sable::parse_sable_file,
     );
 
     // Muse Code `model_completed` records carry usage but never a cost, so
@@ -8973,51 +8982,35 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         })
         .collect();
     copilot_unified_msgs = sessions::copilot::merge_copilot_messages(copilot_unified_msgs);
-    let copilot_otel_sessions: HashSet<SharedStr> = copilot_unified_msgs
-        .iter()
-        .map(|message| message.session_id.clone())
-        .collect();
+    let mut copilot_otel_coverage =
+        sessions::copilot_session_state::OtelCoverage::new(&copilot_unified_msgs);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         for message in sessions::copilot_desktop::parse_copilot_desktop_db(db_path)
             .into_iter()
-            .filter(|message| !copilot_otel_sessions.contains(&message.session_id))
+            .filter(|message| !copilot_otel_coverage.contains_session(&message.session_id))
         {
             copilot_desktop_sessions.insert(message.session_id.clone());
             copilot_unified_msgs.push(message);
         }
     }
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        for message in sessions::copilot_session_state::parse_copilot_session_state_file(file_path)
-            .into_iter()
-            .filter(|message| {
-                !copilot_otel_sessions.contains(&message.session_id)
-                    && !copilot_desktop_sessions.contains(&message.session_id)
-            })
-        {
-            copilot_cli_turn_timestamps
-                .entry(message.session_id.clone())
-                .or_default()
-                .push(message.timestamp);
-            copilot_unified_msgs.push(message);
-        }
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
+    let (copilot_cli_turn_index, _) = copilot_otel_coverage.visit_session_state(
+        &scan_result.copilot_session_state_files,
+        &copilot_desktop_sessions,
+        |_, usage| copilot_unified_msgs.push(usage.message),
+    );
     if let Some(db_path) = &scan_result.copilot_session_store_db {
-        let session_store_msgs =
-            sessions::copilot_session_store::parse_copilot_session_store_db(db_path);
-        for message in session_store_msgs {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
+        let (store_rows, _) =
+            sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
+        for usage in store_rows {
+            let message = &usage.message;
+            if copilot_desktop_sessions.contains(&message.session_id)
+                || copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp)
+                || copilot_otel_coverage.overlaps(&usage)
             {
                 continue;
             }
-            if copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp) {
-                continue;
-            }
-            copilot_unified_msgs.push(message);
+            copilot_unified_msgs.push(usage.message);
         }
     }
     {
@@ -9596,6 +9589,21 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let empryo_count = summed_parsed_message_count(&empryo_msgs);
     counts.set(ClientId::Empryo, empryo_count);
     messages.extend(empryo_msgs);
+
+    let sable_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::Sable)
+        .par_iter()
+        .flat_map(|path| sessions::sable::parse_sable_file(path))
+        .collect();
+    let mut sable_seen: HashSet<String> = HashSet::new();
+    let sable_msgs: Vec<ParsedMessage> = sable_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut sable_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let sable_count = summed_parsed_message_count(&sable_msgs);
+    counts.set(ClientId::Sable, sable_count);
+    messages.extend(sable_msgs);
 
     let muse_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Muse)
@@ -10962,6 +10970,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         pricing_model_id: msg.pricing_model_id.clone(),
         estimate_status: msg.estimate_status,
         copilot_context: None,
+        copilot_request: None,
         claude_entry_uuid: Default::default(),
         codex_response_id: None,
         grok_snapshot_updated_at: None,
@@ -12460,6 +12469,153 @@ mod tests {
         direct_rows.sort_unstable();
         assert_eq!(direct_rows, streamed_rows);
         assert_eq!(direct.counts.get(ClientId::Copilot), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_partial_otel_preserves_native_requests_in_both_scan_paths() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let copilot_dir = source_home.path().join(".copilot");
+        let event_dir = copilot_dir.join("session-state/mixed");
+        let otel_dir = copilot_dir.join("otel");
+        std::fs::create_dir_all(&event_dir).unwrap();
+        std::fs::create_dir_all(&otel_dir).unwrap();
+        std::fs::write(
+            event_dir.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","data":{"sessionId":"mixed"}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:00:00Z","data":{"usage":{"model":"gpt-4o","inputTokens":10,"serviceRequestId":"before","copilotUsage":{"totalNanoAiu":50000000000}}}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00.100Z","data":{"usage":{"model":"gpt-4.1","inputTokens":20,"serviceRequestId":"overlap"}}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":30,"serviceRequestId":"parallel"}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let span = |session, trace, input, request_id| {
+            serde_json::json!({
+                "type": "span", "name": "chat", "traceId": trace, "spanId": "chat",
+                "startTime": [1793534459, 0], "endTime": [1793534460, 0],
+                "attributes": {
+                    "gen_ai.operation.name": "chat", "gen_ai.conversation.id": session,
+                    "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": input,
+                    "github.copilot.service_request_id": request_id
+                }
+            })
+        };
+        let exact = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35,"serviceRequestId":"exact"}}}"#;
+        let parallel = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35}}}"#;
+        for (session, first, second) in [
+            ("exact-first", exact, parallel),
+            ("exact-last", parallel, exact),
+        ] {
+            std::fs::write(
+                copilot_dir.join(format!("session-state/{session}.jsonl")),
+                format!("{first}\n{second}\n"),
+            )
+            .unwrap();
+        }
+        // The summary covers only the middle turn. The earlier native request
+        // must survive even though a later chat shares this session.
+        let summary = serde_json::json!({
+            "type": "span", "name": "invoke_agent", "traceId": "trace-summary", "spanId": "agent",
+            "startTime": [1793534429, 0], "endTime": [1793534431, 0],
+            "attributes": {
+                "gen_ai.operation.name": "invoke_agent", "gen_ai.conversation.id": "aggregate",
+                "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": 12
+            }
+        });
+        let spans = [
+            span("mixed", "trace-a", 30, "overlap"),
+            span("store-only", "trace-b", 40, "store-overlap"),
+            span("exact-first", "trace-first", 35, "exact"),
+            span("exact-last", "trace-last", 35, "exact"),
+            summary,
+            span("aggregate", "trace-chat", 13, "chat"),
+        ];
+        std::fs::write(
+            otel_dir.join("partial.jsonl"),
+            spans.map(|row| row.to_string()).join("\n"),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, created_at TEXT);
+             CREATE TABLE assistant_usage_events (
+                 id INTEGER PRIMARY KEY, session_id TEXT, turn_index INTEGER,
+                 model TEXT, copilot_usage_model TEXT, input_tokens INTEGER,
+                 output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                 reasoning_tokens INTEGER, total_nano_aiu INTEGER, duration_ms INTEGER,
+                 created_at TEXT
+             );
+             INSERT INTO assistant_usage_events (session_id, model, input_tokens, created_at)
+             VALUES ('mixed', 'gpt-4.1', 20, '2026-11-01T12:01:00.105Z'),
+                    ('aggregate', 'gpt-4.1', 11, '2026-11-01T12:00:00Z'),
+                    ('aggregate', 'gpt-4.1', 12, '2026-11-01T12:00:30Z'),
+                    ('aggregate', 'gpt-4.1', 13, '2026-11-01T12:01:00Z'),
+                    ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 50, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 60, '2026-11-01T12:02:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let expected = vec![
+            ("aggregate".into(), "gpt-4.1".into(), 11),
+            ("aggregate".into(), "gpt-4.1".into(), 12),
+            ("aggregate".into(), "gpt-4.1".into(), 13),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
+            ("mixed".into(), "gpt-4.1".into(), 30),
+            ("mixed".into(), "gpt-4.1".into(), 30),
+            ("mixed".into(), "gpt-4o".into(), 10),
+            ("store-only".into(), "gpt-4.1".into(), 40),
+            ("store-only".into(), "gpt-4.1".into(), 40),
+            ("store-only".into(), "gpt-4.1".into(), 50),
+            ("store-only".into(), "gpt-4.1".into(), 60),
+        ];
+        let clients = ["copilot".to_string()];
+        for pass in ["cold", "warm"] {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &clients,
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            let mut rows: Vec<_> = messages
+                .iter()
+                .map(|m| (m.session_id.clone(), m.model_id.clone(), m.tokens.input))
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected, "{pass}");
+            assert!(messages
+                .iter()
+                .any(|m| m.model_id == "gpt-4o" && m.cost == 0.5));
+        }
+
+        let direct = parse_local_clients(LocalParseOptions {
+            home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(clients.to_vec()),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: scanner::ScannerSettings::default(),
+        })
+        .unwrap();
+        let mut rows: Vec<_> = direct
+            .messages
+            .into_iter()
+            .map(|m| (m.session_id, m.model_id, m.input))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "direct");
+        assert_eq!(direct.counts.get(ClientId::Copilot), expected.len() as i32);
     }
 
     #[test]
@@ -21042,6 +21198,24 @@ mod tests {
         keys
     }
 
+    fn create_openclaw_titled_node(conn: &rusqlite::Connection, session_id: &str, entry: &str) {
+        conn.execute_batch(
+            "CREATE TABLE session_nodes (
+               session_key TEXT PRIMARY KEY,
+               current_session_id TEXT NOT NULL,
+               entry_json TEXT NOT NULL
+             );
+             CREATE INDEX idx_agent_session_nodes_current_session_id
+               ON session_nodes(current_session_id);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_nodes VALUES ('agent:main:main', ?1, ?2)",
+            [session_id, entry],
+        )
+        .unwrap();
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_parse_all_messages_counts_openclaw_sqlite_only_usage_across_agents() {
@@ -21113,6 +21287,183 @@ mod tests {
         assert_eq!(parsed.counts.get(ClientId::OpenClaw), 2);
         assert_eq!(parsed.messages.len(), 2);
         assert!(parsed.messages.iter().all(|m| m.client == "openclaw"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_titles_resolve_across_mixed_sqlite_and_legacy_usage() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+        let mirrored = openclaw_assistant_event("a1", 10, 2, 1_756_548_001_000);
+        let db = seed_openclaw_agent_db(
+            home,
+            "main",
+            "cleared",
+            None,
+            std::slice::from_ref(&mirrored),
+        );
+        let conn = rusqlite::Connection::open(db).unwrap();
+        create_openclaw_titled_node(&conn, "cleared", "{}");
+        conn.execute_batch(
+            "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+             INSERT INTO session_windows (session_id, session_key, created_at, updated_at, display_name)
+               VALUES ('archived', 'agent:main:main', 1, 1, 'Saved historical title');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let root = home.join(".openclaw/agents");
+        let main = root.join("main/sessions");
+        let other = root.join("other/sessions");
+        for dir in [&main, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            main.join("sessions.json"),
+            r#"{
+              "agent:main:main":{"sessionId":"cleared","label":"Stale legacy title"},
+              "agent:main:legacy":{"sessionId":"legacy","label":"Legacy-only title"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("cleared.jsonl"),
+            [
+                mirrored,
+                openclaw_assistant_event("a2", 20, 2, 1_756_548_002_000),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("archived.jsonl.reset.2026-08-30T10-00-00.000Z"),
+            openclaw_assistant_event("b1", 30, 2, 1_756_548_003_000),
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("legacy.jsonl"),
+            openclaw_assistant_event("c1", 40, 2, 1_756_548_004_000),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("sessions.json"),
+            r#"{"agent:other:main":{"sessionId":"cleared","label":"Other agent title"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("cleared.jsonl"),
+            openclaw_assistant_event("d1", 50, 2, 1_756_548_005_000),
+        )
+        .unwrap();
+
+        let settings = scanner::ScannerSettings {
+            extra_scan_paths: std::collections::BTreeMap::from([(
+                "openclaw".to_string(),
+                vec![root.join("other/../main/sessions")],
+            )]),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut messages = Vec::new();
+            crate::parse_all_messages_streaming(
+                home.to_str().unwrap(),
+                &["openclaw".into()],
+                None,
+                false,
+                &settings,
+                SourceCachePolicy::Persistent,
+                &mut messages,
+            );
+            messages.sort_by_key(|message| message.tokens.input);
+            let rows: Vec<_> = messages
+                .iter()
+                .map(|message| (message.tokens.input, message.session_title.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (10, None),
+                    (20, None),
+                    (30, Some("Saved historical title")),
+                    (40, Some("Legacy-only title")),
+                    (50, Some("Other agent title")),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_titles_keep_sqlite_stores_separate_when_sessions_are_shared() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+        for (agent, title, input) in [("first", "First title", 11), ("second", "Second title", 22)]
+        {
+            let event = openclaw_assistant_event(agent, input, 2, 1_756_548_001_000);
+            let db = seed_openclaw_agent_db(home, agent, agent, None, &[event]);
+            let conn = rusqlite::Connection::open(db).unwrap();
+            create_openclaw_titled_node(
+                &conn,
+                agent,
+                &serde_json::json!({"title": title}).to_string(),
+            );
+            if agent == "first" {
+                conn.execute_batch(
+                    "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+                     INSERT INTO session_windows (session_id, session_key, created_at, updated_at, display_name)
+                       VALUES ('old', 'agent:first:main', 1, 1, 'First historical title');",
+                )
+                .unwrap();
+            }
+        }
+        let root = home.join(".openclaw/agents");
+        let shared = root.join("first/sessions");
+        let linked = root.join("second/sessions");
+        std::fs::create_dir_all(&shared).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shared, &linked).unwrap();
+        #[cfg(not(unix))]
+        std::os::windows::fs::symlink_dir(&shared, &linked).unwrap();
+        std::fs::write(
+            shared.join("legacy.jsonl"),
+            openclaw_assistant_event("legacy", 33, 2, 1_756_548_001_000),
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("sessions.json"),
+            r#"{"agent:first:main":{"sessionId":"legacy","label":"Shared legacy title"}}"#,
+        )
+        .unwrap();
+        let archive = root.join("first/session-sqlite-import-archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(
+            archive.join("archive-tier.old.jsonl.imported-2026-08-30T10-00-00.000Z"),
+            openclaw_assistant_event("old", 44, 2, 1_756_548_001_000),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            let mut messages =
+                parse_all_messages_with_pricing(home.to_str().unwrap(), &["openclaw".into()], None);
+            messages.sort_by_key(|message| message.tokens.input);
+            let rows: Vec<_> = messages
+                .iter()
+                .map(|message| (message.tokens.input, message.session_title.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (11, Some("First title")),
+                    (22, Some("Second title")),
+                    (33, None),
+                    (44, Some("First historical title")),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -21252,6 +21603,11 @@ mod tests {
         // Keep every commit in the WAL, the way a running gateway between
         // checkpoints does, so the main file never changes.
         conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        create_openclaw_titled_node(
+            &conn,
+            "sess-a",
+            r#"{"label":" First title ","displayName":"Generated title"}"#,
+        );
         insert_session_window(
             &conn,
             "sess-a",
@@ -21259,6 +21615,12 @@ mod tests {
             Some("claude-opus-4-6"),
             None,
         );
+        conn.execute_batch(
+            "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+             UPDATE session_windows SET display_name = 'Saved window title'
+             WHERE session_id = 'sess-a';",
+        )
+        .unwrap();
         insert_event(
             &conn,
             "sess-a",
@@ -21283,8 +21645,39 @@ mod tests {
             openclaw_dedup_keys(&first),
             vec!["openclaw:a1:1756548001000:100:50"]
         );
+        assert_eq!(first[0].session_title.as_deref(), Some("First title"));
         let main_len_before = std::fs::metadata(&db_path).unwrap().len();
 
+        // A title-only commit must invalidate the warm parse as well.
+        conn.execute(
+            "UPDATE session_nodes SET entry_json = ?",
+            [r#"{"displayName":"Generated title"}"#],
+        )
+        .unwrap();
+        let renamed = parse_all_messages_with_pricing(
+            home.to_str().unwrap(),
+            &["openclaw".to_string()],
+            None,
+        );
+        assert_eq!(openclaw_dedup_keys(&renamed), openclaw_dedup_keys(&first));
+        assert_eq!(renamed[0].session_title.as_deref(), Some("Generated title"));
+
+        conn.execute("UPDATE session_nodes SET entry_json = '{}'", [])
+            .unwrap();
+        let cleared = parse_all_messages_with_pricing(
+            home.to_str().unwrap(),
+            &["openclaw".to_string()],
+            None,
+        );
+        assert_eq!(openclaw_dedup_keys(&cleared), openclaw_dedup_keys(&first));
+        assert!(cleared[0].session_title.is_none());
+
+        // Resetting the logical key gives the new window its own title.
+        conn.execute(
+            "UPDATE session_nodes SET current_session_id = 'sess-b', entry_json = ?",
+            [r#"{"title":"New window title"}"#],
+        )
+        .unwrap();
         insert_event(
             &conn,
             "sess-a",
@@ -21312,6 +21705,9 @@ mod tests {
                 "openclaw:a2:1756548002000:20:10"
             ]
         );
+        assert!(refreshed
+            .iter()
+            .all(|row| row.session_title.as_deref() == Some("Saved window title")));
         drop(conn);
     }
 
@@ -21486,7 +21882,7 @@ mod tests {
         )
         .unwrap();
 
-        seed_openclaw_agent_db(
+        let db_path = seed_openclaw_agent_db(
             home,
             "main",
             "sess-codex",
@@ -21503,6 +21899,11 @@ mod tests {
                 // A turn this session ran on OpenClaw's own runtime afterwards.
                 openclaw_assistant_event("a2", 30, 10, 1_756_548_009_000),
             ],
+        );
+        create_openclaw_titled_node(
+            &rusqlite::Connection::open(&db_path).unwrap(),
+            "sess-codex",
+            r#"{"title":"OpenClaw session","label":"Old label"}"#,
         );
 
         let expected = vec![
@@ -21537,6 +21938,11 @@ mod tests {
             None,
         );
         assert_eq!(openclaw_usage_by_client_session(&warm), expected);
+        for rows in [&cold, &warm] {
+            assert!(rows
+                .iter()
+                .all(|message| message.session_title.as_deref() == Some("OpenClaw session")));
+        }
 
         let parsed = parse_local_clients(LocalParseOptions {
             home_dir: Some(home.to_str().unwrap().to_string()),
@@ -21564,6 +21970,56 @@ mod tests {
                 ("sess-codex".to_string(), 400, 300),
             ]
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_rollout_drops_conflicting_titles_from_covered_mirrors() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+
+        let rollout_dir = home.join(".openclaw/agents/main/agent/codex-home/sessions/2026/08/30");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout_path = rollout_dir.join(format!(
+            "rollout-2026-08-30T10-00-00-{OPENCLAW_CODEX_THREAD}.jsonl"
+        ));
+        std::fs::write(
+            rollout_path,
+            openclaw_codex_rollout_with_turns(
+                OPENCLAW_CODEX_THREAD,
+                "openclaw",
+                &[
+                    ("turn-1", &[(1000, 700, 50)]),
+                    ("turn-2", &[(500, 100, 40)]),
+                ],
+            ),
+        )
+        .unwrap();
+        for (agent, turn, entry) in [
+            ("main", "turn-1", r#"{"title":"First title"}"#),
+            ("other", "turn-2", r#"{"title":"Second title"}"#),
+        ] {
+            let event =
+                openclaw_codex_mirror_event(agent, OPENCLAW_CODEX_THREAD, turn, 1_756_548_005_000);
+            let db = seed_openclaw_agent_db(home, agent, "shared", Some("codex"), &[event]);
+            let conn = rusqlite::Connection::open(db).unwrap();
+            create_openclaw_titled_node(&conn, "shared", entry);
+        }
+
+        let expected = vec![
+            ("openclaw".to_string(), "shared".to_string(), 300, 700, 50),
+            ("openclaw".to_string(), "shared".to_string(), 400, 100, 40),
+        ];
+        for _ in 0..2 {
+            let messages =
+                parse_all_messages_with_pricing(home.to_str().unwrap(), &["openclaw".into()], None);
+            assert_eq!(openclaw_usage_by_client_session(&messages), expected);
+            assert!(messages
+                .iter()
+                .all(|message| message.session_title.is_none()));
+        }
     }
 
     #[test]

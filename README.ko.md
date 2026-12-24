@@ -127,6 +127,7 @@
 | <img width="48px" src=".github/assets/client-droid.png" alt="Factory Cloud" /> | [Factory Cloud](https://factory.ai) | `~/.config/tokscale/factory-cloud-cache/usage.json` (BYOK API sync via `tokscale factory-cloud login` + `tokscale factory-cloud sync`; requires Enterprise Manager/Owner Analytics access) |
 | <img width="48px" src="packages/frontend/public/assets/v2/agents/raven.png" alt="Raven" /> | [Raven](https://github.com/EverMind-AI/Raven) | `~/.raven/telemetry/usage-*.jsonl` (설정 시 `$RAVEN_HOME/telemetry/`, `openai_api` HTTP 서브에이전트 사용량은 Raven이 위임 기록을 구분해 남길 때까지 집계하지 않음) |
 | <img width="48px" src=".github/assets/client-empryo.png" alt="Empryo" /> | [Empryo](https://empryo.com) | Unix: `~/.empryo/usage/usage-<YYYY-MM>.jsonl` (절대 경로인 `$EMPRYO_HOME`이 `~`를 대체). Windows: `%LOCALAPPDATA%\Empryo\usage\usage-<YYYY-MM>.jsonl` (기본 대체 경로: `%USERPROFILE%\AppData\Local\Empryo\usage\`). |
+| <img width="48px" src=".github/assets/client-sable.png" alt="Sable" /> | [Sable](https://github.com/atrx07/Sable-AI) | `~/.sable/usage.jsonl` (`$SABLE_HOME`으로 루트 변경 가능; Windows에서도 동일 경로) |
 
 [🚅 LiteLLM의 가격 데이터](https://github.com/BerriAI/litellm)를 사용해 **실시간 비용 계산**을 제공합니다. 구간별 가격 모델(대용량 컨텍스트 등)과 **캐시 토큰 할인**도 지원합니다.
 
@@ -200,7 +201,7 @@ AI 지원 개발 시대에 **토큰은 새로운 에너지**입니다. 토큰은
   - 설정 가능한 색상 테마의 GitHub 스타일 기여 그래프
   - 실시간 필터링 및 정렬
   - 깜빡임 없는 렌더링
-- **멀티 플랫폼 지원** - OpenCode, Claude Code, Codex CLI, Prime Agent, Copilot CLI, Cursor IDE, Gemini CLI, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Kimchi Coding, Reasonix, Kimi CLI, Kimi Work, Qwen CLI, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp/Oz, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth Studio, Hindsight, fx, Oh My Pi, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Raven, Empryo 사용량 통합 추적
+- **멀티 플랫폼 지원** - OpenCode, Claude Code, Codex CLI, Prime Agent, Copilot CLI, Cursor IDE, Gemini CLI, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Kimchi Coding, Reasonix, Kimi CLI, Kimi Work, Qwen CLI, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp/Oz, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth Studio, Hindsight, fx, Oh My Pi, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Raven, Empryo, Sable 사용량 통합 추적
 - **실시간 가격 반영** - LiteLLM에서 최신 가격을 가져와(디스크 캐시 1시간) 비용 계산; OpenRouter 자동 폴백 및 신규 모델용 Cursor 가격 지원
 - **상세 분석** - 입력, 출력, 캐시 읽기/쓰기, 추론 토큰까지 추적
 - **네이티브 Rust 코어** - 모든 파싱과 집계를 Rust로 처리해 최대 10배 빠른 성능
@@ -323,7 +324,7 @@ tokscale models --json > report.json   # 파일로 저장
   - `r`: 데이터 새로고침; `Shift+R`로 자동 새로고침 토글; `+`/`-`로 간격 조정
   - `e`: JSON으로 내보내기
   - `q` 또는 `Ctrl+C`: 종료
-- **마우스 지원**: 탭, 버튼, 필터 클릭
+- **마우스 지원**: 탭, 버튼, 필터, 스크롤바, 하단 단축키를 클릭할 수 있습니다. 정렬 가능한 열의 제목을 클릭하면 정렬되고, 다시 클릭하면 순서가 바뀝니다. 행을 클릭하면 선택되고, 상세 정보가 있는 행은 더블 클릭하면 열립니다.
 - **테마**: Green, Halloween, Teal, Blue, Pink, Purple, Orange, Monochrome, YlGnBu, Graphite, Lagoon, Dusk, Terminal
 - **터미널 배경**: `terminal` 테마(`p`로 선택하거나 `--theme terminal`)는 패널, 다이얼로그, 빈 차트 셀, 선택 항목에 배경을 채우지 않아 터미널 배경과 투명도가 그대로 보입니다. 차트 색상은 유지됩니다. 선택 항목은 배경색 대신 굵은 글씨와 밑줄로 표시됩니다.
 - **설정 저장**: 설정이 `~/.config/tokscale/settings.json`에 저장됨 ([설정](#설정) 참조)
@@ -1179,7 +1180,7 @@ tokscale sources --json
 - **인터랙티브 툴팁**: 호버 시 상세 일별 분석 표시
 - **일별 분석 패널**: 클릭하여 소스별, 모델별 세부사항 확인
 - **연도 필터링**: 연도 간 탐색
-- **소스 필터링**: 플랫폼별 필터 (OpenCode, Claude, Codex, Copilot, Cursor, Gemini, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Prime Agent, Kimi, Qwen, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth, Hindsight, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Capy, Raven, Empryo, Devin Cloud, Factory Cloud)
+- **소스 필터링**: 플랫폼별 필터 (OpenCode, Claude, Codex, Copilot, Cursor, Gemini, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Prime Agent, Kimi, Qwen, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth, Hindsight, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Capy, Raven, Empryo, Devin Cloud, Factory Cloud, Sable)
 - **통계 패널**: 총 비용, 토큰, 활동 일수, 연속 기록
 - **FOUC 방지**: React 하이드레이션 전 테마 적용 (깜빡임 없음)
 
@@ -1612,6 +1613,7 @@ AI 코딩 도구들은 크로스 플랫폼 위치에 세션 데이터를 저장�
 | Devin Cloud | `~/.config/tokscale/devin-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/devin-cloud-cache/`) | `%APPDATA%\tokscale\devin-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\devin-cloud-cache\`) | API sync via `tokscale devin-cloud login` and `tokscale devin-cloud sync` (reports refresh it automatically). 로그인할 때 입력값이 표시되지 않는 프롬프트에 키를 입력하거나, 로그인 전에 `DEVIN_API_KEY`를 설정합니다. Exact token rows are imported only when Devin's Analytics API exposes them; ACU or credit rows are not converted into tokens. Cloud rows are ignored for sessions already represented by Devin CLI/Desktop logs. |
 | Factory Cloud | `~/.config/tokscale/factory-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/factory-cloud-cache/`) | `%APPDATA%\tokscale\factory-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\factory-cloud-cache\`) | API sync via `tokscale factory-cloud login` and `tokscale factory-cloud sync`; the key must belong to an Enterprise Manager or Owner with Analytics access. Factory exposes raw model tokens only for BYOK usage; managed-inference Factory Standard Credits are billing units and are not converted into tokens. Rows are UTC day/model aggregates rather than sessions, so counting the same BYOK usage through both `droid` and `factory-cloud` would double-count it. Factory Cloud rows appear in local reports and the TUI but are excluded from default submissions; pass `--client factory-cloud` to `tokscale submit` explicitly to submit them |
 | Empryo | `~/.empryo/usage/` | `%USERPROFILE%\.empryo\usage\` | Reads Empryo's own append-only `usage-<YYYY-MM>.jsonl` ledger, which records every model request — main turns, subagent runs, and internal lanes such as the session namer — with its model, provider, token buckets, duration and the cost Empryo recorded. The ledger's `input` is a cache-inclusive prompt total, so cached tokens are split out instead of counted twice. Session transcripts under `~/.empryo/sessions/` are not parsed: they record usage without a model identity |
+| Sable | `~/.sable/usage.jsonl` | `%USERPROFILE%\.sable\usage.jsonl` | 모델 턴마다 공급자, 모델, 토큰 버킷, 지연 시간을 기록하는 Sable의 추가 전용 카운트 전용 사용량 로그를 읽습니다(`$SABLE_HOME`으로 디렉터리 이동 가능). 공급자별 집계 방식이 달라 — Anthropic은 캐시를 제외한 입력을, 다른 공급자는 캐시 읽기 몫을 포함한 입력을 보고하고, 일부 공급자는 추론 토큰을 출력에 포함합니다 — 행은 기록된 총합에 맞춰 배타적 버킷으로 정규화되어 이중으로 집계되지 않습니다 |
 
 > **참고**: Windows에서 `~`는 `%USERPROFILE%`로 확장됩니다 (예: `C:\Users\사용자이름`). 일부 도구는 크로스 플랫폼 일관성을 위해 Unix 스타일 경로(`.local/share` 등)를 사용하고, Goose를 포함한 다른 도구는 위 표의 Windows 기본 경로(`%APPDATA%` 등)를 사용합니다.
 
@@ -1799,7 +1801,7 @@ Claude의 [`--teleport <session-id>`](https://code.claude.com/docs/en/claude-cod
 
 위치: `~/.copilot/session-store.db` (CLI 사용량 이벤트; OTEL 불필요), `~/.copilot/otel/*.jsonl` 또는 `COPILOT_OTEL_FILE_EXPORTER_PATH`에 명시된 경로, Desktop `~/.copilot/data.db`
 
-Copilot CLI 사용량은 기본적으로 `session-store.db`에서 읽습니다. 파일로 내보낸 OpenTelemetry JSONL도 지원되며, 둘 다 있으면 세션 단위로 OTEL이 우선합니다. Copilot을 실행하기 전에 OTEL을 활성화하세요:
+Copilot CLI 사용량은 기본적으로 `session-store.db`에서 읽습니다. 파일로 내보낸 OpenTelemetry JSONL과 CLI 요청 기록이 겹치면 Tokscale은 일치하는 OTEL 기록을 우선하고, 내보내기에 없는 요청도 유지합니다. Copilot을 실행하기 전에 OTEL을 활성화하세요:
 
 ```bash
 export COPILOT_OTEL_ENABLED=true

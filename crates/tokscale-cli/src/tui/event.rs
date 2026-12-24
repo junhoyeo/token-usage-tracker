@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, KeyEvent, KeyEventKind, MouseEvent};
@@ -8,7 +8,9 @@ use crossterm::event::{self, KeyEvent, KeyEventKind, MouseEvent};
 pub enum Event {
     Tick,
     Key(KeyEvent),
-    Mouse(MouseEvent),
+    /// A mouse event and when it arrived. A slow frame can delay handling, and
+    /// that delay must not count toward the double-click interval.
+    Mouse(MouseEvent, Instant),
     Resize(u16, u16),
     FocusGained,
 }
@@ -41,7 +43,7 @@ impl EventHandler {
                         }
                     }
                     Ok(event::Event::Mouse(mouse)) => {
-                        if event_tx.send(Event::Mouse(mouse)).is_err() {
+                        if event_tx.send(Event::Mouse(mouse, Instant::now())).is_err() {
                             break;
                         }
                     }

@@ -1,6 +1,7 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
+use super::click_areas;
 use super::widgets::{
     fit_workspace_label_to_width, format_cost, format_cost_per_million, format_ms_per_1k,
     format_tokens, get_client_display_name, get_provider_display_name, total_tokens_cell,
@@ -323,19 +324,20 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let sort_column = |i: usize| match i {
+        9 if !is_narrow => Some(SortField::Tokens),
+        11 if !is_narrow => Some(SortField::Cost),
+        1 if is_very_narrow => Some(SortField::Cost),
+        2 if is_narrow && !is_very_narrow => Some(SortField::Cost),
+        1 if is_narrow && !is_very_narrow => Some(SortField::Tokens),
+        _ => None,
+    };
     let header = Row::new(
         header_cells
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let indicator = match i {
-                    9 if !is_narrow => sort_indicator(SortField::Tokens),
-                    11 if !is_narrow => sort_indicator(SortField::Cost),
-                    1 if is_very_narrow => sort_indicator(SortField::Cost),
-                    2 if is_narrow && !is_very_narrow => sort_indicator(SortField::Cost),
-                    1 if is_narrow && !is_very_narrow => sort_indicator(SortField::Tokens),
-                    _ => "",
-                };
+                let indicator = sort_column(i).map_or("", sort_indicator);
                 Cell::from(format!("{}{}", h, indicator))
             })
             .collect::<Vec<_>>(),
@@ -498,11 +500,14 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, inner);
+    app.click_areas
+        .extend(click_areas::sort_headers(inner, &widths, sort_column));
+    app.click_areas.extend(click_areas::rows(inner, start..end));
 
     if models_len > visible_height {
         let scrollbar = app.glyphs.scrollbar();
@@ -510,14 +515,13 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         let mut scrollbar_state =
             viewport_scrollbar_state(models_len, scroll_offset, visible_height);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 

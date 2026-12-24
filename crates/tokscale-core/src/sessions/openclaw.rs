@@ -40,10 +40,11 @@ use super::utils::{
     parse_json_line, read_file_or_none, sqlite_for_each_row_on, timestamp_secs_to_ms, CamelUsage,
     MAX_ARCHIVE_BYTES,
 };
-use super::UnifiedMessage;
+use super::{SharedStr, UnifiedMessage};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -215,6 +216,27 @@ struct SessionEntry {
     session_id: String,
     #[serde(rename = "sessionFile")]
     session_file: Option<String>,
+    #[serde(flatten)]
+    names: SessionNames,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SessionNames {
+    title: serde_json::Value,
+    label: serde_json::Value,
+    display_name: serde_json::Value,
+}
+
+impl SessionNames {
+    fn title(&self) -> Option<SharedStr> {
+        [&self.title, &self.label, &self.display_name]
+            .into_iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .map(SharedStr::from)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,15 +459,14 @@ fn ingest_openclaw_entry(
     }
 }
 
-pub fn parse_openclaw_index(index_path: &Path) -> Vec<UnifiedMessage> {
-    let Some(data) = read_file_or_none(index_path) else {
-        return Vec::new();
-    };
+fn read_session_index(index_path: &Path) -> Option<SessionIndex> {
+    let mut bytes = read_file_or_none(index_path)?;
+    simd_json::from_slice(&mut bytes).ok()
+}
 
-    let mut bytes = data;
-    let index: SessionIndex = match simd_json::from_slice(&mut bytes) {
-        Ok(i) => i,
-        Err(_) => return Vec::new(),
+pub fn parse_openclaw_index(index_path: &Path) -> Vec<UnifiedMessage> {
+    let Some(index) = read_session_index(index_path) else {
+        return Vec::new();
     };
 
     let mut all_messages = Vec::new();
@@ -454,12 +475,155 @@ pub fn parse_openclaw_index(index_path: &Path) -> Vec<UnifiedMessage> {
     for (_key, entry) in index.sessions {
         let session_path = resolve_session_path(index_dir, &entry);
         if session_path.exists() {
-            let messages = parse_openclaw_session(&session_path, &entry.session_id);
-            all_messages.extend(messages);
+            all_messages.extend(parse_openclaw_session(&session_path, &entry.session_id));
         }
     }
 
     all_messages
+}
+
+type SessionTitles = HashMap<String, Option<SharedStr>>;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SessionTitleScope {
+    Agent(PathBuf),
+    Legacy(PathBuf),
+}
+
+#[derive(Default)]
+struct SessionTitleSources<'a> {
+    sqlite: Option<(&'a Path, &'a mut [UnifiedMessage])>,
+    jsonl: Vec<&'a mut [UnifiedMessage]>,
+}
+
+fn canonical_title_dir(dir: &Path) -> PathBuf {
+    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// Read names after loading cached usage, once for each agent's stores. SQLite
+/// is authoritative for IDs it knows, even when only a JSONL archive has usage.
+pub(crate) fn apply_session_titles<'a>(
+    sqlite: impl IntoIterator<Item = (&'a Path, &'a mut [UnifiedMessage])>,
+    jsonl: impl IntoIterator<Item = (&'a Path, &'a mut [UnifiedMessage])>,
+) {
+    let mut groups: HashMap<SessionTitleScope, SessionTitleSources<'_>> = HashMap::new();
+    let mut index_owners: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    for (path, messages) in sqlite {
+        if let Some(agent) = path.parent().and_then(Path::parent) {
+            let agent = canonical_title_dir(agent);
+            let dir = canonical_title_dir(&agent.join("sessions"));
+            // An ordinary transcript can refer to a database only when the
+            // physical index directory belongs to a single agent.
+            index_owners
+                .entry(dir)
+                .and_modify(|owner| *owner = None)
+                .or_insert_with(|| Some(agent.clone()));
+            groups
+                .entry(SessionTitleScope::Agent(agent))
+                .or_default()
+                .sqlite = Some((path, messages));
+        }
+    }
+    let mut scopes = HashMap::new();
+    for (path, messages) in jsonl {
+        if let Some(dir) = path.parent().filter(|_| !messages.is_empty()) {
+            // The scanner deduplicates paths but can retain an extra root's
+            // spelling. Resolve it once per directory before matching stores.
+            let scope = scopes.entry(dir).or_insert_with(|| {
+                // An import archive belongs to its own agent even when that
+                // agent shares its ordinary sessions directory.
+                if dir.file_name() == Some(OPENCLAW_IMPORT_ARCHIVE_DIRNAME.as_ref()) {
+                    return dir
+                        .parent()
+                        .map(canonical_title_dir)
+                        .map(SessionTitleScope::Agent);
+                }
+                let dir = canonical_title_dir(dir);
+                match index_owners.get(&dir) {
+                    Some(owner) => owner.clone().map(SessionTitleScope::Agent),
+                    None => Some(SessionTitleScope::Legacy(dir)),
+                }
+            });
+            if let Some(scope) = scope {
+                groups
+                    .entry(scope.clone())
+                    .or_default()
+                    .jsonl
+                    .push(messages);
+            }
+        }
+    }
+    for (scope, mut sources) in groups {
+        let legacy_dir = match scope {
+            SessionTitleScope::Agent(agent) => {
+                let dir = canonical_title_dir(&agent.join("sessions"));
+                index_owners
+                    .get(&dir)
+                    .is_none_or(|owner| owner.as_ref() == Some(&agent))
+                    .then_some(dir)
+            }
+            SessionTitleScope::Legacy(dir) => Some(dir),
+        };
+        let sqlite_titles = sources
+            .sqlite
+            .as_ref()
+            .map(|(path, messages)| {
+                let ids = messages
+                    .iter()
+                    .chain(sources.jsonl.iter().map(|batch| &batch[0]))
+                    .map(|message| message.session_id.as_str())
+                    .collect();
+                read_sqlite_session_titles(path, ids)
+            })
+            .transpose();
+        let mut legacy = None;
+        let mut resolve = |id: &str| {
+            // A failed SQLite read says nothing about whether the name was
+            // cleared, so it must not restore a potentially stale legacy name.
+            let sqlite = sqlite_titles.as_ref().ok()?;
+            if let Some(title) = sqlite.as_ref().and_then(|titles| titles.get(id)) {
+                return title.clone();
+            }
+            let dir = legacy_dir.as_ref()?;
+            legacy
+                .get_or_insert_with(|| read_legacy_session_titles(dir))
+                .get(id)
+                .cloned()
+                .flatten()
+        };
+        if let Some((_, messages)) = sources.sqlite.as_mut() {
+            for message in messages.iter_mut() {
+                message.session_title = resolve(message.session_id.as_str());
+            }
+        }
+        for messages in sources.jsonl {
+            let title = resolve(messages[0].session_id.as_str());
+            for message in messages {
+                message.session_title.clone_from(&title);
+            }
+        }
+    }
+}
+
+fn read_legacy_session_titles(dir: &Path) -> SessionTitles {
+    let mut titles = SessionTitles::new();
+    if let Some(index) = read_session_index(&dir.join("sessions.json")) {
+        for entry in index.sessions.into_values() {
+            let Some(title) = entry.names.title() else {
+                continue;
+            };
+            // Aliases that disagree do not name this session reliably.
+            titles
+                .entry(entry.session_id)
+                .and_modify(|previous| {
+                    if previous.as_ref() != Some(&title) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(title));
+        }
+    }
+    titles
 }
 
 pub fn parse_openclaw_transcript(transcript_path: &Path) -> Vec<UnifiedMessage> {
@@ -757,6 +921,75 @@ pub(crate) fn scan_openclaw_sqlite(db_path: &Path) -> OpenClawSqliteScan {
     let archives_complete = scan_sqlite_archives(&conn, db_path, &mut messages);
     let complete = live_complete && archives_complete;
     OpenClawSqliteScan { messages, complete }
+}
+
+fn title_statement<'a>(
+    conn: &'a rusqlite::Connection,
+    sql: &str,
+) -> rusqlite::Result<Option<rusqlite::Statement<'a>>> {
+    match conn.prepare(sql) {
+        Ok(statement) => Ok(Some(statement)),
+        // An older store may not have the table or title column.
+        Err(
+            rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. },
+        ) if error.code == rusqlite::ErrorCode::Unknown => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_sqlite_session_titles(path: &Path, ids: HashSet<&str>) -> rusqlite::Result<SessionTitles> {
+    let mut titles = SessionTitles::new();
+    if ids.is_empty() {
+        return Ok(titles);
+    }
+    let conn = open_readonly_sqlite(path)?;
+    conn.busy_timeout(OPENCLAW_SQLITE_BUSY_TIMEOUT)?;
+    let snapshot = conn.unchecked_transaction()?;
+    // A session key survives resets. Use the current entry only for its own id
+    // and the saved window name for earlier ids, never a join by session key.
+    let mut current = title_statement(
+        &snapshot,
+        "SELECT entry_json FROM session_nodes WHERE current_session_id = ?",
+    )?;
+    let mut historical = title_statement(
+        &snapshot,
+        "SELECT display_name FROM session_windows WHERE session_id = ?",
+    )?;
+    for id in ids {
+        if let Some(lookup) = &mut current {
+            let title = lookup
+                .query_row([id], |row| {
+                    Ok(row
+                        .get_ref(0)?
+                        .as_str()
+                        .ok()
+                        .and_then(|entry| serde_json::from_str::<SessionNames>(entry).ok())
+                        .and_then(|names| names.title()))
+                })
+                .optional()?;
+            if let Some(title) = title {
+                titles.insert(id.to_owned(), title);
+                continue;
+            }
+        }
+        if let Some(lookup) = &mut historical {
+            let title = lookup
+                .query_row([id], |row| {
+                    Ok(row
+                        .get_ref(0)?
+                        .as_str()
+                        .ok()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(SharedStr::from))
+                })
+                .optional()?;
+            if let Some(title) = title {
+                titles.insert(id.to_owned(), title);
+            }
+        }
+    }
+    Ok(titles)
 }
 
 fn parse_sqlite_archive(

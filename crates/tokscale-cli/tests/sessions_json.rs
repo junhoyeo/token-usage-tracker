@@ -87,6 +87,83 @@ fn explicit_9router_filter_excludes_native_gjc() {
 }
 
 #[test]
+fn openclaw_sessions_report_refreshes_legacy_titles_without_transcript_changes() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path();
+    let index = ".openclaw/agents/main/sessions/sessions.json";
+    write(
+        source,
+        ".openclaw/agents/main/sessions/session-1.jsonl",
+        r#"{"type":"message","id":"one","message":{"role":"assistant","provider":"openai","model":"gpt-5.2","timestamp":1767225601000,"usage":{"input":80,"output":20}}}"#,
+    );
+    let cases = [
+        (
+            json!({"title": 12, "label": " First title ", "displayName": "Generated"}),
+            json!("First title"),
+        ),
+        (
+            json!({"label": " ", "displayName": "Generated"}),
+            json!("Generated"),
+        ),
+        (json!({}), Value::Null),
+    ];
+    for (mut entry, title) in cases {
+        entry["sessionId"] = json!("session-1");
+        write(
+            source,
+            index,
+            &json!({"agent:main:main": entry}).to_string(),
+        );
+        let report = run(source, &["-c", "openclaw"]);
+        let sessions = report["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{report}");
+        assert_eq!(sessions[0].get("title"), Some(&title));
+        assert_eq!(sessions[0]["input"], 80);
+        assert_eq!(sessions[0]["output"], 20);
+    }
+}
+
+#[test]
+fn openclaw_sessions_report_hides_conflicting_titles_for_a_shared_id() {
+    let temp = TempDir::new().unwrap();
+    for (agent, input) in [("main", 80), ("other", 100)] {
+        let event = json!({
+            "type":"message","id":agent,"message":{
+                "role":"assistant","provider":"openai","model":"gpt-5.2",
+                "timestamp":1767225601000_i64,"usage":{"input":input,"output":20}
+            }
+        });
+        write(
+            temp.path(),
+            &format!(".openclaw/agents/{agent}/sessions/shared.jsonl"),
+            &event.to_string(),
+        );
+    }
+    write(
+        temp.path(),
+        ".openclaw/agents/other/sessions/sessions.json",
+        r#"{"agent:other:main":{"sessionId":"shared","label":"Other agent title"}}"#,
+    );
+    for (main_title, expected) in [
+        (" ", Value::Null),
+        ("Main agent title", Value::Null),
+        ("Other agent title", json!("Other agent title")),
+    ] {
+        write(
+            temp.path(),
+            ".openclaw/agents/main/sessions/sessions.json",
+            &json!({"agent:main:main":{"sessionId":"shared","label":main_title}}).to_string(),
+        );
+        let report = run(temp.path(), &["-c", "openclaw"]);
+        let sessions = report["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{report}");
+        assert_eq!(sessions[0].get("title"), Some(&expected));
+        assert_eq!(sessions[0]["input"], 180);
+        assert_eq!(sessions[0]["output"], 40);
+    }
+}
+
+#[test]
 fn saved_9router_filter_excludes_native_gjc_but_explicit_gjc_includes_both() {
     let temp = fixture();
     write(

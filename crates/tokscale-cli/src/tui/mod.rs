@@ -577,8 +577,8 @@ fn run_loop_with_background(
                     break;
                 }
             }
-            Event::Mouse(mouse) => {
-                app.handle_mouse_event(mouse);
+            Event::Mouse(mouse, at) => {
+                app.handle_mouse_event_at(mouse, at);
             }
             Event::Resize(w, h) => {
                 app.handle_resize(w, h);

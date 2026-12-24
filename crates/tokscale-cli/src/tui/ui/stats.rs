@@ -2,6 +2,7 @@ use ratatui::layout::Flex;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
+use super::click_areas;
 use super::widgets::{
     allocate_segment_cells, display_width, format_cost, format_tokens, get_client_color,
     get_client_display_name, truncate_ellipsis_to_width_with_marker, viewport_scrollbar_state,
@@ -1081,14 +1082,13 @@ fn render_breakdown_panel(frame: &mut Frame, app: &mut App, area: Rect, scope: &
             visible_height,
         );
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 
