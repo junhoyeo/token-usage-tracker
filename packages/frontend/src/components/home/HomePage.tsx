@@ -5,7 +5,7 @@ import type { CommunitySnapshot as Snapshot, Coverage, DailyTokens, HumanRow } f
 import type { HomeModels } from "@/lib/explore/home";
 import { PublicFooter } from "@/components/layout/PublicFooter";
 import { CapitalPreview } from "./CapitalPreview";
-import type { HomeCapital } from "@/lib/capital/ledger/home";
+import type { HomeCapital } from "@/lib/capital/ledger/funding";
 import { CommunitySnapshot } from "./CommunitySnapshot";
 import { CopyCommand } from "./CopyCommand";
 import { HumansSection } from "./HumansSection";

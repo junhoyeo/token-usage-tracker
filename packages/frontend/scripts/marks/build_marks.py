@@ -1,11 +1,12 @@
-"""Build src/lib/mosaic/marks.generated.json: the brand colours of every mark, and the shape of model marks.
+"""Build src/lib/mosaic/marks.generated.json: the shape and the brand colours of every mark.
 
-The home page draws model marks as mosaics, and funding rounds as bars in the lab's colour
-(src/lib/mosaic/marks.ts). The server has no image decoder, so both are sampled here from the images
-the site already shows.
+The home page and /capital draw model and company marks as mosaics, and funding rounds as bars in the
+company's colour (src/lib/mosaic/marks.ts). The server has no image decoder, so both are sampled here
+from the images the site already shows.
 
-Shape: the opaque part of an SVG mark, cropped to its bounds and centred in a 96 x 96 bitmap of 1 bit
-per pixel, so all marks fill it equally. A mark with several colours has one more bitmap per colour.
+Shape: the opaque part of an SVG mark, or what stands out from the flat background of a company
+picture. It is cropped to its bounds and centred in a 96 x 96 bitmap of 1 bit per pixel, so all marks
+fill it equally. A mark with several colours has one more bitmap per colour.
 
 Colours: the strong hues of the image, strongest first, brightened when they are too dark for a black
 page. A black and white mark, such as xAI's, has none.
@@ -22,7 +23,7 @@ import json
 from pathlib import Path
 
 import resvg_py
-from PIL import Image, ImageColor
+from PIL import Image, ImageChops, ImageColor
 
 SIZE = 96
 FRONTEND = Path(__file__).resolve().parents[2]
@@ -43,6 +44,16 @@ MIN_HUE_STEP = 12 / 360
 def draw_svg(svg: str) -> Image.Image:
     png = bytes(resvg_py.svg_to_bytes(svg_string=svg, width=768, height=768))
     return Image.open(io.BytesIO(png)).convert("RGBA")
+
+
+def cut_out(picture: Image.Image) -> Image.Image:
+    """The mark in a company picture: everything that differs from its corner in any channel."""
+    picture = picture.convert("RGB")
+    background = Image.new("RGB", picture.size, picture.getpixel((2, 2)))
+    red, green, blue = ImageChops.difference(picture, background).split()
+    mark = picture.convert("RGBA")
+    mark.putalpha(ImageChops.lighter(ImageChops.lighter(red, green), blue))
+    return mark
 
 
 def hue_distance(a: float, b: float) -> float:
@@ -116,18 +127,16 @@ def encode(bitmap: Image.Image) -> str:
 
 
 def main() -> None:
+    models = [(path, draw_svg(path.read_text())) for path in sorted(PUBLIC.glob("assets/v2/models/*.svg"))]
+    orgs = [(path, Image.open(path)) for path in sorted(PUBLIC.glob("assets/v2/orgs/*.webp"))]
     marks: dict[str, dict[str, object]] = {}
-    for path in sorted(PUBLIC.glob("assets/v2/models/*.svg")):
-        image = draw_svg(path.read_text())
-        square = fit(image)
+    for path, image in [*models, *orgs]:
+        square = fit(cut_out(image) if path.suffix == ".webp" else image)
         colors = COLORS.get(path.stem) or brand_colors(image)
         mark: dict[str, object] = {"colors": colors, "shape": encode(square.getchannel("A"))}
         if len(colors) > 1:
             mark["layers"] = [encode(layer) for layer in color_layers(square, colors)]
         marks[f"/{path.relative_to(PUBLIC).as_posix()}"] = mark
-    for path in sorted(PUBLIC.glob("assets/v2/orgs/*.webp")):
-        colors = COLORS.get(path.stem) or brand_colors(Image.open(path))
-        marks[f"/{path.relative_to(PUBLIC).as_posix()}"] = {"colors": colors}
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(marks, indent=2) + "\n")
     print(f"{OUT.name}: {len(marks)} marks, {OUT.stat().st_size:,} bytes")

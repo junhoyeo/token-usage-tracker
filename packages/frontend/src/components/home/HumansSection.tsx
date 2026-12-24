@@ -6,7 +6,7 @@ import { avatarSrc } from "@/lib/avatar";
 import type { Coverage, DailyTokens, HumanRow } from "@/lib/explore";
 import { dayGrid, HALF_WEEKS, WEEKDAYS, type HalfYear } from "./dayGrid";
 import { compactNumber, dateLabel, periodLabel, wholeNumber } from "./format";
-import { Mosaic } from "./Mosaic";
+import { Mosaic } from "@/components/mosaic/Mosaic";
 import { Arrow, Container, Lead, Section, SectionCopy, SectionHead, SectionTitle, TextLink } from "./primitives";
 
 interface HumansSectionProps {

@@ -9,7 +9,7 @@ import { SOURCE_DISPLAY_NAMES } from "../../src/lib/constants";
 import { CapitalPreview } from "../../src/components/home/CapitalPreview";
 import { HumansSection } from "../../src/components/home/HumansSection";
 import { ModelsSection } from "../../src/components/home/ModelsSection";
-import { getHomeCapital } from "../../src/lib/capital/ledger/home";
+import { getHomeCapital } from "../../src/lib/capital/ledger/funding";
 import { buildHomeModels } from "../../src/lib/explore/home";
 import { CommunitySnapshot } from "../../src/components/home/CommunitySnapshot";
 import { TrustedBy } from "../../src/components/home/TrustedBy";
@@ -216,9 +216,9 @@ describe("capital preview", () => {
     const data = getHomeCapital()!;
     const markup = renderToStaticMarkup(<CapitalPreview data={data} />);
     expect(markup).toContain(`AI labs raised ${data.total} in ${data.year}.`);
-    for (const round of data.rounds) {
+    for (const round of data.funding.rows) {
       expect(markup).toContain(`href="${round.href}"`);
-      expect(markup).toContain(round.lab.name);
+      expect(markup).toContain(round.org.name);
       expect(markup).toContain(round.amount);
     }
     for (const total of data.otherTotals) expect(markup).toContain(`The total leaves out ${total}`);

@@ -18,7 +18,7 @@
  *
  * Usage:
  *   const sec = new SecClient({ mode: "cache" });
- *   const { data, fetchedAt } = await sec.getJson(companyFactsUrl("789019"));
+ *   const { data, fetchedAt } = await sec.getJson(submissionsUrl("789019"));
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -110,9 +110,6 @@ export function padCik(cik: string | number): string {
   if (!/^\d{1,10}$/.test(digits)) throw new Error(`not a CIK: ${cik}`);
   return digits.padStart(10, "0");
 }
-
-export const companyFactsUrl = (cik: string | number) =>
-  `https://data.sec.gov/api/xbrl/companyfacts/CIK${padCik(cik)}.json`;
 
 export const submissionsUrl = (cik: string | number) => `https://data.sec.gov/submissions/CIK${padCik(cik)}.json`;
 

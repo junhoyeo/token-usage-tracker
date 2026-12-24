@@ -1,0 +1,172 @@
+/* Narrow screens put the investors under the round; phones also stack the bar. */
+.list {
+  margin: 0 -16px;
+}
+
+.header,
+.row {
+  --columns: 256px 84px 246px 80px minmax(0, 1fr);
+}
+
+.header {
+  display: grid;
+  grid-template-columns: var(--columns);
+  gap: 0 24px;
+  padding: 0 16px 12px;
+  color: var(--v2-text-subtle);
+  font-size: 13px;
+}
+
+.header span:nth-child(2) {
+  grid-column: span 2;
+}
+
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Hairlines fade out at both ends. */
+.row {
+  display: grid;
+  grid-template-areas: "name amount bar valuation investors";
+  grid-template-columns: var(--columns);
+  gap: 12px 24px;
+  align-items: center;
+  min-height: 76px;
+  padding: 12px 16px;
+  background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2) 25% 75%, transparent);
+  background-repeat: no-repeat;
+  background-size: 100% 1px;
+}
+
+.name {
+  display: flex;
+  grid-area: name;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+}
+
+.name a {
+  display: block;
+  color: var(--v2-text);
+  font-size: 16px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.name small {
+  color: var(--v2-text-muted);
+  font-size: 13px;
+}
+
+.amount {
+  grid-area: amount;
+  color: var(--v2-text);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: normal;
+  font-variation-settings: var(--v2-display-settings);
+  line-height: 24px;
+}
+
+.bar {
+  --cell: 6px;
+
+  grid-area: bar;
+}
+
+.valuation {
+  grid-area: valuation;
+  color: var(--v2-text);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Stands in for the column heading, which phones and tablets do not have. */
+.at {
+  display: none;
+}
+
+.none {
+  color: var(--v2-text-subtle);
+}
+
+.investors {
+  display: flex;
+  grid-area: investors;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+  color: var(--v2-text-muted);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.investors > span:first-child:not(:last-child) {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 1040px) {
+  .list {
+    margin: 0;
+  }
+
+  .header,
+  .none {
+    display: none;
+  }
+
+  .at {
+    display: inline;
+  }
+
+  .row {
+    grid-template-areas: "name amount bar valuation" "name investors investors investors";
+    grid-template-columns: minmax(0, 1fr) 84px 246px 88px;
+    gap: 8px 16px;
+    padding: 20px 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .row {
+    grid-template-areas: "name amount" "name valuation" "bar bar" "investors investors";
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 16px;
+  }
+
+  .amount {
+    text-align: right;
+  }
+
+  .bar:not(:empty) {
+    margin-top: 16px;
+  }
+
+  .valuation {
+    color: var(--v2-text-muted);
+    font-size: 13px;
+    text-align: right;
+  }
+
+  .investors:not(:has(> .none)) {
+    margin-top: 12px;
+  }
+}

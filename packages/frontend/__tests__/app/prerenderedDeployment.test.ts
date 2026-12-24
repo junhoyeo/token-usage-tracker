@@ -19,7 +19,7 @@ vi.mock("@/components/layout/Navigation", () => ({ Navigation: () => null }));
 vi.mock("@/components/home/HomePage", () => ({ HomePage: () => null }));
 vi.mock("@/lib/explore", () => ({ getCommunitySnapshot, getFeaturedHuman }));
 vi.mock("@/lib/explore/home", () => ({ getHomeModels }));
-vi.mock("@/lib/capital/ledger/home", () => ({ getHomeCapital }));
+vi.mock("@/lib/capital/ledger/funding", () => ({ getHomeCapital }));
 
 const coverage = { start: "2026-10-13", end: "2026-11-11" };
 

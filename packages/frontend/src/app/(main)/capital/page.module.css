@@ -1,0 +1,86 @@
+.head {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  align-items: center;
+  margin-bottom: 64px;
+  text-align: center;
+}
+
+section > .head {
+  margin-top: 144px;
+  margin-bottom: 48px;
+}
+
+.head h1,
+.head h2 {
+  margin: 0;
+  color: var(--v2-text);
+  font-weight: 600;
+  font-variant-numeric: normal;
+  font-variation-settings: var(--v2-display-settings);
+  text-wrap: balance;
+}
+
+.head h1 {
+  font-size: 48px;
+  line-height: 1.1;
+}
+
+.head h2 {
+  font-size: clamp(28px, 3.2vw, 36px);
+  line-height: 1.15;
+}
+
+.head p {
+  margin: 0;
+  color: var(--v2-text-muted);
+  font-size: 17px;
+  line-height: 1.6;
+  text-wrap: balance;
+}
+
+.backers {
+  display: grid;
+  justify-items: center;
+}
+
+.note {
+  max-width: 72ch;
+  margin: 72px auto 0;
+  color: var(--v2-text-subtle);
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.note a {
+  color: var(--v2-text-muted);
+  text-decoration: underline;
+  text-decoration-color: var(--v2-rule-strong);
+  text-underline-offset: 3px;
+}
+
+.note a:hover {
+  color: var(--v2-text);
+}
+
+@media (max-width: 720px) {
+  .head {
+    margin-bottom: 40px;
+  }
+
+  section > .head {
+    margin-top: 96px;
+    margin-bottom: 32px;
+  }
+
+  .head h1 {
+    font-size: clamp(32px, 10.4vw, 44px);
+  }
+
+  .head p {
+    font-size: 16px;
+  }
+}

@@ -3,7 +3,7 @@ import { Navigation } from "@/components/layout/Navigation";
 import { HomePage } from "@/components/home/HomePage";
 import { getCommunitySnapshot, getFeaturedHuman } from "@/lib/explore";
 import { getHomeModels } from "@/lib/explore/home";
-import { getHomeCapital } from "@/lib/capital/ledger/home";
+import { getHomeCapital } from "@/lib/capital/ledger/funding";
 import { isPrerenderedDeployment } from "@/lib/prerender";
 import { homeUrl } from "@/lib/seo/urls";
 

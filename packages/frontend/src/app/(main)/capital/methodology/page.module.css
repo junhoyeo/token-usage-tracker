@@ -1,0 +1,27 @@
+.prose {
+  max-width: 680px;
+}
+
+.prose h2 {
+  margin: 48px 0 8px;
+  color: var(--v2-text);
+  font-size: 22px;
+  font-weight: 600;
+  font-variation-settings: var(--v2-display-settings);
+  line-height: 1.3;
+}
+
+.prose p {
+  margin: 0;
+  color: var(--v2-text-muted);
+  font-size: 17px;
+  line-height: 1.7;
+  text-wrap: pretty;
+}
+
+.prose a {
+  color: var(--v2-text);
+  text-decoration: underline;
+  text-decoration-color: var(--v2-rule-strong);
+  text-underline-offset: 3px;
+}

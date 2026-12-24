@@ -1,4 +1,4 @@
-import { SUMMABLE_MEASURES, type Amount, type Basis, type Measure, type Quantity, type QuantityMeasure } from "./schema";
+import { SUMMABLE_MEASURES, type Amount, type Basis, type Measure } from "./schema";
 
 /**
  * The ledger guard. Every money total on a Capital page goes through `total()`.
@@ -119,44 +119,4 @@ export function totalsByCurrency(amounts: readonly Amount[], measure: Measure): 
   return [...byCurrency.entries()]
     .map(([currency, list]) => total(list, { measure, currency }))
     .sort((a, b) => (b.value ?? 0) - (a.value ?? 0) || a.currency.localeCompare(b.currency));
-}
-
-/** Like total(), but reports why a set cannot be summed instead of throwing. For UI fallbacks ("N deals, largest ..."). */
-export function tryTotal(
-  amounts: readonly Amount[],
-  expected: { measure: Measure; currency: string }
-): { ok: true; total: LedgerTotal } | { ok: false; reason: string } {
-  try {
-    return { ok: true, total: total(amounts, expected) };
-  } catch (error) {
-    if (error instanceof LedgerTotalError) return { ok: false, reason: error.message };
-    throw error;
-  }
-}
-
-/**
- * Capacity follows the same rule as money: one measure (critical IT MW, GW, GPUs) and one basis
- * family. "Up to 5 GW" plus "about 3.5 GW" is not a number, so mixed sets are not added.
- */
-export function tryQuantityTotal(
-  quantities: ReadonlyArray<Pick<Quantity, "measure" | "value" | "basis">>,
-  measure: QuantityMeasure
-):
-  | { ok: true; value: number; family: BasisFamily; approximate: boolean; count: number }
-  | { ok: false; reason: string; largest: number | null; largestBasis: Basis | null } {
-  const list = quantities.filter((q) => q.measure === measure);
-  const top = list.reduce<(typeof list)[number] | null>((best, q) => (best === null || q.value > best.value ? q : best), null);
-  const largest = top?.value ?? null;
-  const largestBasis = top?.basis ?? null;
-  if (list.length === 0) return { ok: false, reason: "no stated capacity", largest, largestBasis };
-  const families = new Set(list.map((q) => basisFamily(q.basis)));
-  if (families.has(null)) return { ok: false, reason: "a range cannot be added", largest, largestBasis };
-  if (families.size > 1) return { ok: false, reason: "stated with different bases (about, up to, more than)", largest, largestBasis };
-  return {
-    ok: true,
-    value: list.reduce((sum, q) => sum + q.value, 0),
-    family: [...families][0] as BasisFamily,
-    approximate: list.some((q) => q.basis === "approximately" || q.basis === "up_to_approximately"),
-    count: list.length,
-  };
 }

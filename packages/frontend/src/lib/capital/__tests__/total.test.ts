@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { basisFamily, total, totalsByCurrency, tryQuantityTotal, tryTotal, LedgerTotalError } from "@/lib/capital/ledger/total";
+import { basisFamily, total, totalsByCurrency, LedgerTotalError } from "@/lib/capital/ledger/total";
 import {
   formatAmountShort,
   formatAmountWords,
   formatMoney,
   formatQuantity,
+  formatQuantityWords,
   formatTerm,
   formatTotal,
   monogram,
@@ -85,40 +86,15 @@ describe("ledger total() guard", () => {
     expect(formatTotal(total([], { measure: "equity_raised", currency: "USD" }))).toBe("—");
   });
 
-  it("totals per currency without converting, and tryTotal reports why a set cannot be summed", () => {
+  it("totals per currency without converting", () => {
     const totals = totalsByCurrency([amount({ id: "u", value: 10 }), amount({ id: "e", value: 20, currency: "EUR" })], "equity_raised");
     expect(totals.map((t) => [t.currency, t.value])).toEqual([
       ["EUR", 20],
       ["USD", 10],
     ]);
-    const mixed = tryTotal([amount({}), amount({ id: "b", basis: "more_than" })], { measure: "equity_raised", currency: "USD" });
-    expect(mixed.ok).toBe(false);
     expect(basisFamily("up_to_approximately")).toBe("ceiling");
     expect(basisFamily("at_least")).toBe("floor");
     expect(basisFamily("range")).toBeNull();
-  });
-});
-
-describe("capacity totals", () => {
-  it("add only one measure with one basis family", () => {
-    const ok = tryQuantityTotal(
-      [
-        { measure: "it_load_mw", value: 401, basis: "approximately" },
-        { measure: "it_load_mw", value: 168, basis: "exact" },
-        { measure: "capacity_gw", value: 5, basis: "up_to" },
-      ],
-      "it_load_mw"
-    );
-    expect(ok).toEqual({ ok: true, value: 569, family: "point", approximate: true, count: 2 });
-    const mixed = tryQuantityTotal(
-      [
-        { measure: "capacity_gw", value: 5, basis: "up_to" },
-        { measure: "capacity_gw", value: 3.5, basis: "approximately" },
-      ],
-      "capacity_gw"
-    );
-    expect(mixed).toMatchObject({ ok: false, largest: 5, largestBasis: "up_to" });
-    expect(tryQuantityTotal([], "gpus")).toMatchObject({ ok: false, largest: null, largestBasis: null });
   });
 });
 
@@ -134,7 +110,8 @@ describe("formatting", () => {
     expect(formatAmountShort({ value: 6_500_000_000, currency: "USD", basis: "up_to_approximately" })).toBe("≤≈$6.5B");
     expect(formatAmountWords({ value: 100_000_000_000, currency: "USD", basis: "more_than" })).toBe("more than $100B");
     expect(formatAmountShort({ value: null, currency: "USD", basis: "exact" })).toBe("Undisclosed");
-    expect(formatQuantity({ value: 401, measure: "it_load_mw", basis: "approximately" }, true)).toBe("≈401 MW critical IT load");
+    expect(formatQuantity({ value: 401, measure: "it_load_mw", basis: "approximately" })).toBe("≈401 MW");
+    expect(formatQuantityWords({ value: 401, measure: "it_load_mw", basis: "approximately" })).toBe("about 401 MW");
     expect(formatTerm({ years: 7 })).toBe("7 yrs");
     expect(formatTerm({ through: "2031-05-31" })).toBe("through May 31, 2031");
     expect(monogram("Mistral AI")).toBe("MA");

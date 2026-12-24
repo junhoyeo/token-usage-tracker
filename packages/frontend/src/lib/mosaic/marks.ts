@@ -16,8 +16,7 @@ const STEEL = "#8a96a8";
 interface Mark {
   /** None for a black and white mark. */
   colors: string[];
-  /** Model marks have one, company pictures do not. */
-  shape?: string;
+  shape: string;
   /** For a mark with several colours, one bitmap per colour. */
   layers?: string[];
 }
@@ -50,6 +49,11 @@ function shades(color: string): string[] {
 
 function find(src: string | null): Mark | undefined {
   return src ? (marks as Record<string, Mark>)[src] : undefined;
+}
+
+/** The main colour of the mark at `src`. */
+export function markColor(src: string | null): string {
+  return find(src)?.colors[0] ?? STEEL;
 }
 
 /** How much of each cell a bitmap covers (0 to 1) on a grid of `side` x `side` cells. */
@@ -90,14 +94,14 @@ function paint(columns: number, rows: number, colorAt: (x: number, y: number) =>
 export function markBar(src: string | null, count: number, rows: number): LogoMosaic {
   const columns = Math.ceil(count / rows);
   const cells = cellsPath(columns, rows, (x, y) => x * rows + y < count);
-  return { columns, rows, cells, shades: shades(find(src)?.colors[0] ?? STEEL), glow: null, paints: [] };
+  return { columns, rows, cells, shades: shades(markColor(src)), glow: null, paints: [] };
 }
 
-/** The mark at `src` drawn with exactly `count` cells: more cells, bigger mark. One without a shape is a block. */
+/** The mark at `src` drawn with exactly `count` cells: more cells, bigger mark. An unknown one is a block. */
 export function markMosaic(src: string | null, count: number): LogoMosaic {
   const mark = find(src);
   let side = Math.ceil(Math.sqrt(count));
-  if (!mark?.shape) return markBar(src, count, side);
+  if (!mark) return markBar(src, count, side);
   let ink = coverage(mark.shape, side);
   while (ink.filter((amount) => amount >= 0.5).length < count && side < BITMAP_SIZE) {
     ink = coverage(mark.shape, ++side);
