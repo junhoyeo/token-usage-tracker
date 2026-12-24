@@ -1,3 +1,4 @@
+import { getExploreCacheGeneration } from "@/lib/explore/revision";
 import { loadPublicProfileForPage } from "@/lib/publicProfileData";
 import { getWrappedStats, WRAPPED_RANGE, type WrappedStats } from "./stats";
 
@@ -8,7 +9,10 @@ type WrappedResult =
   | { kind: "notFound" };
 
 export async function loadWrapped(username: string): Promise<WrappedResult> {
-  const result = await loadPublicProfileForPage(username, "custom", WRAPPED_RANGE);
+  // Read this before the owner lookup. Hiding tools, withholding rank or
+  // deleting data advances the revision in the same database transaction.
+  const revision = await getExploreCacheGeneration();
+  const result = await loadPublicProfileForPage(username, "custom", WRAPPED_RANGE, revision);
   if (result.kind === "redirect") return result;
   if (result.kind === "error") {
     if (result.status >= 500) throw new Error("Failed to load public profile");

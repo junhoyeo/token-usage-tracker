@@ -7,6 +7,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ user
   const url = new URL(request.url);
   const format = url.searchParams.get("format") ?? "wide";
   const theme = url.searchParams.get("theme") ?? "dark";
+  const preview = url.searchParams.get("preview") === "1";
   if ((format !== "wide" && format !== "story") || (theme !== "dark" && theme !== "light")) {
     return new Response(null, { status: 400 });
   }
@@ -20,10 +21,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ user
   }
   if (result.kind !== "data") return new Response(null, { status: 404 });
 
-  const jpeg = await renderCard(result.stats, format, theme);
-  return new Response(new Uint8Array(jpeg), {
+  const bytes = await renderCard(result.stats, format, theme, preview);
+  return new Response(new Uint8Array(bytes), {
     headers: {
-      "Content-Type": "image/jpeg",
+      "Content-Type": preview ? "image/webp" : "image/jpeg",
       // Always consult the tagged profile cache after a visibility change or deletion.
       "Cache-Control": "private, no-store",
     },

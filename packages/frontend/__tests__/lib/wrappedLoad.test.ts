@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { loadWrapped } from "@/lib/wrapped/load";
 
+const generation = vi.hoisted(() => vi.fn(async () => "23"));
+vi.mock("@/lib/explore/revision", () => ({ getExploreCacheGeneration: generation }));
 const loadProfile = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/publicProfileData", () => ({ loadPublicProfileForPage: loadProfile }));
 
@@ -25,7 +27,7 @@ describe("loadWrapped", () => {
     expect(loadProfile).toHaveBeenCalledWith("Ada", "custom", {
       start: "2026-01-01",
       end: "2026-12-31",
-    });
+    }, "23");
     const counts = Array(365).fill(0);
     counts[0] = 10;
     counts[59] = 30;
@@ -41,13 +43,13 @@ describe("loadWrapped", () => {
         activeDays: 4,
         longestStreak: 2,
         biggestDay: 30,
-        agentCount: 1,
+        visibleTools: ["Codex CLI"],
         counts,
       },
     });
   });
 
-  it("keeps an unranked profile with only hidden usage and no visible agents", async () => {
+  it("keeps an unranked profile with only hidden usage and no visible tools", async () => {
     loadProfile.mockResolvedValueOnce({
       kind: "data",
       data: {
@@ -60,7 +62,7 @@ describe("loadWrapped", () => {
     });
     await expect(loadWrapped("Ada")).resolves.toMatchObject({
       kind: "data",
-      stats: { rank: null, rankedUsers: null, agentCount: 0, tokens: 50, cost: 1 },
+      stats: { rank: null, rankedUsers: null, visibleTools: [], tokens: 50, cost: 1 },
     });
   });
 
@@ -94,6 +96,13 @@ describe("loadWrapped", () => {
     const redirect = { kind: "redirect", username: "Ada", status };
     loadProfile.mockResolvedValueOnce(redirect);
     await expect(loadWrapped("old")).resolves.toEqual(redirect);
+  });
+
+  it("does not serve cached usage if checking for privacy changes fails", async () => {
+    generation.mockRejectedValueOnce(new Error("unavailable"));
+    const previousCalls = loadProfile.mock.calls.length;
+    await expect(loadWrapped("Ada")).rejects.toThrow("unavailable");
+    expect(loadProfile).toHaveBeenCalledTimes(previousCalls);
   });
 
   it("does not treat a profile service failure as a missing account", async () => {
