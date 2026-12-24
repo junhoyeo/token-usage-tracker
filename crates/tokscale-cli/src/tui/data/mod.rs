@@ -923,6 +923,7 @@ impl DataLoader {
         let mut model_session_ids: HashMap<String, HashSet<String>> = HashMap::new();
         let mut model_days: HashMap<String, BTreeMap<NaiveDate, ModelDayUsage>> = HashMap::new();
         let mut session_map: HashMap<String, SessionUsage> = HashMap::new();
+        let mut openclaw_titles: HashMap<&str, (Option<&str>, bool)> = HashMap::new();
         let mut project_map: HashMap<String, ProjectUsage> = HashMap::new();
         let mut project_session_ids: HashMap<String, HashSet<String>> = HashMap::new();
         // Memoizes the filesystem probes that resolve a workspace key to a label.
@@ -1375,6 +1376,15 @@ impl DataLoader {
             // views are built in the same pass because messages are dropped
             // after aggregation.
             if !is_recovery_floor && !msg.session_id.is_empty() {
+                if msg.client == "openclaw" {
+                    // An OpenClaw ID can belong to more than one agent. Each
+                    // agent resolves its own current title before aggregation.
+                    let title = msg.session_title.as_deref();
+                    let (first_title, conflicted) = openclaw_titles
+                        .entry(msg.session_id.as_str())
+                        .or_insert((title, false));
+                    *conflicted |= *first_title != title;
+                }
                 let session_project_key =
                     self.projects_enabled.then_some(project_group_key.as_str());
                 let session_key = format!("{}:{}", msg.client, msg.session_id);
@@ -1589,6 +1599,19 @@ impl DataLoader {
         for (key, children) in rolled_child_sessions {
             if let Some(entry) = session_rolled_map.get_mut(&key) {
                 entry.subagent_count = children.len() as u32;
+            }
+        }
+
+        for entry in session_map
+            .values_mut()
+            .chain(session_rolled_map.values_mut())
+        {
+            if entry.client == "openclaw"
+                && openclaw_titles
+                    .get(entry.session_id.as_str())
+                    .is_some_and(|(_, conflicted)| *conflicted)
+            {
+                entry.title = None;
             }
         }
 

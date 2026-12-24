@@ -2325,7 +2325,8 @@ fn parser_version(client: ClientId) -> u32 {
         // transcript events now carry billing identity only from time-bound
         // message/model-change evidence.
         // v8->v9: include identity/zstd SQL transcript archives.
-        ClientId::OpenClaw => 9,
+        // v9->v10: invalidate TUI aggregates built before OpenClaw reported titles.
+        ClientId::OpenClaw => 10,
         // These clients accumulated parser-only invalidations under the old
         // global schema. Their independent counters start from those histories
         // so future changes have an obvious local version to increment.
@@ -9039,8 +9040,8 @@ mod tests {
     /// OpenClaw transcripts before their path classification changed.
     /// v7 retires SQLite scans that omitted compressed transcript rows.
     #[test]
-    fn test_openclaw_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::OpenClaw), 9);
+    fn test_openclaw_parser_version_invalidates_pre_title_entries() {
+        assert_eq!(parser_version(ClientId::OpenClaw), 10);
     }
 
     #[test]
@@ -10600,7 +10601,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 9);
+        assert_eq!(cached.parser_version, parser_version(ClientId::OpenClaw));
         assert_eq!(cached.messages, parsed);
     }
 
