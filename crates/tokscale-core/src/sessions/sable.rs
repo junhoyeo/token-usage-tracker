@@ -1,6 +1,6 @@
 //! Sable usage log parser.
 //!
-//! Sable is an agentic coding CLI (https://github.com/atrx07/Sable-AI). It
+//! [Sable](https://github.com/atrx07/Sable-AI) is an agentic coding CLI. It
 //! appends one counts-only JSON record per model turn to
 //! `~/.sable/usage.jsonl` (`$SABLE_HOME/usage.jsonl` when `SABLE_HOME` is
 //! set): schema version, timestamp, event/session ids, a workspace hash, the
