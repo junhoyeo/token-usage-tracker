@@ -2429,6 +2429,9 @@ mod tests {
         assert_eq!(clients[61], ClientId::Capy);
         assert_eq!(clients[62], ClientId::Raven);
         assert_eq!(clients[63], ClientId::Empryo);
+        assert_eq!(clients[64], ClientId::DevinCloud);
+        assert_eq!(clients[65], ClientId::FactoryCloud);
+        assert_eq!(clients[66], ClientId::Sable);
     }
 
     #[test]
@@ -2500,6 +2503,7 @@ mod tests {
             "Empryo",
             "Devin Cloud",
             "Factory Cloud",
+            "Sable",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2713,6 +2717,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('$'),
             Some(ClientId::FactoryCloud)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('%'),
+            Some(ClientId::Sable)
         );
     }
 

@@ -81,6 +81,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   // Raven v0.2.8 icon (Apache-2.0). The license is beside the asset.
   raven: "/assets/v2/agents/raven.png",
   empryo: "/assets/v2/agents/client-empryo.webp",
+  sable: "/assets/v2/agents/client-sable.webp",
 };
 
 /** Vendored icon for a client id, or null when there is none. */
