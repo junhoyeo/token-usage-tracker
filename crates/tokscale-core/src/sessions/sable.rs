@@ -105,7 +105,8 @@ fn normalize_tokens(provider: &str, usage: &SableTokenUsage) -> TokenBreakdown {
             .saturating_add(cache_write)
             .saturating_add(reasoning);
         if bucket_sum > total {
-            output = output.saturating_sub(bucket_sum - total);
+            // A bad total cannot imply more overlap than either bucket contains.
+            output -= (bucket_sum - total).min(output).min(reasoning);
         }
     }
 
@@ -293,6 +294,22 @@ mod tests {
         assert_eq!(message.tokens.output, 300);
         assert_eq!(message.tokens.reasoning, 200);
         assert_eq!(message.tokens.total(), 1500);
+    }
+
+    #[test]
+    fn inconsistent_total_only_removes_possible_reasoning_overlap() {
+        for (reasoning_tokens, expected_output) in [(0, 2), (1, 1), (8, 0)] {
+            let usage = SableTokenUsage {
+                input_tokens: 100,
+                output_tokens: 2,
+                total_tokens: 90,
+                reasoning_tokens,
+                ..Default::default()
+            };
+            let tokens = normalize_tokens("groq", &usage);
+            assert_eq!(tokens.output, expected_output);
+            assert_eq!(tokens.reasoning, reasoning_tokens);
+        }
     }
 
     #[test]
