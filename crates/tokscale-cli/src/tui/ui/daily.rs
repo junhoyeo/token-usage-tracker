@@ -183,9 +183,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(block, area);
 
     let visible_height = inner.height.saturating_sub(1) as usize;
-    app.set_max_visible_items(visible_height);
     let daily = app.daily_rows();
     if daily.is_empty() {
+        app.set_max_visible_items(visible_height);
         let empty_msg = Paragraph::new(tr(lang, MessageKey::EmptyNoDailyData))
             .style(Style::default().fg(app.theme.muted))
             .alignment(Alignment::Center);
@@ -198,7 +198,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let has_turn_data = daily.iter().any(|(d, _)| d.turn_count > 0);
     let sort_field = app.sort_field;
     let sort_direction = app.sort_direction;
-    let selected_index = app.selected_index;
+    let selected_index = app.selected_index.min(daily.len() - 1);
     let theme_accent = app.theme.accent;
     let selection_style = app.theme.selection_style();
     let metric_input_style = app.theme.metric_input_style();
@@ -287,11 +287,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     .height(1);
 
     let daily_len = daily.len();
-    let mut start = app
-        .scroll_offset
-        .min(selected_index)
-        .max((selected_index + 1).saturating_sub(visible_height.max(1)))
-        .min(daily_len);
     let window = |start: usize| {
         let rows = &daily[start..(start + visible_height).min(daily_len)];
         let first_child = rows.iter().position(|(_, row)| row.is_some());
@@ -299,6 +294,17 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         let end = start + rows.len().min(visible_height - usize::from(show_header));
         (first_child, show_header, end)
     };
+    // The last page can start one row later when a detail header takes a line.
+    // Clamping to the raw height first would undo a click on the down arrow.
+    let last_page = daily_len.saturating_sub(visible_height.max(1));
+    let mut start = app
+        .scroll_offset
+        .min(selected_index)
+        .max((selected_index + 1).saturating_sub(visible_height.max(1)));
+    if start > last_page {
+        let (_, header, last_end) = window(last_page);
+        start = last_page + usize::from(header && last_end < daily_len);
+    }
     let (mut first_child, mut show_header, mut end) = window(start);
     // A header costs one row only when the viewport actually renders it.
     if show_header && selected_index >= end {
@@ -452,6 +458,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
     app.scroll_offset = start;
+    app.set_max_visible_items(end - start);
     app.click_areas.extend(sort_headers);
     for (rect, key) in clicks {
         app.add_click_area(rect, ClickAction::DailyRow(key));
@@ -878,14 +885,39 @@ mod tests {
     }
 
     fn click_row(app: &mut App, row: u16) {
+        click_at(app, 5, row);
+    }
+
+    fn click_at(app: &mut App, column: u16, row: u16) {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 5,
+            column,
             row,
             modifiers: KeyModifiers::NONE,
         });
+    }
+
+    #[test]
+    fn mouse_scroll_respects_the_nested_daily_header() {
+        let mut app = make_app(130);
+        let first = app.data.daily[0].date;
+        app.data.daily[0] = day_with_detail(first, 3.0);
+        app.data.daily.push(day(first - chrono::Days::new(2), 1.0));
+        app.expanded_day = Some(first);
+        // Four data rows would fit, except the nested header takes one line.
+        let draw = |app: &mut App| {
+            app.clear_click_areas();
+            render_body(app, 130, 7)
+        };
+        assert!(!draw(&mut app).contains("2026-05-27"));
+        click_at(&mut app, 129, 5); // Down arrow.
+        assert!(draw(&mut app).contains("2026-05-27"));
+        click_at(&mut app, 129, 4); // Bottom of track selects the final day.
+        assert!(draw(&mut app).contains("2026-05-27"));
+        click_at(&mut app, 129, 1); // Up arrow.
+        assert!(draw(&mut app).contains("2026-05-29"));
     }
 
     #[test]
