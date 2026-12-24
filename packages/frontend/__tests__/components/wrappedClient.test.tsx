@@ -144,6 +144,8 @@ describe("Wrapped 2026", () => {
     showCard({ small: true });
     fireEvent.error(screen.getByRole("img"));
     expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Download JPEG" }).getAttribute("href"))
+      .toBe("/u/ada/wrapped/2026/card?format=story&theme=dark");
     fireEvent.click(screen.getByText("Light"));
     fireEvent.click(screen.getByText("Dark"));
     expect(screen.getByRole("img").getAttribute("src")).toContain("format=story&theme=dark&preview=1");
@@ -157,7 +159,8 @@ describe("Wrapped 2026", () => {
     expect(alt).toContain("Unranked");
     expect(alt).not.toMatch(/Rarity|Mythic/);
     fireEvent.error(screen.getByRole("img"));
-    expect(screen.queryByText("Download JPEG")).toBeNull();
+    expect(screen.getByRole("link", { name: "Download JPEG" }).getAttribute("href"))
+      .toBe("/u/ada/wrapped/2026/card?format=wide&theme=dark");
     expect(screen.getByText("12,345").closest("details")?.open).toBe(true);
     expect(screen.getByText("$42.50")).toBeTruthy();
     expect(screen.getByText("Unranked")).toBeTruthy();

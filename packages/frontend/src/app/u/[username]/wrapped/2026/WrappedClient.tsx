@@ -113,7 +113,7 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
         </Toolbar>
         {failed === src ? (
           <ErrorMessage role="alert">
-            Couldn’t load the card.
+            Couldn’t load the preview.
             <button type="button" onClick={() => setFailed(null)}>Try again</button>
           </ErrorMessage>
         ) : (
@@ -138,7 +138,7 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
         )}
         <Actions>
           {/* Match the picture's media query while JS is still loading. */}
-          {failed !== src && (small === null ? <>{download("wide")}{download("story")}</> : download(format))}
+          {small === null ? <>{download("wide")}{download("story")}</> : download(format)}
           <button type="button" onClick={copyLink}>Copy link</button>
         </Actions>
         {manualCopy && (
