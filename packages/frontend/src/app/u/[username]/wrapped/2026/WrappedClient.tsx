@@ -6,6 +6,7 @@ import { toast } from "react-toastify";
 import styled from "styled-components";
 import { Navigation } from "@/components/layout/Navigation";
 import { cardSizes, wrappedPath, type CardFormat, type CardTheme } from "@/lib/wrapped/card";
+import { getRarity } from "@/lib/wrapped/rarity";
 import type { WrappedStats } from "@/lib/wrapped/stats";
 
 interface WrappedProps {
@@ -44,10 +45,23 @@ export default function WrappedClient({ stats, character, shareUrl }: WrappedPro
     }
   }
 
+  const rarity = getRarity(stats);
+  const rank = stats.rank === null ? "Unranked" : `#${stats.rank.toLocaleString("en-US")}`;
+  const standing = rarity && stats.rankedUsers !== null
+    ? `${rank} of ${stats.rankedUsers.toLocaleString("en-US")}`
+    : rank;
+  const tier = rarity?.topPercent != null ? `${rarity.name} (top ${rarity.topPercent}%)` : rarity?.name;
+  const identity = [
+    ["Character", character.name],
+    ["Rank", standing],
+    ...(tier ? [["Rarity", tier]] : []),
+    ...(rarity?.mythic ? [["Distinction", "Mythic (top 3)"]] : []),
+  ];
+  const description = identity.map(([label, value]) => `${label}: ${value}.`).join(" ");
   const facts = [
+    ...identity,
     ["Tokens", stats.tokens.toLocaleString("en-US")],
     ["Estimated cost", stats.cost.toLocaleString("en-US", { style: "currency", currency: "USD" })],
-    ["Rank", stats.rank === null ? "Unranked" : `#${stats.rank.toLocaleString("en-US")}`],
     ["Active days", stats.activeDays],
     ["Longest streak", `${stats.longestStreak} ${stats.longestStreak === 1 ? "day" : "days"}`],
     ["Biggest day", `${stats.biggestDay.toLocaleString("en-US")} tokens`],
@@ -91,7 +105,7 @@ export default function WrappedClient({ stats, character, shareUrl }: WrappedPro
             <img
               src={src}
               {...cardSizes[format]}
-              alt={`@${stats.username}’s Wrapped 2026: ${character.name}. ${character.line}`}
+              alt={`@${stats.username}’s Wrapped 2026. ${description} ${character.line}`}
               onError={() => setFailed(src)}
             />
           </Preview>

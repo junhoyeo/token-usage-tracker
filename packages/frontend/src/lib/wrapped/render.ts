@@ -5,6 +5,7 @@ import { createCanvas, GlobalFonts, loadImage, type Image } from "@napi-rs/canva
 import { getPublicOrigin } from "@/lib/seo/urls";
 import { cardSizes, type CardFormat, type CardTheme } from "./card";
 import { compactTokens, getCharacter, tokenTier } from "./character";
+import { getRarity } from "./rarity";
 import { WRAPPED_RANGE, type WrappedStats } from "./stats";
 
 const fonts = {
@@ -31,14 +32,23 @@ function image(file: string) {
   return result;
 }
 
+// The glow and activity grid echo the badge, but the name carries the meaning.
+const accents = {
+  Legendary: { dark: "#ffcf83", light: "#96520d" },
+  Epic: { dark: "#c5adff", light: "#643ec2" },
+  Rare: { dark: "#84d9ff", light: "#095fae" },
+  Uncommon: { dark: "#81e6c4", light: "#006e5e" },
+  Common: { dark: "#c6d6fa", light: "#405986" },
+};
+
 const palettes = {
   dark: {
-    ink: "#eef0ff", label: "#bec4ef", line: "#eef0ff36", accent: "#b9a8ff", onAccent: "#070a1f",
-    chip: "#aab4ff1a", rim: "#eef0ff38", on: "#cdbfff", off: "#eef0ff20",
+    ink: "#eef0ff", label: "#bec4ef", line: "#eef0ff36", onAccent: "#070a1f",
+    chip: "#aab4ff1a", rim: "#eef0ff38", off: "#eef0ff20",
   },
   light: {
-    ink: "#1a1d2b", label: "#50566d", line: "#1a1d2b29", accent: "#4c5bf0", onAccent: "#fff",
-    chip: "#ffffff99", rim: "#fffffff2", on: "#4c5bf0", off: "#1a1d2b1a",
+    ink: "#1a1d2b", label: "#50566d", line: "#1a1d2b29", onAccent: "#fff",
+    chip: "#ffffff99", rim: "#fffffff2", off: "#1a1d2b1a",
   },
 };
 
@@ -53,6 +63,9 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
   const wide = format === "wide";
   const dark = theme === "dark";
   const colors = palettes[theme];
+  const rarity = getRarity(stats);
+  const accent = rarity ? accents[rarity.name][theme] : colors.label;
+  const mythic = rarity?.mythic;
   const { width, height } = cardSizes[format];
   const canvas = createCanvas(width, height);
   const g = canvas.getContext("2d");
@@ -90,68 +103,105 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
     g.fillRect(x - radius, y - radius, 2 * radius, 2 * radius);
   }
 
+  function sparkle(x: number, y: number, size: number, color: string) {
+    g.fillStyle = color;
+    g.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const radius = i % 2 === 0 ? size : size / 4;
+      g.lineTo(x + radius * Math.cos(i * Math.PI / 4), y + radius * Math.sin(i * Math.PI / 4));
+    }
+    g.fill();
+  }
+
+  // Preserve the handle's case and proportions, even for a 39-character GitHub name.
+  function heading(value: string, x: number, y: number, maxWidth: number, size: number,
+    align: "left" | "center" = "center", color = colors.ink) {
+    font("Bricolage Grotesque", size);
+    const fitted = Math.min(size, Math.floor(size * maxWidth / g.measureText(value).width));
+    font("Bricolage Grotesque", fitted);
+    text(value, x, y + fitted * 0.34, maxWidth, color, align);
+    return fitted;
+  }
+
   const paper = g.createLinearGradient(0, 0, 0, height);
-  paper.addColorStop(0, dark ? "#0a0d29" : "#f4f5f9");
+  paper.addColorStop(0, dark ? "#090c24" : "#f4f5f9");
   paper.addColorStop(1, dark ? "#182369" : "#eef0fb");
   g.fillStyle = paper;
   g.fillRect(0, 0, width, height);
   glow(0, 0, width * 0.8, dark ? "#b9a8ff1c" : "#cdbdf660");
   glow(width, 0, width * 0.7, dark ? "#ff9ec70f" : "#bfd8ff80");
-  glow(width * 0.2, height, width * 0.7, dark ? "#4c5bf038" : "#ffd2b060");
+  glow(width * 0.2, height, width * 0.7, `${accent}${dark ? "34" : "18"}`);
 
   const margin = wide ? 80 : 84;
-  const header = wide ? 84 : 120;
-  const footer = wide ? 864 : 1872;
+  const header = wide ? 76 : 102;
+  const footer = wide ? 860 : 1870;
   font("Departure Mono", wide ? 22 : 26);
-  text(`${stats.username.toUpperCase()}’S 2026`, margin, header, width - 2 * margin - 180, colors.ink, "left");
-  text("TOKSCALE", width - margin, header, 160, colors.label, "right");
+  text("TOKSCALE", margin, header, 160, colors.ink, "left");
+  text("WRAPPED", width - margin, header, 160, colors.label, "right");
+  if (mythic) {
+    const foil = g.createLinearGradient(0, 0, width, height);
+    foil.addColorStop(0, "#ffcb72");
+    foil.addColorStop(0.34, "#c4a3ff");
+    foil.addColorStop(0.65, "#80daff");
+    foil.addColorStop(1, "#ffd582");
+    g.strokeStyle = foil;
+    g.lineWidth = 5;
+    g.beginPath();
+    g.roundRect(16, 16, width - 32, height - 32, 32);
+    g.stroke();
+    text("MYTHIC", width / 2, header, 180, accent);
+    for (const sign of [-1, 1]) sparkle(width / 2 + sign * 94, header - 8, 15, accent);
+  }
   font("Departure Mono", wide ? 22 : 28);
   g.letterSpacing = "0px";
   text(`${new URL(getPublicOrigin()).host}/u/${stats.username}`, margin, footer, width - 2 * margin - 290, colors.ink, "left");
   font("Departure Mono", wide ? 16 : 21);
   text("DESIGN BY SLOPIE", width - margin, footer, 268, colors.label, "right");
 
-  const cx = wide ? 380 : width / 2;
-  const cy = wide ? 580 : 718;
-  const yearWidth = wide ? 480 : 720;
-  const size = wide ? 480 : 505;
-  g.drawImage(hero, cx - yearWidth / 2, wide ? 104 : 120, yearWidth, yearWidth * hero.height / hero.width);
-  glow(cx, cy, size * 0.8, dark ? "#6e75ff70" : "#b0b8ff80");
-  g.drawImage(emblem, cx - size / 2, cy - size / 2, size, size);
-
-  // Sparkles stay in the margins, clear of names and numbers of any length.
-  for (const [x, y, r] of [[0.07, 0.22, 7], [0.92, 0.3, 9], [0.10, 0.45, 12], [0.9, 0.44, 5], [0.06, 0.56, 6], [0.94, 0.57, 10]]) {
-    const px = x * (wide ? 720 : width);
-    const py = y * (wide ? 1250 : height);
-    g.fillStyle = dark ? "#cdbfffaa" : "#8c92e0aa";
-    g.beginPath();
-    for (let i = 0; i < 8; i++) {
-      const radius = i % 2 === 0 ? r : r / 4;
-      g.lineTo(px + radius * Math.cos(i * Math.PI / 4), py + radius * Math.sin(i * Math.PI / 4));
-    }
-    g.fill();
+  const cx = wide ? 368 : width / 2;
+  const cy = wide ? 508 : 746;
+  const yearWidth = wide ? 460 : 606;
+  const size = wide ? 472 : 480;
+  // The crown fills the Overlord artwork. Other emblems have wider transparent margins.
+  const emblemSize = character.id === "overlord" ? size : size * 1.18;
+  g.drawImage(hero, cx - yearWidth / 2, wide ? 65 : 90, yearWidth, yearWidth * hero.height / hero.width);
+  glow(cx, cy, size * 0.78, `${accent}${dark ? "56" : "2a"}`);
+  g.drawImage(emblem, cx - emblemSize / 2, cy - emblemSize / 2, emblemSize, emblemSize);
+  for (const [x, y, r] of [[-0.59, -0.65, 7], [0.55, -0.53, 9], [-0.53, -0.18, 13], [0.53, 0.08, 6], [-0.60, 0.25, 6], [0.57, 0.37, 12]]) {
+    if (wide || y > -0.5) sparkle(cx + x * size, cy + y * size, r, `${accent}aa`);
   }
 
-  const titleX = wide ? 720 : cx;
+  const titleX = wide ? 710 : cx;
   const align = wide ? "left" : "center";
-  font("Bricolage Grotesque", wide ? 96 : 120);
-  text(character.name.toLowerCase(), titleX, wide ? 197 : 1065, wide ? 810 : 908, colors.ink, align);
-  font("Geist", wide ? 26 : 34);
-  text(character.line, titleX, wide ? 247 : 1118, wide ? 810 : 900, colors.label, align);
+  const titleSize = heading(
+    `@${stats.username}`, titleX, wide ? 146 : 455, wide ? 820 : 932, wide ? 110 : 126, align,
+  );
+  const labelSize = Math.min(titleSize * 0.8, wide ? 54 : 64);
+  heading(character.name, cx, wide ? 770 : 1010, wide ? 560 : 860, labelSize, "center", accent);
+  font("Geist", wide ? 27 : 34);
+  text(character.line, titleX, wide ? 240 : 1090, wide ? 806 : 900, colors.label, align);
 
-  const tags = [tokenTier(stats.tokens), character.rarity];
-  if (stats.rank !== null) tags.push(`#${stats.rank.toLocaleString("en-US")} in 2026`);
-  const tagSize = wide ? 18 : 24;
+  const tags: string[] = [];
+  if (rarity) tags.push(rarity.name);
+  if (rarity?.topPercent) tags.push(`Top ${rarity.topPercent}%`);
+  if (stats.rank !== null) {
+    const count = stats.rankedUsers ? ` of ${stats.rankedUsers.toLocaleString("en-US")}` : "";
+    tags.push(`#${stats.rank.toLocaleString("en-US")}${count}`);
+  } else {
+    tags.push("Unranked");
+  }
+  const tagSize = wide ? 21 : 26;
   font("Departure Mono", tagSize);
   const pills = tags.map((tag) => tag.toUpperCase());
   const widths = pills.map((tag) => g.measureText(tag).width + tagSize * 1.8);
   const gap = tagSize * 0.6;
   const pillsWidth = widths.reduce((a, b) => a + b) + gap * (tags.length - 1);
   let left = wide ? titleX : (width - pillsWidth) / 2;
-  const top = wide ? 274 : 1149;
+  const top = wide ? 269 : 1134;
   pills.forEach((tag, i) => {
-    box(left, top, widths[i], tagSize * 2.1, tagSize, i === 0 ? colors.accent : colors.chip);
-    text(tag, left + widths[i] / 2, top + tagSize * 1.4, widths[i], i === 0 ? colors.onAccent : colors.ink);
+    const filled = i === 0 && rarity !== null;
+    box(left, top, widths[i], tagSize * 2.1, tagSize, filled ? accent : colors.chip);
+    text(tag, left + widths[i] / 2, top + tagSize * 1.4, widths[i], filled ? colors.onAccent : colors.ink);
     left += widths[i] + gap;
   });
 
@@ -205,7 +255,9 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
   g.fillStyle = colors.line;
   g.fillRect(x + pad, divider, w - 2 * pad, 2);
   font("Departure Mono", wide ? 15 : 21);
-  text("YOUR YEAR IN DAYS  ·  DAILY TOKENS", x + pad, divider + (wide ? 29 : 44), w - 2 * pad, colors.label, "left");
+  const captionY = divider + (wide ? 29 : 44);
+  text("DAILY TOKENS", x + pad, captionY, w * 0.3, colors.label, "left");
+  text(`MILESTONE: ${tokenTier(stats.tokens).toUpperCase()}`, x + w - pad, captionY, w * 0.57, colors.label, "right");
   const offset = new Date(WRAPPED_RANGE.start).getUTCDay();
   const cell = (w - 2 * pad) / Math.ceil((stats.counts.length + offset) / 7);
   stats.counts.forEach((tokens, i) => {
@@ -215,7 +267,7 @@ export async function renderCard(stats: WrappedStats, format: CardFormat, theme:
     const py = divider + (wide ? 42 : 64) + (day + 0.5) * cell;
     g.beginPath();
     if (tokens > 0) {
-      g.fillStyle = colors.on;
+      g.fillStyle = accent;
       g.globalAlpha = 0.55 + 0.45 * Math.sqrt(tokens / stats.biggestDay);
       g.roundRect(px - cell * 0.375, py - cell * 0.375, cell * 0.75, cell * 0.75, cell * 0.24);
     } else {

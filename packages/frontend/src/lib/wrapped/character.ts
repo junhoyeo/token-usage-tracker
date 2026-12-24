@@ -21,33 +21,33 @@ export function compactTokens(tokens: number) {
   return compact.format(tokens);
 }
 
-export function getCharacter({ tokens, longestStreak, agentCount, biggestDay }: WrappedStats) {
+export function getCharacter({ tokens, longestStreak, agentCount, biggestDay, activeDays }: WrappedStats) {
   if (tokens >= SINGULARITY && agentCount >= 5) {
     return {
-      id: "overlord", name: "The Overlord", rarity: "Legendary",
-      line: `an army of agents and ${compactTokens(tokens)} tokens. bow.`,
+      id: "overlord", name: "The Overlord",
+      line: `${agentCount} agents at your command. ${compactTokens(tokens)} tokens.`,
     };
   }
   if (longestStreak >= 30) {
     return {
-      id: "machine", name: "The Machine", rarity: "Epic",
-      line: `${longestStreak} days in a row. touch grass (after this).`,
+      id: "machine", name: "The Machine",
+      line: `${longestStreak} days in a row. Weekends included.`,
     };
   }
   if (agentCount >= 4) {
     return {
-      id: "collector", name: "The Collector", rarity: "Rare",
-      line: `${agentCount} coding agents. who needs a favorite?`,
+      id: "collector", name: "The Collector",
+      line: `${agentCount} coding agents. Who needs a favorite?`,
     };
   }
   if (tokens > 0 && biggestDay >= tokens / 2) {
     return {
-      id: "speedrunner", name: "The Speedrunner", rarity: "Rare",
-      line: `${compactTokens(biggestDay)} tokens in one day. no warmup.`,
+      id: "speedrunner", name: "The Speedrunner",
+      line: `${compactTokens(biggestDay)} ${biggestDay === 1 ? "token" : "tokens"} in a single day.`,
     };
   }
   return {
-    id: "architect", name: "The Architect", rarity: "Common",
-    line: "one day at a time. one build at a time.",
+    id: "architect", name: "The Architect",
+    line: `You built on ${activeDays} ${activeDays === 1 ? "day" : "days"} this year.`,
   };
 }
