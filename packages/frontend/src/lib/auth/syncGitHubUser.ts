@@ -7,6 +7,7 @@ import {
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
 import { expireExploreCache } from "@/lib/explore/cache";
+import { advanceExploreCacheRevision } from "@/lib/explore/revision";
 import { revalidateUserGroupLeaderboards } from "@/lib/groups/cache";
 import { isValidGitHubUsername } from "@/lib/validation/username";
 
@@ -406,7 +407,6 @@ async function persistGitHubUserProfileAttempt(
 
   const invalidatedUsernames = new Set<string>();
   const invalidatedUserIds = new Set<string>();
-  let publicProfileChanged = false;
 
   const txResult = await db.transaction<
     UpsertGitHubUserResult | null | typeof identityRowsChanged
@@ -429,6 +429,7 @@ async function persistGitHubUserProfileAttempt(
       return identityRowsChanged;
     }
 
+    let existingProfileChanged = false;
     let pendingSwap: {
       userId: string;
       displayNameCustom: boolean;
@@ -443,7 +444,7 @@ async function persistGitHubUserProfileAttempt(
       );
       invalidatedUsernames.add(conflict.username);
       invalidatedUserIds.add(conflict.id);
-      publicProfileChanged = true;
+      existingProfileChanged = true;
 
       const desiredTaken = await tx
         .select({ id: users.id })
@@ -504,7 +505,6 @@ async function persistGitHubUserProfileAttempt(
       .returning({ username: userPreviousUsernames.username });
     if (removedPriorRedirect.length > 0) {
       invalidatedUsernames.add(input.login);
-      publicProfileChanged = true;
     }
 
     let userRecord: SyncedUserRecord;
@@ -527,7 +527,7 @@ async function persistGitHubUserProfileAttempt(
         existingUser.displayName !== nextDisplayName ||
         existingUser.avatarUrl !== input.avatarUrl
       ) {
-        publicProfileChanged = true;
+        existingProfileChanged = true;
         invalidatedUserIds.add(existingUser.id);
         invalidatedUsernames.add(existingUser.username);
         invalidatedUsernames.add(input.login);
@@ -584,7 +584,6 @@ async function persistGitHubUserProfileAttempt(
       };
     } else {
       isNewUser = true;
-      publicProfileChanged = true;
       invalidatedUsernames.add(input.login);
 
       const [inserted] = await tx
@@ -633,6 +632,9 @@ async function persistGitHubUserProfileAttempt(
       invalidatedUsernames.add(pendingSwap.profile.login);
     }
 
+    // A new account has no usage in Explore, but it can displace an existing holder.
+    if (existingProfileChanged) await advanceExploreCacheRevision(tx);
+
     return {
       user: userRecord,
       isNewUser,
@@ -645,7 +647,7 @@ async function persistGitHubUserProfileAttempt(
     return txResult;
   }
 
-  if (publicProfileChanged || invalidatedUsernames.size > 0) {
+  if (invalidatedUsernames.size > 0) {
     await invalidateUserIdentityCaches({
       usernames: invalidatedUsernames,
       userIds: invalidatedUserIds,

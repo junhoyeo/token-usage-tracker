@@ -267,6 +267,20 @@
       "when": 1796823336666,
       "tag": "0037_user_hidden_usage",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1798109414681,
+      "tag": "0038_explore_snapshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1798109999831,
+      "tag": "0039_invalidate_explore_snapshots",
+      "breakpoints": true
     }
   ]
 }

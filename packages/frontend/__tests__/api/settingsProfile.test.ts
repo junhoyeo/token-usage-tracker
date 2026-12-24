@@ -4,14 +4,27 @@ const mockState = vi.hoisted(() => {
   const getSession = vi.fn();
   const getSessionFromHeader = vi.fn();
   const invalidateUserIdentityCaches = vi.fn(async () => undefined);
+  const advanceExploreCacheRevision = vi.fn(async () => {});
   const eq = vi.fn((left: unknown, right: unknown) => ({ op: "eq", left, right }));
-  const returning = vi.fn(async () => updatedRows);
+  let storedDisplayName: string | null;
+  const lock = vi.fn(async () =>
+    updatedRows.length ? [{ displayName: storedDisplayName }] : [],
+  );
+  const returning = vi.fn(async () => {
+    storedDisplayName = updatedRows[0]?.displayName ?? null;
+    return updatedRows;
+  });
   const where = vi.fn(() => ({ returning }));
   const set = vi.fn((values: Record<string, unknown>) => {
     lastSetValues = values;
     return { where };
   });
   const update = vi.fn(() => ({ set }));
+  const tx = {
+    select: () => ({ from: () => ({ where: () => ({ for: lock }) }) }),
+    update,
+  };
+  const transaction = vi.fn((callback: (tx: unknown) => Promise<unknown>) => callback(tx));
 
   let updatedRows: Array<{
     id: string;
@@ -38,10 +51,14 @@ const mockState = vi.hoisted(() => {
     getSessionFromHeader,
     invalidateUserIdentityCaches,
     eq,
-    db: { update },
+    db: { transaction },
+    tx,
+    lock,
+    advanceExploreCacheRevision,
     users,
-    setUpdatedRows(rows: typeof updatedRows) {
+    setUpdatedRows(rows: typeof updatedRows, currentName: string | null = "Alice GitHub") {
       updatedRows = rows;
+      storedDisplayName = currentName;
     },
     getLastSetValues() {
       return lastSetValues;
@@ -50,6 +67,9 @@ const mockState = vi.hoisted(() => {
       getSession.mockReset();
       getSessionFromHeader.mockReset();
       invalidateUserIdentityCaches.mockClear();
+      advanceExploreCacheRevision.mockReset();
+      transaction.mockClear();
+      lock.mockClear();
       eq.mockClear();
       returning.mockClear();
       where.mockClear();
@@ -72,6 +92,10 @@ vi.mock("@/lib/auth/session", () => ({
 
 vi.mock("@/lib/auth/syncGitHubUser", () => ({
   invalidateUserIdentityCaches: mockState.invalidateUserIdentityCaches,
+}));
+
+vi.mock("@/lib/explore/revision", () => ({
+  advanceExploreCacheRevision: mockState.advanceExploreCacheRevision,
 }));
 
 vi.mock("@/lib/db", () => ({
@@ -123,7 +147,7 @@ describe("PATCH /api/settings/profile", () => {
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Not authenticated" });
     expect(mockState.getSession).not.toHaveBeenCalled();
-    expect(mockState.db.update).not.toHaveBeenCalled();
+    expect(mockState.db.transaction).not.toHaveBeenCalled();
   });
 
   it("returns 401 for cookie auth when Origin is not allowed", async () => {
@@ -139,7 +163,7 @@ describe("PATCH /api/settings/profile", () => {
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Not authenticated" });
     expect(mockState.getSession).not.toHaveBeenCalled();
-    expect(mockState.db.update).not.toHaveBeenCalled();
+    expect(mockState.db.transaction).not.toHaveBeenCalled();
   });
 
   it("returns 401 when unauthenticated", async () => {
@@ -149,7 +173,7 @@ describe("PATCH /api/settings/profile", () => {
 
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Not authenticated" });
-    expect(mockState.db.update).not.toHaveBeenCalled();
+    expect(mockState.db.transaction).not.toHaveBeenCalled();
   });
 
   it("rejects invalid JSON, control characters, and names over 120 characters", async () => {
@@ -168,7 +192,7 @@ describe("PATCH /api/settings/profile", () => {
       createRequest({ displayName: "a".repeat(121) }),
     );
     expect(tooLong.status).toBe(400);
-    expect(mockState.db.update).not.toHaveBeenCalled();
+    expect(mockState.db.transaction).not.toHaveBeenCalled();
   });
 
   it("sets a trimmed custom display name, marks displayNameCustom=true, and invalidates caches", async () => {
@@ -205,6 +229,8 @@ describe("PATCH /api/settings/profile", () => {
       displayNameCustom: true,
     });
     expect(mockState.eq).toHaveBeenCalledWith(mockState.users.id, "user-1");
+    expect(mockState.lock).toHaveBeenCalledWith("update");
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledWith(mockState.tx);
     expect(mockState.invalidateUserIdentityCaches).toHaveBeenCalledWith({
       usernames: ["Alice"],
       userIds: ["user-1"],
@@ -226,7 +252,7 @@ describe("PATCH /api/settings/profile", () => {
         avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4",
         email: "alice@example.com",
       },
-    ]);
+    ], "Alice Dev");
 
     const emptyResponse = await PATCH(createRequest({ displayName: "   " }));
     expect(emptyResponse.status).toBe(200);
@@ -243,11 +269,25 @@ describe("PATCH /api/settings/profile", () => {
       displayNameCustom: false,
     });
     expect(mockState.eq).toHaveBeenNthCalledWith(2, mockState.users.id, "user-1");
+    // The second clear is a no-op, even though the session still has the old name.
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledOnce();
     expect(mockState.invalidateUserIdentityCaches).toHaveBeenCalledTimes(2);
     expect(mockState.invalidateUserIdentityCaches).toHaveBeenLastCalledWith({
       usernames: ["Alice"],
       userIds: ["user-1"],
     });
+  });
+
+  it("fails the edit before invalidating tags if the revision cannot advance", async () => {
+    mockState.getSession.mockResolvedValue(session());
+    mockState.setUpdatedRows([{ ...session(), email: null, displayNameCustom: true }], "Another name");
+    mockState.advanceExploreCacheRevision.mockRejectedValueOnce(new Error("revision unavailable"));
+
+    const response = await PATCH(createRequest({ displayName: "Alice GitHub" }));
+
+    expect(response.status).toBe(500);
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledWith(mockState.tx);
+    expect(mockState.invalidateUserIdentityCaches).not.toHaveBeenCalled();
   });
 
   it("returns 404 if the authenticated user row is missing", async () => {
@@ -258,6 +298,7 @@ describe("PATCH /api/settings/profile", () => {
 
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error: "User not found" });
+    expect(mockState.advanceExploreCacheRevision).not.toHaveBeenCalled();
     expect(mockState.invalidateUserIdentityCaches).not.toHaveBeenCalled();
   });
 });

@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { db, users } from "@/lib/db";
 import { getSessionFromRequest } from "@/lib/auth/requestSession";
 import { invalidateUserIdentityCaches } from "@/lib/auth/syncGitHubUser";
+import { advanceExploreCacheRevision } from "@/lib/explore/revision";
 import { UpdateProfileDisplayNameSchema } from "@/lib/validation/displayName";
 
 /**
@@ -51,22 +52,33 @@ export async function PATCH(request: Request) {
     const displayNameCustom = displayName !== null;
     const updatedAt = new Date();
 
-    const [updated] = await db
-      .update(users)
-      .set({
-        displayName,
-        displayNameCustom,
-        updatedAt,
-      })
-      .where(eq(users.id, session.id))
-      .returning({
-        id: users.id,
-        username: users.username,
-        displayName: users.displayName,
-        displayNameCustom: users.displayNameCustom,
-        avatarUrl: users.avatarUrl,
-        email: users.email,
-      });
+    const updated = await db.transaction(async (tx) => {
+      // The session may predate a concurrent GitHub sync or another profile edit.
+      const userCondition = eq(users.id, session.id);
+      const [current] = await tx
+        .select({ displayName: users.displayName })
+        .from(users)
+        .where(userCondition)
+        .for("update");
+      if (!current) return null;
+
+      const [row] = await tx
+        .update(users)
+        .set({ displayName, displayNameCustom, updatedAt })
+        .where(userCondition)
+        .returning({
+          id: users.id,
+          username: users.username,
+          displayName: users.displayName,
+          displayNameCustom: users.displayNameCustom,
+          avatarUrl: users.avatarUrl,
+          email: users.email,
+        });
+      if (row && row.displayName !== current.displayName) {
+        await advanceExploreCacheRevision(tx);
+      }
+      return row;
+    });
 
     if (!updated) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
