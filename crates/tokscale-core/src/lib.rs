@@ -4914,11 +4914,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     .as_deref()
                     .and_then(sessions::openclaw::codex_mirror_turn_from_dedup_key)
                 {
-                    mirrored_thread_sessions
+                    let (session_id, title) = mirrored_thread_sessions
                         .entry(mirror.thread.to_string())
                         .or_insert_with(|| {
                             (message.session_id.clone(), message.session_title.clone())
                         });
+                    // Keep the first session ID, but only show a title all mirrors agree on.
+                    if *session_id != message.session_id || *title != message.session_title {
+                        *title = None;
+                    }
                     if recorded_codex_turns.covers(mirror.thread, mirror.turn) {
                         continue;
                     }
@@ -21824,6 +21828,56 @@ mod tests {
                 ("sess-codex".to_string(), 400, 300),
             ]
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_rollout_drops_conflicting_titles_from_covered_mirrors() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+
+        let rollout_dir = home.join(".openclaw/agents/main/agent/codex-home/sessions/2026/08/30");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout_path = rollout_dir.join(format!(
+            "rollout-2026-08-30T10-00-00-{OPENCLAW_CODEX_THREAD}.jsonl"
+        ));
+        std::fs::write(
+            rollout_path,
+            openclaw_codex_rollout_with_turns(
+                OPENCLAW_CODEX_THREAD,
+                "openclaw",
+                &[
+                    ("turn-1", &[(1000, 700, 50)]),
+                    ("turn-2", &[(500, 100, 40)]),
+                ],
+            ),
+        )
+        .unwrap();
+        for (agent, turn, entry) in [
+            ("main", "turn-1", r#"{"title":"First title"}"#),
+            ("other", "turn-2", r#"{"title":"Second title"}"#),
+        ] {
+            let event =
+                openclaw_codex_mirror_event(agent, OPENCLAW_CODEX_THREAD, turn, 1_756_548_005_000);
+            let db = seed_openclaw_agent_db(home, agent, "shared", Some("codex"), &[event]);
+            let conn = rusqlite::Connection::open(db).unwrap();
+            create_openclaw_titled_node(&conn, "shared", entry);
+        }
+
+        let expected = vec![
+            ("openclaw".to_string(), "shared".to_string(), 300, 700, 50),
+            ("openclaw".to_string(), "shared".to_string(), 400, 100, 40),
+        ];
+        for _ in 0..2 {
+            let messages =
+                parse_all_messages_with_pricing(home.to_str().unwrap(), &["openclaw".into()], None);
+            assert_eq!(openclaw_usage_by_client_session(&messages), expected);
+            assert!(messages
+                .iter()
+                .all(|message| message.session_title.is_none()));
+        }
     }
 
     #[test]
