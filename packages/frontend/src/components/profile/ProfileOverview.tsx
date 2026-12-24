@@ -4,10 +4,12 @@ import { describeRankingWindow } from "@/lib/reportingPeriods";
 
 import { useMemo, useState, useSyncExternalStore } from "react";
 import Image from "next/image";
+import Link from "next/link";
 import styled, { css } from "styled-components";
 import { toast } from "react-toastify";
 import { formatCurrency, formatNumber } from "@/lib/utils";
 import { trackEvent } from "@/lib/analytics/events";
+import { wrappedPath } from "@/lib/wrapped/card";
 import { ProfileEmbedDialog } from "./ProfileEmbedDialog";
 import type { ProfileStatsData, ProfileUser } from "./types";
 
@@ -254,6 +256,19 @@ const actionStyles = css`
 
   @media (prefers-reduced-motion: reduce) {
     transition: none;
+  }
+`;
+
+const WrappedLink = styled(Link)`
+  ${actionStyles}
+  color: var(--service-focus);
+
+  &:hover {
+    background: var(--service-accent-soft);
+  }
+
+  @container (max-width: 390px) {
+    width: 100%;
   }
 `;
 
@@ -513,6 +528,12 @@ export function ProfileOverview({
         </Identity>
 
         <Actions aria-label="Profile actions">
+          <WrappedLink
+            href={wrappedPath(user.username)}
+            prefetch={false}
+          >
+            Wrapped 2026
+          </WrappedLink>
           <PrimaryAction
             type="button"
             onClick={() => setIsEmbedDialogOpen(true)}
