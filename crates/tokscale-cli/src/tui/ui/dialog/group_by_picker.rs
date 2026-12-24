@@ -92,6 +92,11 @@ impl GroupByPickerDialog {
         }
     }
 
+    fn scroll_start(&self, list: Rect) -> usize {
+        let visible = usize::from(list.height) / LINES_PER_OPTION;
+        super::centered_scroll_start(self.cursor, self.options.len(), visible)
+    }
+
     fn select_current(&mut self) {
         let new_value = self.options[self.cursor].value.clone();
         let changed = *self.selected.borrow() != new_value;
@@ -148,7 +153,12 @@ impl DialogContent for GroupByPickerDialog {
         let list_area = rows[2];
         let mut items: Vec<ListItem> = Vec::new();
 
-        for (i, opt) in self.options.iter().enumerate() {
+        for (i, opt) in self
+            .options
+            .iter()
+            .enumerate()
+            .skip(self.scroll_start(list_area))
+        {
             let is_cursor = i == self.cursor;
             let is_active = *current == opt.value;
 
@@ -229,7 +239,9 @@ impl DialogContent for GroupByPickerDialog {
             MouseEventKind::ScrollDown => self.handle_key(KeyCode::Down),
             MouseEventKind::Down(MouseButton::Left) => {
                 let list = picker_sections(area, HEADER_HEIGHT)[2];
-                match line_at(list, event).map(|line| line / LINES_PER_OPTION) {
+                match line_at(list, event)
+                    .map(|line| self.scroll_start(list) + line / LINES_PER_OPTION)
+                {
                     Some(option) if option < self.options.len() => {
                         self.cursor = option;
                         self.select_current();
@@ -312,6 +324,18 @@ mod tests {
             DialogResult::None
         ));
         assert_eq!(*dialog.selected.borrow(), GroupBy::Model);
+    }
+
+    #[test]
+    fn mouse_scroll_reveals_clickable_groups_in_short_terminals() {
+        let area = Rect::new(0, 0, 52, 13);
+        let mut dialog = picker(GroupBy::Model);
+        let mut wheel = super::super::tests::click_on(&dialog, area, "---");
+        wheel.kind = MouseEventKind::ScrollUp;
+        dialog.handle_mouse(wheel, area);
+        let click = super::super::tests::click_on(&dialog, area, "Machine + Model");
+        dialog.handle_mouse(click, area);
+        assert_eq!(*dialog.selected.borrow(), GroupBy::MachineModel);
     }
 
     #[test]

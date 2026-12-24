@@ -40,6 +40,11 @@ impl LanguagePickerDialog {
         }
     }
 
+    fn scroll_start(&self, list: Rect) -> usize {
+        let visible = usize::from(list.height);
+        super::centered_scroll_start(self.cursor, self.options.len(), visible)
+    }
+
     fn select_current(&mut self) {
         let new_val = self.options[self.cursor];
         *self.selected.borrow_mut() = new_val;
@@ -85,7 +90,12 @@ impl DialogContent for LanguagePickerDialog {
         let list_area = rows[2];
         let mut items: Vec<ListItem> = Vec::new();
 
-        for (i, &lang) in self.options.iter().enumerate() {
+        for (i, &lang) in self
+            .options
+            .iter()
+            .enumerate()
+            .skip(self.scroll_start(list_area))
+        {
             let is_cursor = i == self.cursor;
             let is_active = current_lang == lang;
 
@@ -153,7 +163,7 @@ impl DialogContent for LanguagePickerDialog {
             MouseEventKind::ScrollDown => self.handle_key(KeyCode::Down),
             MouseEventKind::Down(MouseButton::Left) => {
                 let list = picker_sections(area, HEADER_HEIGHT)[2];
-                match line_at(list, event) {
+                match line_at(list, event).map(|line| self.scroll_start(list) + line) {
                     Some(option) if option < self.options.len() => {
                         self.cursor = option;
                         self.select_current();
@@ -170,6 +180,19 @@ impl DialogContent for LanguagePickerDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_scroll_reveals_clickable_languages_in_short_terminals() {
+        let area = Rect::new(0, 0, 48, 8);
+        let selected = Rc::new(RefCell::new(TuiLanguage::En));
+        let mut dialog = LanguagePickerDialog::new(selected.clone(), Rc::new(RefCell::new(false)));
+        let mut wheel = super::super::tests::click_on(&dialog, area, "---");
+        wheel.kind = MouseEventKind::ScrollUp;
+        dialog.handle_mouse(wheel, area);
+        let click = super::super::tests::click_on(&dialog, area, TuiLanguage::Fr.native_name());
+        dialog.handle_mouse(click, area);
+        assert_eq!(*selected.borrow(), TuiLanguage::Fr);
+    }
 
     #[test]
     fn clicking_a_language_chooses_it() {
