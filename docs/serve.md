@@ -56,6 +56,7 @@ Background sharing is off until you enable it. It then starts at once, starts ag
 - Every route is read-only.
 - The server accepts loopback, private network, and Tailscale addresses. It refuses public addresses and `0.0.0.0`.
 - `--qr` or `enable` without `--bind` listens on this computer's Tailscale address and private network address, whichever it finds. If the computer joins another network later, it adds that address too, as long as it is private. Pass `--bind` to choose only one.
+- Tailscale shares its address range, `100.64.0.0/10`, with some mobile and satellite internet providers. If this computer is connected directly to one of them, without a router of its own, pass `--bind` so that network is not used.
 - A firewall can still block other devices. Windows asks separately about private and public networks, and marks many home Wi-Fi networks as public.
 - Traffic is plain HTTP. Tailscale encrypts it between devices. On a local network, use it only where you trust the other devices.
 
@@ -85,7 +86,7 @@ tokscale serve enable --url https://usage.example.com --qr
 
 Send the token as `Authorization: Bearer <token>`.
 
-`/v1/graph` returns an `ETag`. Send it back in `If-None-Match` to get `304 Not Modified` while usage is unchanged. If the first scan fails, the route returns `503` instead of an empty report.
+`/v1/graph` returns an `ETag`. Send it back in `If-None-Match` to get `304 Not Modified` while usage is unchanged. If the first scan fails, the route returns `503` instead of an empty report. If a later one fails, the last report is sent with a `tokscale-stale: true` header.
 
 `/v1/events` sends the current status when it opens and after every check:
 
@@ -100,11 +101,11 @@ Request `/v1/graph` again when `revision` changes. `stale` means the last check 
 
 After a longer quiet spell, `/v1/graph` waits for a new scan, which can take many seconds with a large history. A device that would rather show the last report meanwhile sends `Cache-Control: max-stale`, or `max-stale=<seconds>` for a limit. An older report then comes at once with `tokscale-checking: true` and its age in seconds in `Age`. `/v1/events` always answers at once: `checking` is `true` in the first status, and another status follows when the scan ends.
 
-`/v1/usage`, `/v1/sessions`, and `/v1/hourly` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, sessions are scanned at most once a minute, and hours at most every 5 minutes. They use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. `routes` in `/v1/health` lists what this version can share.
+`/v1/usage`, `/v1/sessions`, and `/v1/hourly` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, sessions are scanned at most once a minute, and hours at most every 5 minutes. They use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. A failure counts as a read, so the next request waits for the same interval. Limits are not available with `--offline` or `--home`. `routes` in `/v1/health` lists what this version can share.
 
 A provider that is set up but could not be read, for example because its sign-in expired, is sent as `{"provider": "Claude", "metrics": [], "unavailable": true}`. The reason is not sent; `tokscale usage` shows it on the computer.
 
-Session rows match `tokscale sessions --json`, except that `workspacePath` is always `null` and `title` is `null` unless you pass `--titles`.
+Session rows match `tokscale sessions --json`, except that `workspacePath` is always `null` and `title` is `null` unless you pass `--titles`. A project whose name would show a full path, for example because its folder was deleted, is sent with only the last part of it.
 
 Hours are totals from `tokscale hourly`, plus `reasoning`, without client or model names. `hour` is this computer's local time, such as `2026-12-23 14:00`, and hours without usage are left out. As in `tokscale hourly`, usage without a time of day counts at `00:00`.
 

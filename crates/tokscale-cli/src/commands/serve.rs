@@ -9,10 +9,11 @@
 //! submit and delete usage, which a device that only displays it must not hold.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use clap::Args;
@@ -73,6 +74,8 @@ type Body = UnsyncBoxBody<Bytes, Infallible>;
 pub struct Report {
     pub revision: String,
     pub body: Vec<u8>,
+    /// Nothing could be read, so an earlier report says more than this one.
+    pub empty_handed: bool,
 }
 
 #[derive(Args)]
@@ -123,32 +126,39 @@ struct Status {
     checking: bool,
 }
 
+/// When something was last checked. `Instant` can stop while the computer sleeps and
+/// the wall clock can be set back, so the age is the larger of the two.
+#[derive(Clone, Copy)]
+struct Checked {
+    at: Instant,
+    wall: SystemTime,
+}
+
+impl Checked {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    fn age(&self) -> Duration {
+        self.wall
+            .elapsed()
+            .unwrap_or_default()
+            .max(self.at.elapsed())
+    }
+}
+
 #[derive(Clone)]
 struct Snapshot {
     status: Status,
     body: Bytes,
-    checked: Instant,
+    checked: Checked,
     /// The sources just before the scan, when they could be identified.
     sources: Option<String>,
     scanned: Instant,
     took: Duration,
-}
-
-impl Snapshot {
-    /// Time since the last check. `Instant` can stop while the computer sleeps, so the
-    /// wall clock counts too.
-    fn age(&self) -> Duration {
-        let wall = chrono::DateTime::parse_from_rfc3339(&self.status.checked_at)
-            .ok()
-            .and_then(|checked| {
-                chrono::Utc::now()
-                    .signed_duration_since(checked)
-                    .to_std()
-                    .ok()
-            })
-            .unwrap_or_default();
-        wall.max(self.checked.elapsed())
-    }
 }
 
 type Build = dyn Fn() -> Result<Report> + Send + Sync;
@@ -172,12 +182,28 @@ async fn run_build(build: &Arc<Build>) -> Result<Report> {
         .and_then(|report| report)
 }
 
+/// Finishes `work` even when the device that asked for it disconnects. A scan cannot be
+/// stopped halfway, so dropping it would only make the next request start another.
+async fn finish<T: Send + 'static>(
+    work: impl Future<Output = Option<T>> + Send + 'static,
+) -> Option<T> {
+    tokio::spawn(work).await.ok().flatten()
+}
+
 /// A report built on request and reused until it is older than its interval.
 struct OnDemand {
     name: &'static str,
     build: Arc<Build>,
     interval: Duration,
-    latest: Mutex<Option<Built>>,
+    latest: Mutex<Attempt>,
+}
+
+/// The last report, and when a new one was last tried. A failure counts too, so an
+/// expired sign-in is not sent to its provider on every request.
+#[derive(Default)]
+struct Attempt {
+    built: Option<Built>,
+    checked: Option<Checked>,
 }
 
 #[derive(Clone)]
@@ -185,49 +211,51 @@ struct Built {
     revision: String,
     body: Bytes,
     stale: bool,
-    checked: Instant,
 }
 
 impl OnDemand {
-    fn new(name: &'static str, build: Arc<Build>, interval: Duration) -> Self {
-        Self {
+    fn new(name: &'static str, build: Arc<Build>, interval: Duration) -> Arc<Self> {
+        Arc::new(Self {
             name,
             build,
             interval,
-            latest: Mutex::new(None),
-        }
+            latest: Mutex::default(),
+        })
     }
 
     /// Holding the lock while building lets concurrent requests share one result.
     async fn current(&self) -> Option<Built> {
         let mut latest = self.latest.lock().await;
-        if let Some(built) = latest.as_ref() {
-            if built.checked.elapsed() < self.interval {
-                return Some(built.clone());
-            }
+        if latest
+            .checked
+            .is_some_and(|checked| checked.age() < self.interval)
+        {
+            return latest.built.clone();
         }
-        match run_build(&self.build).await {
-            Ok(report) => {
-                *latest = Some(Built {
+        let report = run_build(&self.build).await;
+        latest.checked = Some(Checked::now());
+        match (report, &mut latest.built) {
+            (Ok(report), Some(built)) if report.empty_handed => built.stale = true,
+            (Ok(report), built) => {
+                *built = Some(Built {
                     revision: report.revision,
                     body: report.body.into(),
                     stale: false,
-                    checked: Instant::now(),
                 });
             }
-            Err(error) => {
+            (Err(error), built) => {
                 eprintln!("  Could not read {}: {error}", self.name);
-                if let Some(built) = latest.as_mut() {
+                if let Some(built) = built {
                     built.stale = true;
-                    built.checked = Instant::now();
                 }
             }
         }
-        latest.clone()
+        latest.built.clone()
     }
 
-    async fn respond(&self, headers: &HeaderMap) -> Response<Body> {
-        let Some(built) = self.current().await else {
+    async fn respond(self: &Arc<Self>, headers: &HeaderMap) -> Response<Body> {
+        let report = Arc::clone(self);
+        let Some(built) = finish(async move { report.current().await }).await else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
         };
         let mut response = tagged(headers, &built.revision, built.body);
@@ -243,9 +271,9 @@ impl OnDemand {
 struct Server {
     build: Arc<Build>,
     sources: Arc<Sources>,
-    usage: OnDemand,
-    sessions: OnDemand,
-    hourly: OnDemand,
+    usage: Arc<OnDemand>,
+    sessions: Arc<OnDemand>,
+    hourly: Arc<OnDemand>,
     interval: Duration,
     token: String,
     latest: watch::Sender<Option<Snapshot>>,
@@ -284,7 +312,7 @@ impl Server {
     fn due(&self, snapshot: &Snapshot) -> bool {
         let resting =
             snapshot.took >= SLOW_SCAN && snapshot.scanned.elapsed() < snapshot.took * REST_FACTOR;
-        !resting && snapshot.checked.elapsed() >= self.interval
+        !resting && snapshot.checked.age() >= self.interval
     }
 
     /// Return the newest snapshot, checking first when one is due. Unchanged
@@ -295,7 +323,7 @@ impl Server {
         let previous = self.latest.borrow().clone();
         if previous
             .as_ref()
-            .is_some_and(|snapshot| !self.due(snapshot) && snapshot.age() < READY_LIMIT)
+            .is_some_and(|snapshot| !self.due(snapshot) && snapshot.checked.age() < READY_LIMIT)
         {
             return previous;
         }
@@ -315,7 +343,7 @@ impl Server {
                 let mut unchanged = snapshot.clone();
                 unchanged.status.checked_at = checked_at;
                 unchanged.status.checking = false;
-                unchanged.checked = Instant::now();
+                unchanged.checked = Checked::now();
                 self.latest.send_replace(Some(unchanged.clone()));
                 return Some(unchanged);
             }
@@ -333,7 +361,7 @@ impl Server {
                     checking: false,
                 },
                 body: report.body.into(),
-                checked: Instant::now(),
+                checked: Checked::now(),
                 sources,
                 scanned: Instant::now(),
                 took,
@@ -343,7 +371,7 @@ impl Server {
                 previous.status.checked_at = checked_at;
                 previous.status.stale = true;
                 previous.status.checking = false;
-                previous.checked = Instant::now();
+                previous.checked = Checked::now();
                 previous.scanned = Instant::now();
                 previous.took = took;
                 previous
@@ -362,7 +390,9 @@ impl Server {
     /// reports what that finds. Without one, wait for the scan.
     async fn ready(self: &Arc<Self>, limit: Duration) -> Option<Snapshot> {
         self.latest.send_if_modified(|latest| match latest {
-            Some(snapshot) if snapshot.age() >= READY_LIMIT && !snapshot.status.checking => {
+            Some(snapshot)
+                if snapshot.checked.age() >= READY_LIMIT && !snapshot.status.checking =>
+            {
                 snapshot.status.checking = true;
                 true
             }
@@ -370,14 +400,17 @@ impl Server {
         });
         let latest = self.latest.borrow().clone();
         match latest {
-            Some(snapshot) if snapshot.age() < limit => {
+            Some(snapshot) if snapshot.checked.age() < limit => {
                 if snapshot.status.checking || self.due(&snapshot) {
                     let server = Arc::clone(self);
                     tokio::spawn(async move { server.current().await });
                 }
                 Some(snapshot)
             }
-            _ => self.current().await,
+            _ => {
+                let server = Arc::clone(self);
+                finish(async move { server.current().await }).await
+            }
         }
     }
 
@@ -452,12 +485,17 @@ impl Server {
         let Some(snapshot) = self.ready(accepted_age(headers)).await else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "usage_unavailable");
         };
-        let age = snapshot.age().as_secs();
+        let age = snapshot.checked.age().as_secs();
         let mut response = tagged(headers, &snapshot.status.revision, snapshot.body);
         if snapshot.status.checking {
             let headers = response.headers_mut();
             headers.insert(header::AGE, HeaderValue::from(age));
             headers.insert(CHECKING_HEADER, HeaderValue::from_static("true"));
+        }
+        if snapshot.status.stale {
+            response
+                .headers_mut()
+                .insert(STALE_HEADER, HeaderValue::from_static("true"));
         }
         response
     }
@@ -775,9 +813,6 @@ pub(super) fn print_code(urls: &[String], token: &str) -> Result<()> {
 
 async fn accept(listener: TcpListener, server: Arc<Server>, connections: Arc<Semaphore>) {
     loop {
-        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
-            return;
-        };
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(error) => {
@@ -787,6 +822,11 @@ async fn accept(listener: TcpListener, server: Arc<Server>, connections: Arc<Sem
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
+        };
+        // After accepting: a listener for a network the computer has left waits here
+        // forever, and must not hold a place that a connected device needs.
+        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
+            return;
         };
         let server = Arc::clone(&server);
         tokio::spawn(async move {
@@ -971,6 +1011,7 @@ mod tests {
         Report {
             revision: revision.to_owned(),
             body: format!(r#"{{"revision":"{revision}"}}"#).into_bytes(),
+            empty_handed: false,
         }
     }
 
@@ -1283,6 +1324,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_device_that_gives_up_does_not_make_the_next_one_scan_again() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&scans);
+        let build = move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(report("only"))
+        };
+        let reports = Reports {
+            graph: Arc::new(build.clone()),
+            sources: Arc::new(|| None),
+            usage: unused("usage"),
+            sessions: Arc::new(build),
+            hourly: unused("hourly"),
+        };
+        let server = Server::new(reports, Duration::from_secs(30), TOKEN.to_owned());
+        for (path, expected) in [("/v1/graph", 1), ("/v1/sessions", 2)] {
+            let ask = || Arc::clone(&server).respond(request("GET", path, &[bearer()]));
+            for _ in 0..2 {
+                assert!(tokio::time::timeout(Duration::from_millis(50), ask())
+                    .await
+                    .is_err());
+            }
+            assert_eq!(text(ask().await).await, r#"{"revision":"only"}"#);
+            assert_eq!(scans.load(Ordering::SeqCst), expected, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_not_repeated_on_every_request() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let usage = OnDemand::new(
+            "usage",
+            Arc::new(move || match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => anyhow::bail!("signed out"),
+                read => Ok(Report {
+                    empty_handed: read != 2,
+                    ..report(&read.to_string())
+                }),
+            }),
+            Duration::from_secs(900),
+        );
+        assert!(usage.current().await.is_none());
+        assert!(usage.current().await.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // Without an earlier result, one that found nothing is still worth sending.
+        for (revision, stale) in [("1", false), ("2", false), ("2", true)] {
+            // The computer slept: only the wall clock moved.
+            let mut latest = usage.latest.lock().await;
+            latest.checked.as_mut().unwrap().wall -= Duration::from_secs(901);
+            drop(latest);
+            let built = usage.current().await.unwrap();
+            assert_eq!((built.revision.as_str(), built.stale), (revision, stale));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_idle_listener_leaves_room_for_a_connected_device() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = graph_server(
+            || Ok(report("1")),
+            Duration::from_secs(30),
+            TOKEN.to_owned(),
+        );
+        let connections = Arc::new(Semaphore::new(1));
+        let mut address = None;
+        for _ in 0..3 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            address = Some(listener.local_addr().unwrap());
+            tokio::spawn(accept(
+                listener,
+                Arc::clone(&server),
+                Arc::clone(&connections),
+            ));
+            tokio::task::yield_now().await;
+        }
+        let mut stream = tokio::net::TcpStream::connect(address.unwrap())
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /v1/health HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    #[tokio::test]
     async fn after_a_quiet_spell_a_device_can_have_the_last_usage_first() {
         let scans = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&scans);
@@ -1300,8 +1437,7 @@ mod tests {
         );
         let quiet = || {
             server.latest.send_modify(|latest| {
-                let ago = chrono::Utc::now() - chrono::Duration::minutes(11);
-                latest.as_mut().unwrap().status.checked_at = ago.to_rfc3339();
+                latest.as_mut().unwrap().checked.wall -= Duration::from_secs(660);
             });
         };
         let graph = |directive: &'static str| {
@@ -1361,7 +1497,7 @@ mod tests {
         let first = server.current().await.unwrap();
         let again = server.current().await.unwrap();
         assert_eq!(again.status.revision, "0");
-        assert!(again.checked > first.checked);
+        assert!(again.checked.at > first.checked.at);
         assert_eq!(scans.load(Ordering::SeqCst), 1);
 
         state.store(1, Ordering::SeqCst);
@@ -1512,7 +1648,8 @@ mod tests {
         assert_eq!(text(first).await, text(second).await);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        Arc::get_mut(&mut server).unwrap().usage.interval = Duration::ZERO;
+        let usage = &mut Arc::get_mut(&mut server).unwrap().usage;
+        Arc::get_mut(usage).unwrap().interval = Duration::ZERO;
         let kept = get(&server, "/v1/usage").await;
         assert_eq!(kept.headers()[STALE_HEADER], "true");
         assert_eq!(text(kept).await, r#"{"revision":"limits"}"#);

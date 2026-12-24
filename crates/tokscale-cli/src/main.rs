@@ -6943,6 +6943,16 @@ fn serve_reports(
         let (home_dir, clients) = (home_dir.clone(), clients.clone());
         move || serve_hourly(&home_dir, &clients)
     };
+    let no_home = home_dir.is_none();
+    let usage = move || {
+        // Limits come from the providers, for the accounts signed in on this computer.
+        anyhow::ensure!(no_home, "limits do not support --home");
+        anyhow::ensure!(
+            !tokscale_core::network::is_offline(),
+            "limits are not requested with --offline"
+        );
+        serve_usage()
+    };
     let sessions = move || {
         // The session loader reads the real home only, like `tokscale sessions`.
         anyhow::ensure!(home_dir.is_none(), "sessions do not support --home");
@@ -6951,7 +6961,7 @@ fn serve_reports(
     commands::serve::Reports {
         graph: std::sync::Arc::new(graph),
         sources: std::sync::Arc::new(sources),
-        usage: std::sync::Arc::new(serve_usage),
+        usage: std::sync::Arc::new(usage),
         sessions: std::sync::Arc::new(sessions),
         hourly: std::sync::Arc::new(hourly),
     }
@@ -7009,6 +7019,7 @@ fn serve_body(body: Vec<u8>) -> commands::serve::Report {
     commands::serve::Report {
         revision: format!("{:x}", Sha256::digest(&body)),
         body,
+        empty_handed: false,
     }
 }
 
@@ -7016,7 +7027,11 @@ fn serve_usage() -> Result<commands::serve::Report> {
     use commands::usage::{fetch_all_report_with_intent, UsageFetchIntent};
 
     let report = fetch_all_report_with_intent(UsageFetchIntent::CliReadOnly);
-    Ok(serve_body(shared_usage(report)?))
+    let empty_handed = report.outputs.is_empty() && !report.diagnostics.is_empty();
+    Ok(commands::serve::Report {
+        empty_handed,
+        ..serve_body(shared_usage(report)?)
+    })
 }
 
 /// The `tokscale usage --json` array without what identifies the account holder:
@@ -7038,10 +7053,6 @@ fn shared_usage(report: commands::usage::UsageFetchReport) -> Result<Vec<u8>> {
         },
     }
 
-    anyhow::ensure!(
-        !report.outputs.is_empty() || report.diagnostics.is_empty(),
-        "no provider returned its limits"
-    );
     let mut outputs = report.outputs;
     for output in &mut outputs {
         output.email = None;
@@ -7069,6 +7080,58 @@ fn shared_usage(report: commands::usage::UsageFetchReport) -> Result<Vec<u8>> {
         }))
         .collect();
     Ok(serde_json::to_vec(&rows)?)
+}
+
+/// A project's name without the folders above it. A label can hold a full path, or
+/// Claude Code's dashed form of one, when its folder is gone or nothing else tells two
+/// projects apart.
+fn shared_project_label<'a>(label: &'a str, group_key: Option<&str>) -> &'a str {
+    let last = |separators: &[char]| {
+        label
+            .rsplit(separators)
+            .find(|part| !part.is_empty())
+            .unwrap_or("project")
+    };
+    if let Some(name) = group_key.and_then(|key| {
+        label
+            .strip_suffix(')')?
+            .strip_suffix(key)?
+            .strip_suffix(" (")
+    }) {
+        return shared_project_label(name, None);
+    }
+    let bytes = label.as_bytes();
+    let drive = bytes.first().is_some_and(u8::is_ascii_alphabetic);
+    if label.starts_with('-') || (drive && bytes[1..].starts_with(b"--")) {
+        return last(&['-', '/', '\\']);
+    }
+    if label.starts_with(['/', '\\', '~'])
+        || (drive && bytes.get(1) == Some(&b':'))
+        || (group_key == Some(label) && label.contains(['/', '\\']))
+    {
+        return last(&['/', '\\']);
+    }
+    label
+}
+
+/// Each project's shared label by group key. Projects left with the same name are
+/// numbered, so a device can still tell them apart.
+fn shared_project_labels<'a>(
+    projects: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> std::collections::BTreeMap<&'a str, String> {
+    let sorted: std::collections::BTreeMap<_, _> = projects.into_iter().collect();
+    let mut used = std::collections::HashSet::new();
+    sorted
+        .into_iter()
+        .map(|(key, label)| {
+            let name = shared_project_label(label, Some(key));
+            let label = std::iter::once(name.to_owned())
+                .chain((2..).map(|number| format!("{name} ({number})")))
+                .find(|label| used.insert(label.clone()))
+                .unwrap_or_default();
+            (key, label)
+        })
+        .collect()
 }
 
 /// The newest sessions and every project total. Titles can quote a prompt, so they
@@ -7114,6 +7177,11 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
         .iter()
         .map(|project| (project.group_key.as_str(), project))
         .collect();
+    let labels = shared_project_labels(
+        data.projects
+            .iter()
+            .map(|project| (project.group_key.as_str(), project.label.as_str())),
+    );
     let mut rolled: Vec<_> = data.sessions_rolled.iter().collect();
     rolled.sort_by(|a, b| {
         (b.last_active_ms, &a.client, &a.session_id).cmp(&(
@@ -7133,6 +7201,12 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
                 .and_then(|key| by_key.get(key).copied());
             let mut row = SessionReportRow::new(session, project);
             row.workspace_path = None;
+            row.workspace = match project {
+                Some(project) => labels.get(project.group_key.as_str()).map(String::as_str),
+                None => row
+                    .workspace
+                    .map(|label| shared_project_label(label, session.project_group_key.as_deref())),
+            };
             row.title = row.title.filter(|_| titles);
             row
         })
@@ -7141,7 +7215,7 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
         .projects
         .iter()
         .map(|project| Project {
-            label: &project.label,
+            label: &labels[project.group_key.as_str()],
             input: project.tokens.input,
             output: project.tokens.output,
             cache_read: project.tokens.cache_read,
@@ -7240,6 +7314,7 @@ fn serve_report(mut data: TsTokenContributionData) -> Result<commands::serve::Re
     Ok(commands::serve::Report {
         revision,
         body: serde_json::to_vec(&data)?,
+        empty_handed: false,
     })
 }
 
@@ -9732,13 +9807,45 @@ mod tests {
             serde_json::json!({"provider": "Claude", "metrics": [], "unavailable": true})
         );
 
-        // When nothing could be read, the server keeps the last result instead.
-        assert!(shared_usage(UsageFetchReport {
+        let only = shared_usage(UsageFetchReport {
             outputs: Vec::new(),
             diagnostics: vec![failed("Claude")],
         })
-        .is_err());
+        .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&only).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["unavailable"], true);
         assert_eq!(shared_usage(UsageFetchReport::default()).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn shared_project_labels_never_hold_a_path() {
+        let gone = "-Users-example-clients-secret";
+        let windows = "C--Users-example-secret";
+        let real = "/home/example/work/app";
+        let copy = "/mnt/example/work/app";
+        let labels = shared_project_labels([
+            ("/home/example/tokscale", "tokscale ⑃ my-branch"),
+            ("/home/example/a/site", "a/site"),
+            (gone, gone),
+            (windows, windows),
+            (real, "app (/home/example/work/app)"),
+            (copy, "app (/mnt/example/work/app)"),
+            ("/home/example/Codex Chat", "/home/example/Codex Chat"),
+        ]);
+        assert!(
+            labels.values().all(|label| !label.contains("example")),
+            "{labels:?}"
+        );
+        assert_eq!(labels["/home/example/tokscale"], "tokscale ⑃ my-branch");
+        assert_eq!(labels["/home/example/a/site"], "a/site");
+        assert_eq!(labels[real], "app");
+        assert_eq!(labels[copy], "app (2)");
+        assert_eq!(labels["/home/example/Codex Chat"], "Codex Chat");
+        assert_eq!(
+            [&labels[gone], &labels[windows]].map(String::as_str),
+            ["secret", "secret (2)"]
+        );
     }
     use clap::Parser;
     use reqwest::StatusCode;
