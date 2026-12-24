@@ -4,8 +4,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toast } from "react-toastify";
 import WrappedClient from "@/app/u/[username]/wrapped/2026/WrappedClient";
-import { ProfileOverview } from "@/components/profile/ProfileOverview";
+import ProfilePageClient from "@/app/u/[username]/ProfilePageClient";
 
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
+vi.mock("@/components/layout/PublicFooter", () => ({ PublicFooter: () => null }));
 vi.mock("@/components/layout/Navigation", () => ({ Navigation: () => null }));
 vi.mock("@/components/profile/ProfileEmbedDialog", () => ({ ProfileEmbedDialog: () => null }));
 vi.mock("react-toastify", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -40,18 +42,30 @@ afterEach(() => {
 });
 
 describe("Wrapped 2026", () => {
-  it("links the public profile to its Wrapped page", () => {
+  it("links to the annual card between profile stats and tabs, regardless of the selected period", () => {
     render(
-      <ProfileOverview
-        user={{ username: "ada", displayName: "A", avatarUrl: null, rank: null }}
-        stats={{
-          totalTokens: 12345, totalCost: 42.5, activeDays: 2,
-          inputTokens: 12345, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+      <ProfilePageClient
+        username="ada"
+        initialData={{
+          user: { id: "1", username: "ada", displayName: "A", avatarUrl: null, rank: null, createdAt: "2025-12-01" },
+          stats: {
+            totalTokens: 12345, totalCost: 42.5, activeDays: 2, submissionCount: 1, sessionCount: 2,
+            inputTokens: 12345, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+          },
+          period: "week", dateRange: { start: "2026-12-17", end: "2026-12-23" },
+          updatedAt: null, clients: [], models: [], contributions: [],
         }}
       />,
     );
-    expect(screen.getByRole("link", { name: "Wrapped 2026" }).getAttribute("href"))
-      .toBe("/u/ada/wrapped/2026");
+    const banner = screen.getByRole("link", { name: /Wrapped 2026/ });
+    expect(banner.getAttribute("href")).toBe("/u/ada/wrapped/2026");
+    const overview = screen.getByRole("region", { name: "A" });
+    expect(overview.contains(banner)).toBe(false);
+    expect(overview.compareDocumentPosition(banner) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const models = screen.getByRole("tab", { name: "Models" });
+    expect(banner.compareDocumentPosition(models) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(models);
+    expect(screen.getByRole("link", { name: /Wrapped 2026/ })).toBe(banner);
   });
 
   it("keeps the download in sync with the preview and copies the page URL", async () => {

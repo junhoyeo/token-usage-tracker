@@ -28,6 +28,7 @@ import {
   ProfileOverview,
   ProfileTabBar,
   ProfileUsageChart,
+  ProfileWrappedBanner,
   reconcileContributionSelectionRange,
   resolveContributionRange,
   resolveContributionSelectedDate,
@@ -361,6 +362,8 @@ export default function ProfilePageClient({
               includes imported history
             </BackfillBadge>
           )}
+
+          <ProfileWrappedBanner username={user.username} />
 
           <ViewControls aria-label="Profile data views">
             <TabsScroller>

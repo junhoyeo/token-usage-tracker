@@ -9,6 +9,8 @@ export {
 } from "./ProfileOverview";
 export type { ProfileOverviewProps } from "./ProfileOverview";
 
+export { ProfileWrappedBanner } from "./ProfileWrappedBanner";
+
 export { ProfileTabBar } from "./ProfileTabBar";
 export type { ProfileTab, ProfileTabBarProps } from "./ProfileTabBar";
 
