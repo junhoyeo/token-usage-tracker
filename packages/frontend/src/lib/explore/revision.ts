@@ -18,6 +18,18 @@ export async function getExploreCacheGeneration(): Promise<string> {
   return revision;
 }
 
+export class ExploreRevisionChanged extends Error {}
+
+/** Retry once outside every cache callback, so all keys use the new revision. */
+export async function withExploreRevision<T>(load: (revision: string) => Promise<T>): Promise<T> {
+  try {
+    return await load(await getExploreCacheGeneration());
+  } catch (error) {
+    if (!(error instanceof ExploreRevisionChanged)) throw error;
+    return load(await getExploreCacheGeneration());
+  }
+}
+
 /** Must be awaited INSIDE the privacy mutation transaction, never best-effort. */
 export async function advanceExploreCacheRevision(tx: Transaction): Promise<void> {
   const rows = await tx.execute<{ revision: string }>(sql`

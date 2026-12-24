@@ -13,8 +13,9 @@
  * are exported uncached for scripts and measurements.
  */
 import { createHash } from "node:crypto";
-import { getExploreCacheGeneration } from "./revision";
+import { getExploreCacheGeneration, withExploreRevision } from "./revision";
 import { partitionedCache } from "./partitionedCache";
+import { refreshSnapshot } from "./snapshot";
 import { foldModelMixes, type ModelMixRollup } from "@/lib/benchmarks/usage";
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "@/lib/db";
@@ -35,10 +36,10 @@ import type { ExplorePeriod, ModelDetail } from "./types";
 import { maxAnchorDate, queryStart, resolveWindow, toIsoDate, type ExploreWindow } from "./window";
 
 export { EXPLORE_REVALIDATE_SECONDS } from "./partitionedCache";
-const CACHE_VERSION = "v6-partitions";
+const CACHE_VERSION = "v7-shared-refresh";
 
-// Only concurrent work is shared in memory; completed results live exclusively
-// in Next's tagged cache, so a privacy invalidation cannot miss a second TTL.
+// Only concurrent work is shared in process. Next's tagged cache and the
+// short database handoff both use the committed privacy revision.
 interface PendingLoad { readers: number; settled: boolean; result?: Promise<unknown> }
 const pending = new Map<string, PendingLoad>();
 async function shareColdLoad<T>(key: string, read: (computeOnce: (compute: () => Promise<T>) => Promise<T>) => Promise<T>): Promise<T> {
@@ -426,39 +427,45 @@ export async function computeModelDetail(
 
 async function getCatalogForGeneration(generation: string): Promise<ModelCatalog> {
   return shareColdLoad(`${generation}:catalog`, (once) =>
-    partitionedCache(() => once(computeCatalog), ["explore", CACHE_VERSION, generation, "catalog"]));
+    partitionedCache(
+      () => once(() => refreshSnapshot("catalog", CACHE_VERSION, generation, computeCatalog)),
+      ["explore", CACHE_VERSION, generation, "catalog"],
+    ));
 }
 
 export async function getModelCatalog(): Promise<ModelCatalog> {
-  return getCatalogForGeneration(await getExploreCacheGeneration());
+  return withExploreRevision(getCatalogForGeneration);
 }
 
-async function getPeriodData(period: ExplorePeriod, generation?: string): Promise<PeriodData> {
-  const version = generation ?? await getExploreCacheGeneration();
+async function getPeriodData(period: ExplorePeriod, version: string): Promise<PeriodData> {
   // Never put this lookup inside the cached callback: Next bypasses nested
   // unstable_cache reads, even when a catalog entry is already warm.
   return shareColdLoad(`${version}:period:${period}`, async (once) => {
     const catalog = await getCatalogForGeneration(version);
     return partitionedCache(
-      () => once(() => computePeriodData(period, catalog)),
+      () => once(() => refreshSnapshot(period, CACHE_VERSION, version,
+        (reader) => computePeriodData(period, catalog, new Date(), reader))),
       ["explore", CACHE_VERSION, version, "period", period],
     );
   });
 }
 
 export async function getPeriodRollup(period: ExplorePeriod): Promise<PeriodRollup> {
-  return (await getPeriodData(period)).rollup;
+  return (await withExploreRevision((revision) => getPeriodData(period, revision))).rollup;
 }
 
 /** Pricing uses the same facts as leaderboards; do not scan them a second time. */
 export async function getPeriodModelMixes(period: ExplorePeriod): Promise<ModelMixRollup> {
-  return (await getPeriodData(period)).mixes;
+  return (await withExploreRevision((revision) => getPeriodData(period, revision))).mixes;
 }
 
 export async function getModelDetailCached(rawKey: string, period: ExplorePeriod): Promise<ModelDetail | null> {
   const key = modelKey(rawKey);
   if (!isIdentifiedModelKey(key)) return null;
-  const generation = await getExploreCacheGeneration();
+  return withExploreRevision((generation) => getDetailForGeneration(key, period, generation));
+}
+
+async function getDetailForGeneration(key: string, period: ExplorePeriod, generation: string): Promise<ModelDetail | null> {
   const catalog = await getCatalogForGeneration(generation);
   if (!catalog.aliases[key]?.length) return null;
   const { rollup } = await getPeriodData(period, generation);

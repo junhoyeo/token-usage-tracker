@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { advanceExploreCacheRevision, getExploreCacheGeneration, withExploreRevision } from "@/lib/explore/revision";
+import { refreshSnapshot } from "@/lib/explore/snapshot";
 import { db } from "@/lib/db";
 import { computeCatalogEntries, computeFacts, computePeriodRollup, computeWindow } from "@/lib/explore/db";
 
@@ -76,5 +78,84 @@ describe.skipIf(!isolatedLocal)("explore rollups (PostgreSQL)", () => {
       const all = await computePeriodRollup("all", undefined, now, tx);
       expect(all.models).toMatchObject([{ key: "gpt-5.5", tokens: 115, previousActiveUsers: null }]);
     });
+  });
+});
+
+describe.skipIf(!isolatedLocal)("Explore refresh coordination (PostgreSQL)", () => {
+  const version = `integration-${randomUUID()}`;
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await db.execute(sql`DELETE FROM explore_snapshots WHERE version = ${version}`);
+  });
+
+  it("shares a concurrent cold result beyond the local promise and refreshes after handoff", async () => {
+    const revision = await getExploreCacheGeneration();
+    let loads = 0;
+    const load = () => refreshSnapshot("catalog", version, revision, async (reader) => {
+      const n = ++loads;
+      const [row] = await reader.execute<{ held: boolean }>(sql`
+        SELECT EXISTS (SELECT FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory') AS held
+      `);
+      expect(row.held).toBe(true);
+      return { n };
+    });
+    const results = await Promise.all(Array.from({ length: 6 }, load));
+    expect(results).toEqual(Array(6).fill({ n: 1 }));
+    expect(await load()).toEqual({ n: 1 });
+    await db.execute(sql`UPDATE explore_snapshots SET refreshed_at = '2000-01-01' WHERE version = ${version}`);
+    expect(await load()).toEqual({ n: 2 });
+  });
+
+  it("purges even expired snapshots on commit, not on a rolled-back deletion", async () => {
+    const revision = await getExploreCacheGeneration();
+    await refreshSnapshot("30d", version, revision, async () => "personal data");
+    await db.execute(sql`UPDATE explore_snapshots SET refreshed_at = '2000-01-01' WHERE version = ${version}`);
+    const stored = () => db.execute(sql`SELECT slot FROM explore_snapshots WHERE version = ${version}`);
+    await expect(db.transaction(async (tx) => {
+      await advanceExploreCacheRevision(tx);
+      throw new Error("abort deletion");
+    })).rejects.toThrow("abort deletion");
+    expect(await stored()).toHaveLength(1);
+    await db.transaction(advanceExploreCacheRevision);
+    expect(await stored()).toHaveLength(0);
+  });
+
+  it("restarts retired followers outside their old keys without rescanning the retired generation", async () => {
+    const before = await getExploreCacheGeneration();
+    let scans = 0;
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const load = () => withExploreRevision((revision) => refreshSnapshot("7d", version, revision, async () => {
+      scans++;
+      if (revision !== before) return "hidden";
+      entered();
+      await held;
+      return "old";
+    }));
+    const leader = load();
+    await started;
+    try {
+      const followers = Array.from({ length: 3 }, load);
+      await db.transaction(advanceExploreCacheRevision);
+      expect(await Promise.all(followers)).toEqual(["hidden", "hidden", "hidden"]);
+    } finally {
+      release();
+    }
+    expect(await leader).toBe("hidden");
+    expect(await load()).toBe("hidden");
+    expect(scans).toBe(2);
+  });
+
+  it("releases a failed refresh and never publishes a preview payload", async () => {
+    const revision = await getExploreCacheGeneration();
+    await expect(refreshSnapshot("all", version, revision, async () => {
+      throw new Error("scan failed");
+    })).rejects.toThrow("scan failed");
+    vi.stubEnv("VERCEL_ENV", "preview");
+    expect(await refreshSnapshot("all", version, revision, async () => "preview")).toBe("preview");
+    vi.unstubAllEnvs();
+    expect(await refreshSnapshot("all", version, revision, async () => "retry")).toBe("retry");
   });
 });

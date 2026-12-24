@@ -91,6 +91,12 @@ vi.mock("@/lib/db", async () => {
   return { ...schema, db: { execute, delete: remove, transaction: async (cb: (transaction: typeof tx) => Promise<unknown>) => cb(tx) } };
 });
 
+// Keep these tests focused on Next's cache. PostgreSQL transaction coordination
+// is exercised separately with real independent connections.
+vi.mock("@/lib/explore/snapshot", () => ({
+  refreshSnapshot: async (_slot: string, _version: string, _revision: string, compute: () => Promise<unknown>) => compute(),
+}));
+
 // Exercise the installed Next cache, not a mock that simply calls callbacks.
 const require = createRequire(import.meta.url);
 const { IncrementalCache } = require("next/dist/server/lib/incremental-cache/index.js");
