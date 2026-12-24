@@ -6,7 +6,8 @@ slopie@1.9.13, https://registry.npmjs.org/slopie/-/slopie-1.9.13.tgz
 The original year artwork, emblems, grain tile and fonts are bundled assets from
 dist/potsherd.js. The daylight year, winter scenes, laurels, and Plush illustrations
 were generated with OpenAI image generation for this adaptation. Tokscale uses its own
-rules based on public profile totals.
+rules based on public profile totals. The profile banners in public/assets/wrapped-2026
+combine these same illustrations, winter scenery, and balloon year artwork.
 
 MIT License
 
