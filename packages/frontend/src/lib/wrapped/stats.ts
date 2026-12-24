@@ -1,3 +1,4 @@
+import { agentRef } from "@/lib/explore/modelMeta";
 import type { PublicProfilePageResult } from "@/lib/publicProfileData";
 
 export interface WrappedStats {
@@ -9,7 +10,7 @@ export interface WrappedStats {
   activeDays: number;
   longestStreak: number;
   biggestDay: number;
-  agentCount: number;
+  visibleTools: readonly string[];
   counts: number[];
 }
 
@@ -44,7 +45,7 @@ export function getWrappedStats(profile: PublicProfile): WrappedStats {
     longestStreak,
     biggestDay: Math.max(...counts),
     // The custom profile lists distinct visible clients, while totals retain hidden usage.
-    agentCount: clients.length,
+    visibleTools: clients.map(client => agentRef(client).name),
     counts,
   };
 }

@@ -11,7 +11,7 @@ const nextConfig: NextConfig = {
   // The Wrapped card renderer loads a native Skia binding and bundled artwork.
   serverExternalPackages: ["@napi-rs/canvas"],
   outputFileTracingIncludes: {
-    "/u/*/wrapped/2026/card": ["./src/lib/wrapped/assets/*"],
+    "/u/*/wrapped/2026/card": ["./src/lib/wrapped/assets/*", "./public/assets/hero-logo.svg"],
   },
 
   // Enable styled-components SSR

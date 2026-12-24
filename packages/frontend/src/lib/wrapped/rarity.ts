@@ -15,3 +15,5 @@ export function getRarity({ rank, rankedUsers }: Pick<WrappedStats, "rank" | "ra
   const tier = tiers.find(({ topPercent }) => rank <= Math.round(rankedUsers * topPercent / 100));
   return tier ?? { name: "Common", topPercent: null } as const;
 }
+
+export type Tier = NonNullable<ReturnType<typeof getRarity>>["name"];

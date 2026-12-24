@@ -6,6 +6,7 @@ import { toast } from "react-toastify";
 import styled from "styled-components";
 import { Navigation } from "@/components/layout/Navigation";
 import { cardSizes, wrappedPath, type CardFormat, type CardTheme } from "@/lib/wrapped/card";
+import { signature } from "@/lib/wrapped/signature";
 import { getCharacter } from "@/lib/wrapped/character";
 import type { WrappedStats } from "@/lib/wrapped/stats";
 
@@ -23,7 +24,7 @@ function subscribe(listener: () => void) {
 }
 
 export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
-  const small = useSyncExternalStore(subscribe, () => window.matchMedia(mobile).matches, () => false);
+  const small = useSyncExternalStore(subscribe, () => window.matchMedia(mobile).matches, () => null);
   const [choice, setChoice] = useState<CardFormat>();
   const [theme, setTheme] = useState<CardTheme>("dark");
   const [failed, setFailed] = useState<string | null>(null);
@@ -31,7 +32,24 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
   const format = choice ?? (small ? "story" : "wide");
   const profile = `/u/${encodeURIComponent(stats.username)}`;
   const card = (size: CardFormat) => `${wrappedPath(stats.username)}/card?format=${size}&theme=${theme}`;
-  const src = card(format);
+  const preview = (size: CardFormat) => card(size) + "&preview=1";
+  const src = preview(format);
+
+  // The picture may have selected Story and already failed before React
+  // attached its handlers. Use the browser's selection, not the SSR fallback.
+  function imageError(image: HTMLImageElement) {
+    const url = new URL(image.currentSrc || image.src);
+    setFailed(url.pathname + url.search);
+  }
+
+  function download(size: CardFormat) {
+    return (
+      <a href={card(size)} data-size={small === null ? size : undefined}
+        download={`tokscale-${stats.username}-wrapped-2026-${size}-${theme}.jpg`}>
+        Download JPEG
+      </a>
+    );
+  }
 
   async function copyLink() {
     try {
@@ -56,7 +74,6 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
     ["Rank", standing],
     ...(tier ? [["Rarity", tier]] : []),
   ];
-  const description = identity.map(([label, value]) => `${label}: ${value}.`).join(" ");
   const facts = [
     ...identity,
     ["Tokens", stats.tokens.toLocaleString("en-US")],
@@ -64,8 +81,11 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
     ["Active days", stats.activeDays],
     ["Longest streak", `${stats.longestStreak} ${stats.longestStreak === 1 ? "day" : "days"}`],
     ["Biggest day", `${stats.biggestDay.toLocaleString("en-US")} tokens`],
-    ["Visible agents", stats.agentCount],
+    ["Coding tools on public profile", stats.visibleTools.length
+      ? stats.visibleTools.join(", ")
+      : "None shown"],
   ] as const;
+  const description = facts.map(([label, value]) => `${label}: ${value}.`).join(" ");
 
   return (
     <div className="service-page-shell">
@@ -78,14 +98,14 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
         <Toolbar>
           <div role="group" aria-label="Card format">
             {(["wide", "story"] as const).map((size) => (
-              <button key={size} type="button" aria-pressed={format === size} onClick={() => setChoice(size)}>
+              <button key={size} type="button" aria-pressed={format === size} onClick={() => { setFailed(null); setChoice(size); }}>
                 {size === "wide" ? "Wide" : "Story"}
               </button>
             ))}
           </div>
           <div role="group" aria-label="Card theme">
             {(["dark", "light"] as const).map((mode) => (
-              <button key={mode} type="button" aria-pressed={theme === mode} onClick={() => setTheme(mode)}>
+              <button key={mode} type="button" aria-pressed={theme === mode} onClick={() => { setFailed(null); setTheme(mode); }}>
                 {mode === "dark" ? "Dark" : "Light"}
               </button>
             ))}
@@ -97,24 +117,28 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
             <button type="button" onClick={() => setFailed(null)}>Try again</button>
           </ErrorMessage>
         ) : (
-          <Preview>
-            {/* Select the mobile image before hydration without requesting both JPEGs. */}
-            {!choice && <source media={mobile} srcSet={card("story")} {...cardSizes.story} />}
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={src}
-              {...cardSizes[format]}
-              alt={`@${stats.username}’s Wrapped 2026. ${description} ${character.line}`}
-              onError={() => setFailed(src)}
-            />
+          <Preview data-format={format} data-auto={!choice}>
+            <picture>
+              {/* Only request the matching preview, even before hydration. */}
+              {!choice && <source media={mobile} srcSet={preview("story")} {...cardSizes.story} />}
+              <img
+                src={src}
+                fetchPriority="high"
+                decoding="async"
+                ref={image => {
+                  if (image?.complete && !image.naturalWidth) imageError(image);
+                }}
+                {...cardSizes[format]}
+                alt={`@${stats.username}’s Wrapped 2026. ${description}`}
+                onError={event => imageError(event.currentTarget)}
+              />
+            </picture>
+            <Link href={profile} prefetch={false} aria-label={`Open @${stats.username}’s full profile`} />
           </Preview>
         )}
         <Actions>
-          {failed !== src && (
-            <a href={src} download={`tokscale-${stats.username}-wrapped-2026-${format}-${theme}.jpg`}>
-              Download JPEG
-            </a>
-          )}
+          {/* Match the picture's media query while JS is still loading. */}
+          {failed !== src && (small === null ? <>{download("wide")}{download("story")}</> : download(format))}
           <button type="button" onClick={copyLink}>Copy link</button>
         </Actions>
         {manualCopy && (
@@ -129,7 +153,15 @@ export default function WrappedClient({ stats, shareUrl }: WrappedProps) {
               ))}
             </dl>
           </details>
-          <a href="https://github.com/HulkInTherapy/slopie">Design by Slopie</a>
+          <a href="https://github.com/HulkInTherapy/slopie" aria-label="Designed by Slopie">
+            Designed by
+            <svg viewBox={`0 0 ${signature.width} ${signature.height}`} aria-hidden="true">
+              <g transform="translate(0 11) rotate(-3)" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+                <path d={signature.strokes} fill="none" strokeWidth={signature.strokeWidth} />
+                <path d={signature.flourishes} fill="currentColor" strokeWidth="1.6" />
+              </g>
+            </svg>
+          </a>
         </Meta>
       </Main>
     </div>
@@ -200,7 +232,8 @@ const Main = styled.main`
 const Toolbar = styled.div`
   display: flex;
   justify-content: center;
-  gap: 12px;
+  gap: clamp(4px, 1.4vw, 12px);
+  flex-wrap: wrap;
 
   div {
     display: flex;
@@ -212,7 +245,8 @@ const Toolbar = styled.div`
     border: 0;
     border-radius: 7px;
     color: var(--service-text-muted);
-    padding: 0 clamp(8px, 3vw, 16px);
+    padding: 0 clamp(5px, 1.65vw, 16px);
+    @media (max-width: 440px) { font-size: 13px; }
     &[aria-pressed="true"] {
       background: var(--service-accent-soft);
       color: var(--service-focus);
@@ -221,21 +255,35 @@ const Toolbar = styled.div`
   }
 `;
 
-const Preview = styled.picture`
-  display: block;
-
+const Preview = styled.div`
+  position: relative;
+  width: 100%;
+  margin-inline: auto;
+  &[data-format="story"] { max-width: clamp(280px, 41svh, 432px); }
+  @media ${mobile} {
+    &[data-auto="true"] { max-width: clamp(280px, 41svh, 432px); }
+  }
+  picture, img { display: block; }
   img {
-    display: block;
     width: 100%;
     height: auto;
-    margin: auto;
-    border-radius: 12px;
+    border-radius: 16px;
     background: var(--service-surface);
   }
-
-  img[width="1080"] { max-width: clamp(280px, 37svh, 432px); }
+  /* Only the printed profile address links out. */
+  && > a {
+    position: absolute;
+    left: 4%;
+    bottom: 1%;
+    width: 34%;
+    height: 8%;
+    min-height: 0;
+    border-radius: 4px;
+    &:hover { background: #92baff20; }
+  }
+  &[data-format="story"] > a { width: 60%; height: 4.8%; bottom: 0.8%; }
   @media ${mobile} {
-    source + img { max-width: clamp(280px, 37svh, 432px); }
+    &[data-auto="true"] > a { width: 60%; height: 4.8%; bottom: 0.8%; }
   }
 `;
 
@@ -243,6 +291,12 @@ const Actions = styled.div`
   display: flex;
   justify-content: center;
   gap: 8px;
+
+  a[data-size="story"] { display: none; }
+  @media ${mobile} {
+    a[data-size="wide"] { display: none; }
+    a[data-size="story"] { display: inline-flex; }
+  }
 
   a {
     display: inline-flex;
@@ -274,6 +328,8 @@ const Meta = styled.div`
   border-top: 1px solid var(--service-border);
   padding-top: 12px;
 
+  && > a { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
+  svg { width: 72px; color: var(--service-text); }
   details { flex: 1; min-width: 0; }
   dl {
     display: grid;

@@ -13,7 +13,7 @@ vi.mock("react-toastify", () => ({ toast: { success: vi.fn(), error: vi.fn() } }
 const shareUrl = "https://tokscale.ai/u/ada/wrapped/2026";
 const stats = {
   username: "ada", tokens: 12345, cost: 42.5, activeDays: 2, longestStreak: 1,
-  biggestDay: 12000, agentCount: 2,
+  biggestDay: 12000, visibleTools: ["Claude Code", "Codex CLI"],
 };
 
 function showCard({ small = false, rank = null, rankedUsers = null }: {
@@ -58,17 +58,49 @@ describe("Wrapped 2026", () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     showCard();
-    expect(screen.getByRole("img").getAttribute("src")).toBe("/u/ada/wrapped/2026/card?format=wide&theme=dark");
+    expect(screen.getByRole("img").getAttribute("src")).toBe("/u/ada/wrapped/2026/card?format=wide&theme=dark&preview=1");
     fireEvent.click(screen.getByText("Story"));
     fireEvent.click(screen.getByText("Light"));
     const src = "/u/ada/wrapped/2026/card?format=story&theme=light";
-    expect(screen.getByRole("img").getAttribute("src")).toBe(src);
+    expect(screen.getByRole("img").getAttribute("src")).toBe(src + "&preview=1");
     const download = screen.getByRole("link", { name: "Download JPEG" });
     expect(download.getAttribute("href")).toBe(src);
     expect(download.getAttribute("download")).toMatch(/story-light\.jpg$/);
     fireEvent.click(screen.getByText("Copy link"));
     await waitFor(() => expect(toast.success).toHaveBeenCalled());
     expect(writeText).toHaveBeenCalledWith(shareUrl);
+  });
+
+  it("uses a single mascot style for previews and downloads", () => {
+    showCard();
+    expect(screen.queryByRole("group", { name: "Mascot style" })).toBeNull();
+    expect(screen.getByRole("img").getAttribute("src")).not.toContain("coat=");
+    expect(screen.getByRole("link", { name: "Download JPEG" }).getAttribute("href"))
+      .toBe("/u/ada/wrapped/2026/card?format=wide&theme=dark");
+  });
+
+  it("keeps full links for a long handle on the preview and clipboard", async () => {
+    const username = "a-very-long-username-with-39-characters";
+    const url = `https://tokscale.ai/u/${username}/wrapped/2026`;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    render(<WrappedClient stats={{ ...stats, username, rank: 74, rankedUsers: 202 }} shareUrl={url} />);
+    const footer = screen.getByRole("link", { name: /full profile/ });
+    expect(footer.getAttribute("href")).toBe(`/u/${username}`);
+    expect(screen.getByRole("img").getAttribute("alt")).toContain("The Speedrunner");
+    fireEvent.click(screen.getByText("Copy link"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(url));
+  });
+
+  it("identifies the public coding tools behind the count", () => {
+    showCard();
+    fireEvent.click(screen.getByText("2026 stats"));
+    expect(screen.getByText("Coding tools on public profile")).toBeTruthy();
+    expect(screen.getByText("Claude Code, Codex CLI")).toBeTruthy();
+    expect(screen.getByRole("img").getAttribute("alt")).toContain("Claude Code, Codex CLI");
   });
 
   it("defaults to story on mobile and respects a manual format choice", () => {
@@ -84,6 +116,8 @@ describe("Wrapped 2026", () => {
     [11, "Legendary", 5, "The Overlord"],
     [50, "Legendary", 5, "The Overlord"],
     [51, "Epic", 10, "The Machine"],
+    [101, "Rare", 15, "The Architect"],
+    [151, "Uncommon", 35, "The Collector"],
   ] as const)("shows rank #%i as %s in the image description and stats", (rank, name, percent, mascot) => {
     showCard({ rank, rankedUsers: 1000 });
     const alt = screen.getByRole("img").getAttribute("alt");
@@ -106,6 +140,17 @@ describe("Wrapped 2026", () => {
     expect(screen.getByRole("img").getAttribute("alt")).not.toMatch(/Rarity|Mythic/);
   });
 
+  it("recovers from a failed Story preview after a theme switch", () => {
+    showCard({ small: true });
+    fireEvent.error(screen.getByRole("img"));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    fireEvent.click(screen.getByText("Light"));
+    fireEvent.click(screen.getByText("Dark"));
+    expect(screen.getByRole("img").getAttribute("src")).toContain("format=story&theme=dark&preview=1");
+    expect(screen.getByRole("link", { name: "Download JPEG" }).getAttribute("href"))
+      .toBe("/u/ada/wrapped/2026/card?format=story&theme=dark");
+  });
+
   it("offers retry, exact stats and manual copying when browser actions fail", async () => {
     showCard();
     const alt = screen.getByRole("img").getAttribute("alt");
@@ -117,7 +162,9 @@ describe("Wrapped 2026", () => {
     expect(screen.getByText("$42.50")).toBeTruthy();
     expect(screen.getByText("Unranked")).toBeTruthy();
     expect(screen.queryByText("Rarity")).toBeNull();
-    expect(screen.getByText("Slopie")).toBeTruthy();
+    expect(screen.getByText("Slopie", { selector: "dd" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Designed by Slopie" }).getAttribute("href"))
+      .toBe("https://github.com/HulkInTherapy/slopie");
     fireEvent.click(screen.getByText("Try again"));
     expect(screen.getByRole("img")).toBeTruthy();
     fireEvent.click(screen.getByText("Copy link"));

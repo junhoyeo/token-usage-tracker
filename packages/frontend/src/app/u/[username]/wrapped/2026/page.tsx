@@ -52,10 +52,10 @@ export default async function WrappedPage({ params }: Props) {
       </div>
     );
   }
-  const { tokens, cost, rank, rankedUsers, activeDays, longestStreak, biggestDay, agentCount } = result.stats;
+  const { tokens, cost, rank, rankedUsers, activeDays, longestStreak, biggestDay, visibleTools } = result.stats;
   return (
     <WrappedClient
-      stats={{ username, tokens, cost, rank, rankedUsers, activeDays, longestStreak, biggestDay, agentCount }}
+      stats={{ username, tokens, cost, rank, rankedUsers, activeDays, longestStreak, biggestDay, visibleTools }}
       shareUrl={wrappedUrl(username)}
     />
   );

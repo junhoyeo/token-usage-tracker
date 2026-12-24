@@ -43,13 +43,13 @@ describe("loadWrapped", () => {
         activeDays: 4,
         longestStreak: 2,
         biggestDay: 30,
-        agentCount: 1,
+        visibleTools: ["Codex CLI"],
         counts,
       },
     });
   });
 
-  it("keeps an unranked profile with only hidden usage and no visible agents", async () => {
+  it("keeps an unranked profile with only hidden usage and no visible tools", async () => {
     loadProfile.mockResolvedValueOnce({
       kind: "data",
       data: {
@@ -62,7 +62,7 @@ describe("loadWrapped", () => {
     });
     await expect(loadWrapped("Ada")).resolves.toMatchObject({
       kind: "data",
-      stats: { rank: null, rankedUsers: null, agentCount: 0, tokens: 50, cost: 1 },
+      stats: { rank: null, rankedUsers: null, visibleTools: [], tokens: 50, cost: 1 },
     });
   });
 

@@ -3,8 +3,10 @@ Tokscale Wrapped 2026
 Card design by Slopie (Meghavi Rao) — https://github.com/HulkInTherapy/slopie
 The card rendering, tier names and character artwork are adapted from
 slopie@1.9.13, https://registry.npmjs.org/slopie/-/slopie-1.9.13.tgz
-The year, emblems, grain tile and fonts are the original bundled assets from
-dist/potsherd.js. Tokscale uses its own rules based on public profile totals.
+The original year artwork, emblems, grain tile and fonts are bundled assets from
+dist/potsherd.js. The daylight year, winter scenes, laurels, and Plush illustrations
+were generated with OpenAI image generation for this adaptation. Tokscale uses its own
+rules based on public profile totals.
 
 MIT License
 
