@@ -2757,6 +2757,9 @@ fn parser_version(client: ClientId) -> u32 {
         // v2 preserves explicit local zero costs and keys rows by full record and occurrence.
         ClientId::Empryo => 2,
         ClientId::DevinCloud => 1,
+        // v2: model path sanitization and distinct prefix-cache write tokens.
+        // v3: reject one-character names derived from filesystem paths.
+        ClientId::Vllm => 3,
         // Shared-family members are versioned by `SHARED_PARSER_FAMILIES`
         // through the roster lookup at the top of this function. Listing
         // them here keeps the match exhaustive at compile time; reaching
@@ -12902,6 +12905,73 @@ mod tests {
         assert_eq!(messages[0].tokens.cache_read, 12000);
         assert_eq!(messages[0].provider_id, "mistralai");
         assert_eq!(messages[0].billing_identity.id(), Some("mistral"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn vllm_parser_version_rebuilds_stale_receipts_from_unchanged_files() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let logs = home.path().join(".vllm/usage");
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("archive.jsonl");
+        fs::write(&path, concat!(
+            r#"{"id":"kept","model":"/models/fixture-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":30,"created_cache_tokens":45}}}"#,
+            "\n",
+            r#"{"id":"path-only","model":"/models/x","created":1783591201,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#,
+            "\n",
+        )).unwrap();
+        let identity = CacheIdentity::for_client(ClientId::Vllm);
+        assert_eq!(identity.parser_version, 3);
+        let fingerprint = SourceFingerprint::from_path(&path).unwrap();
+        let parsed = crate::sessions::vllm::parse_vllm_file(&path);
+        assert_eq!(parsed.len(), 1);
+        for version in [1, 2] {
+            let predecessor = CacheIdentity::for_client_at_version(ClientId::Vllm, version);
+            let mut stale = parsed.clone();
+            if version == 1 {
+                stale[0].model_id = "/models/fixture-model".into();
+                stale[0].tokens.input += 45;
+                stale[0].tokens.cache_write = 0;
+            } else {
+                let mut path_only = parsed[0].clone();
+                path_only.session_id = "path-only".into();
+                path_only.dedup_key = Some("vllm:path-only".to_string());
+                path_only.model_id = "x".into();
+                stale.push(path_only);
+            }
+            let shard = cache_shard_path(identity, &path);
+            ensure_cache_dir(shard.parent().unwrap()).unwrap();
+            let entry = CachedSourceEntry::new(
+                predecessor,
+                &path,
+                fingerprint.clone(),
+                stale,
+                Vec::new(),
+                None,
+            );
+            write_shard_with_limit(&shard, predecessor, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+            let scan = || {
+                crate::parse_all_messages_with_pricing_with_env_strategy(
+                    home.path().to_str().unwrap(),
+                    &["vllm".to_string()],
+                    None,
+                    false,
+                    &crate::scanner::ScannerSettings::default(),
+                )
+            };
+            let rebuilt = scan();
+            assert_eq!(rebuilt.len(), 1);
+            assert_eq!(rebuilt[0].model_id.as_str(), "fixture-model");
+            assert_eq!(rebuilt[0].tokens.input, 25);
+            assert_eq!(rebuilt[0].tokens.cache_write, 45);
+            let cache = SourceMessageCache::load();
+            let persisted = cache.get(identity, &path).unwrap();
+            assert_eq!(persisted.parser_version, 3);
+            assert_eq!(persisted.messages, rebuilt);
+            assert_eq!(scan(), rebuilt);
+        }
     }
 
     #[test]

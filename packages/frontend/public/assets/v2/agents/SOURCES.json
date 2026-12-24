@@ -358,6 +358,14 @@
       "source": "https://github.com/lmstudio-ai.png",
       "readme_row": "LM Studio"
     },
+    "gh-vllm-project.webp": {
+      "clients": [
+        "vllm"
+      ],
+      "source": "https://github.com/vllm-project.png",
+      "readme_row": "vLLM",
+      "retrieved": "2026-12-02"
+    },
     "gh-unslothai.webp": {
       "clients": [
         "unsloth"

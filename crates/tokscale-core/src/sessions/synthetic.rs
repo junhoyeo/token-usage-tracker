@@ -48,7 +48,9 @@ pub fn is_synthetic_provider(provider_id: &str) -> bool {
 
 /// Check if a message appears to have been routed through Synthetic's gateway.
 pub fn is_synthetic_gateway(model_id: &str, provider_id: &str) -> bool {
-    is_synthetic_model(model_id) || is_synthetic_provider(provider_id)
+    // Self-hosted vLLM names are server aliases, not evidence of gateway routing.
+    !provider_id.eq_ignore_ascii_case("vllm")
+        && (is_synthetic_model(model_id) || is_synthetic_provider(provider_id))
 }
 
 // =============================================================================

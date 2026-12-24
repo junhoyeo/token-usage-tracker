@@ -84,6 +84,20 @@ function payloadForClient(client: string) {
 }
 
 describe("frontend client registry", () => {
+  it("accepts self-hosted vLLM tokens with zero API cost", () => {
+    const payload = payloadForClient("vllm");
+    payload.summary.models = ["local-test-model"];
+    payload.summary.totalCost = 0;
+    payload.summary.maxCostInSingleDay = 0;
+    payload.years[0].totalCost = 0;
+    payload.contributions[0].totals.cost = 0;
+    payload.contributions[0].clients[0].cost = 0;
+    payload.contributions[0].clients[0].modelId = "local-test-model";
+
+    expect(validateSubmission(payload).errors).toEqual([]);
+    expect(validateSubmission(payload).valid).toBe(true);
+  });
+
   it("accepts native Aside usage submissions", () => {
     const result = validateSubmission(payloadForClient("aside"));
 

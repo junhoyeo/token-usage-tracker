@@ -67,6 +67,7 @@ export const SUPPORTED_CLIENT_TYPES = [
   "empryo",
   "devin-cloud",
   "factory-cloud",
+  "vllm",
   "synthetic",
   "9router",
 ] as const;

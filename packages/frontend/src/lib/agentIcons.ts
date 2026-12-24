@@ -69,6 +69,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   fx: "/assets/v2/agents/client-fx.webp",
   omp: "/assets/v2/agents/omp-sh-favicon-180x180.webp",
   lmstudio: "/assets/v2/agents/gh-lmstudio-ai.webp",
+  vllm: "/assets/v2/agents/gh-vllm-project.webp",
   unsloth: "/assets/v2/agents/gh-unslothai.webp",
   hindsight: "/assets/v2/agents/client-hindsight.webp",
   "micode-desktop": "/assets/v2/agents/client-micode-desktop.webp",

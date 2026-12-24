@@ -5378,6 +5378,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::lmstudio::parse_lmstudio_file,
     );
 
+    let mut vllm_messages = Vec::new();
+    parse_cached_lane(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut vllm_messages,
+        &machine_labeler,
+        ClientId::Vllm,
+        sessions::vllm::parse_vllm_file,
+    );
+    all_messages.extend(sessions::vllm::dedup_receipts(vllm_messages));
+
     // Unsloth Studio stores both internal chat usage and authenticated API
     // receipts in a live SQLite database. Use the SQLite-aware fingerprint so
     // WAL-only writes invalidate the cache, then dedupe configured overlapping
@@ -9551,6 +9563,18 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let lmstudio_count = summed_parsed_message_count(&lmstudio_msgs);
     counts.set(ClientId::LmStudio, lmstudio_count);
     messages.extend(lmstudio_msgs);
+
+    let vllm_messages = scan_result
+        .get(ClientId::Vllm)
+        .par_iter()
+        .flat_map(|path| sessions::vllm::parse_vllm_file(path))
+        .collect();
+    let vllm_msgs: Vec<ParsedMessage> = sessions::vllm::dedup_receipts(vllm_messages)
+        .iter()
+        .map(unified_to_parsed)
+        .collect();
+    counts.set(ClientId::Vllm, summed_parsed_message_count(&vllm_msgs));
+    messages.extend(vllm_msgs);
 
     let unsloth_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Unsloth)
@@ -17234,6 +17258,131 @@ mod tests {
             1,
             "warm cache hit must not invoke the Cursor parser again"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_vllm_lane_reports_only_unique_valid_receipts() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let logs = source_home.path().join(".vllm/usage");
+        std::fs::create_dir_all(&logs).unwrap();
+        let receipt = r#"{"id":"chatcmpl-a","model":"/srv/private/fixture-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":30,"created_cache_tokens":45},"completion_tokens_details":{"reasoning_tokens":5}}}"#;
+        let distinct = r#"{"id":"chatcmpl-b","model":"fixture-model","created":1783591201,"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#;
+        let invalid = r#"{"id":"chatcmpl-c","model":"fixture-model","created":1783591201,"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":2}}"#;
+        std::fs::write(
+            logs.join("a.jsonl"),
+            format!("{receipt}\n{distinct}\n{invalid}\n"),
+        )
+        .unwrap();
+        std::fs::write(logs.join("b.jsonl"), format!("{receipt}\n")).unwrap();
+
+        let mut litellm = HashMap::new();
+        litellm.insert(
+            "fixture-model".into(),
+            pricing::ModelPricing {
+                input_cost_per_token: Some(1.0),
+                output_cost_per_token: Some(1.0),
+                ..Default::default()
+            },
+        );
+        let pricing = pricing::PricingService::new(litellm, HashMap::new());
+        let clients = ["vllm".to_string()];
+        let scan = || {
+            parse_all_messages_with_pricing(
+                source_home.path().to_str().unwrap(),
+                &clients,
+                Some(&pricing),
+            )
+        };
+        let cold = scan();
+        assert_eq!(cold.len(), 2);
+        let row = cold.iter().find(|row| row.tokens.total() == 120).unwrap();
+        assert_eq!(row.tokens.input, 25);
+        assert_eq!(row.tokens.output, 15);
+        assert_eq!(row.tokens.cache_read, 30);
+        assert_eq!(row.tokens.cache_write, 45);
+        assert_eq!(row.tokens.reasoning, 5);
+        assert_eq!(row.client, "vllm");
+        assert_eq!(row.model_id, "fixture-model");
+        assert!(cold
+            .iter()
+            .all(|row| row.cost == 0.0 && row.has_authoritative_cost()));
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Vllm);
+        let cached = message_cache::SourceMessageCache::load()
+            .take(identity, &logs.join("a.jsonl"))
+            .expect("the cold scan persisted the receipt file");
+        assert!(cached.messages.contains(row));
+        assert_eq!(scan(), cold);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn vllm_lane_rejects_conflicting_receipts_in_cold_warm_and_local_scans() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let receipt = |id: &str, model: &str, created: i64, cache_read: i64| {
+            serde_json::json!({
+                "id": id,
+                "model": model,
+                "created": created,
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_tokens_details": {"cached_tokens": cache_read},
+                }
+            })
+            .to_string()
+        };
+        let timestamp = 1783591200;
+        let first = [
+            receipt("different-model", "fixture-model", timestamp, 0),
+            receipt("different-time", "fixture-model", timestamp, 0),
+            receipt("different-usage", "fixture-model", timestamp, 0),
+            receipt("same-file-conflict", "fixture-model", timestamp, 0),
+            receipt("same-file-conflict", "fixture-model", timestamp + 1, 0),
+            receipt("same-file-conflict", "fixture-model", timestamp, 0),
+            receipt("equal-copies", "/models/fixture-model", timestamp, 0),
+        ];
+        let second = [
+            receipt("different-model", "second-model", timestamp, 0),
+            receipt("different-time", "fixture-model", timestamp + 1, 0),
+            receipt("different-usage", "fixture-model", timestamp, 3),
+            receipt("same-file-conflict", "fixture-model", timestamp, 0),
+            receipt("equal-copies", "fixture-model", timestamp, 0),
+        ];
+        let clients = ["vllm".to_string()];
+        for [a, b] in [
+            [first.as_slice(), second.as_slice()],
+            [second.as_slice(), first.as_slice()],
+        ] {
+            let source_home = tempfile::TempDir::new().unwrap();
+            let logs = source_home.path().join(".vllm/usage");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("a.jsonl"), a.join("\n") + "\n").unwrap();
+            std::fs::write(logs.join("b.jsonl"), b.join("\n") + "\n").unwrap();
+            let home = source_home.path().to_str().unwrap();
+            let scan = || parse_all_messages_with_pricing(home, &clients, None);
+            let cold = scan();
+            assert_eq!(cold.len(), 1);
+            assert_eq!(cold[0].session_id.as_str(), "equal-copies");
+            assert_eq!(cold[0].tokens.total(), 120);
+            assert_eq!(scan(), cold);
+
+            let local = parse_local_clients(LocalParseOptions {
+                home_dir: Some(home.to_string()),
+                use_env_roots: false,
+                clients: Some(clients.to_vec()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(local.counts.get(ClientId::Vllm), 1);
+            assert_eq!(local.messages.len(), 1);
+            assert_eq!(local.messages[0].session_id.as_str(), "equal-copies");
+            assert_eq!(local.messages[0].input, 100);
+        }
     }
 
     #[test]

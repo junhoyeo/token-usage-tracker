@@ -1428,6 +1428,7 @@ pub enum ClientFilter {
     DevinCloud,
     #[value(name = "factory-cloud")]
     FactoryCloud,
+    Vllm,
     Synthetic,
 }
 
@@ -1504,6 +1505,7 @@ impl ClientFilter {
             Self::Empryo => "empryo",
             Self::DevinCloud => "devin-cloud",
             Self::FactoryCloud => "factory-cloud",
+            Self::Vllm => "vllm",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1583,6 +1585,7 @@ impl ClientFilter {
             Self::Empryo => Some(ClientId::Empryo),
             Self::DevinCloud => Some(ClientId::DevinCloud),
             Self::FactoryCloud => Some(ClientId::FactoryCloud),
+            Self::Vllm => Some(ClientId::Vllm),
             Self::Synthetic => None,
         }
     }
@@ -1658,6 +1661,7 @@ impl ClientFilter {
             ClientId::Empryo => Self::Empryo,
             ClientId::DevinCloud => Self::DevinCloud,
             ClientId::FactoryCloud => Self::FactoryCloud,
+            ClientId::Vllm => Self::Vllm,
         }
     }
 
@@ -12954,6 +12958,86 @@ mod tests {
             ClientFilter::from_client_id(tokscale_core::ClientId::Grok),
             ClientFilter::Grok
         );
+    }
+
+    #[test]
+    fn vllm_default_submit_avoids_overlapping_opencode_usage() {
+        use tokscale_core::{parse_local_clients, LocalParseOptions};
+
+        let home = tempfile::TempDir::new().unwrap();
+        let opencode = home
+            .path()
+            .join(".local/share/opencode/storage/message/project/msg_001.json");
+        let receipt = home.path().join(".vllm/usage/fixture.jsonl");
+        for (path, row) in [
+            (
+                opencode,
+                r#"{"id":"msg-1","sessionID":"session-1","role":"assistant","modelID":"example-model","providerID":"vllm","cost":0,"tokens":{"input":100,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1783591200000}}"#,
+            ),
+            (
+                receipt,
+                r#"{"id":"chatcmpl-fixture","model":"/home/example/private/example-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#,
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, row).unwrap();
+        }
+
+        // Exercise the same filters that the submit command hands to the scanner.
+        let scan = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Some(Commands::Submit { clients, .. }) = cli.command else {
+                panic!("expected submit command");
+            };
+            let clients = build_client_filter_with_defaults(clients, &[])
+                .unwrap_or_else(default_submit_clients);
+            parse_local_clients(LocalParseOptions {
+                home_dir: Some(home.path().to_string_lossy().into_owned()),
+                clients: Some(clients),
+                ..LocalParseOptions::default()
+            })
+            .unwrap()
+            .messages
+        };
+        let default = scan(&["tokscale", "--no-spinner", "submit", "--dry-run"]);
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].client.as_ref(), "opencode");
+        assert_eq!(default[0].input + default[0].output, 120);
+
+        let explicit = scan(&[
+            "tokscale",
+            "--no-spinner",
+            "submit",
+            "--client",
+            "vllm",
+            "--dry-run",
+        ]);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].client.as_ref(), "vllm");
+        assert_eq!(
+            tokscale_core::canonical_model_id(&explicit[0].model_id),
+            "example-model"
+        );
+        assert_eq!(explicit[0].input + explicit[0].output, 120);
+    }
+
+    #[test]
+    fn vllm_default_submit_does_not_match_a_synthetic_model_alias() {
+        let home = tempfile::TempDir::new().unwrap();
+        let receipt = home.path().join(".vllm/usage/fixture.jsonl");
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(
+            receipt,
+            r#"{"id":"chatcmpl-fixture","model":"hf:local-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#,
+        )
+        .unwrap();
+        let rows = tokscale_core::parse_local_clients(tokscale_core::LocalParseOptions {
+            home_dir: Some(home.path().to_string_lossy().into_owned()),
+            clients: Some(default_submit_clients()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(rows.messages.is_empty());
     }
 
     #[test]
