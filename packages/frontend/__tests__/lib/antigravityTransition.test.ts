@@ -790,6 +790,39 @@ describe("planAntigravityTransition generation boundary", () => {
     expect(plan.recountCostReduction).toBeCloseTo(0.3, 8);
   });
 
+  const planWithCosts = (snapshotCost: number, proofCost: number) =>
+    planAntigravityTransition({
+      ...baseArgs(),
+      persistedVersions: pins(PREVIOUS),
+      recountProofs: {
+        "antigravity-cli": {
+          [DATE]: {
+            [MODEL]: {
+              previous: previousCount,
+              corrected: { ...correctedCount, cost: proofCost },
+            },
+          },
+        },
+      },
+      contributions: snapshot({ ...correctedCount, cost: snapshotCost }),
+      existingDays: stored(previousCount),
+    });
+
+  it.each([
+    ["is already at the stored scale", 1.2, 1.2],
+    ["rounds down", 0.12572375, 0.12572375],
+    ["rounds up", 0.12567375, 0.12567375],
+    // The same prices summed in another order can land on either side of a
+    // rounding boundary.
+    ["straddles a rounding boundary", 0.12565000000000004, 0.12564999999999998],
+  ])("accepts a proof whose cost %s in the folded snapshot", (_name, snapshotCost, proofCost) => {
+    expect(planWithCosts(snapshotCost, proofCost).mode).toBe("replace");
+  });
+
+  it("still refuses a proof priced below the snapshot by more than rounding", () => {
+    expect(planWithCosts(0.126, 0.1257).mode).toBe("freeze");
+  });
+
   it("uses a DB-only day proof beside newly discovered transcript usage", () => {
     const transcriptDate = "2026-08-11";
     const transcript = day(transcriptDate, "antigravity-cli", 30, 0.1);

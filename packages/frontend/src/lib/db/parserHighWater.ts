@@ -1294,7 +1294,7 @@ const COST_SCALE = 10_000;
  * agree to floating-point noise; this is the slack allowed before a cost is
  * treated as a different number (one unit of the stored cost scale).
  */
-const PROOF_COST_TOLERANCE = 1 / COST_SCALE;
+export const PROOF_COST_TOLERANCE = 1 / COST_SCALE;
 
 function quantizeCost(value: number): number {
   return Math.round((positive(value) + Number.EPSILON) * COST_SCALE) / COST_SCALE;

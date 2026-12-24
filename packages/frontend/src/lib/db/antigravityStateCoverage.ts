@@ -2,6 +2,7 @@ import type { ClientBreakdownData, ModelBreakdownData } from "./helpers";
 import {
   modelsForHighWater,
   PARSER_HIGH_WATER_STATE_VERSION,
+  PROOF_COST_TOLERANCE as SNAPSHOT_COST_TOLERANCE,
   type ClientRecountProof,
   type DeviceParserStates,
   type RecountProofCell,
@@ -214,7 +215,8 @@ export function validateAntigravityRecountProof(
         !sameCoverage(modelToCoverage(model), corr) ||
         !Number.isFinite(model.cost) ||
         model.cost < 0 ||
-        model.cost - entry.corrected.cost > PROOF_COST_TOLERANCE
+        // The folded snapshot rounds cost to the stored scale; the proof does not.
+        model.cost - entry.corrected.cost > SNAPSHOT_COST_TOLERANCE
       ) {
         return undefined;
       }
