@@ -58,6 +58,7 @@ pub mod opencode_schema;
 pub mod opencodereview;
 pub(crate) mod opencodex;
 pub mod pi;
+pub mod pi_roam;
 pub mod prime_agent;
 pub mod proma;
 pub mod qoder;
