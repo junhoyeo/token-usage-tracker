@@ -53,6 +53,12 @@ const READY_LIMIT: Duration = Duration::from_secs(600);
 /// Scan at least this often even when no source changed, for what the sources do
 /// not show, such as prices and synced cloud usage.
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(300);
+/// How often to check while no device is connected, so the next one to open finds
+/// recent usage instead of waiting for a scan.
+const AHEAD_INTERVAL: Duration = Duration::from_secs(300);
+/// `FULL_SCAN_INTERVAL` for those checks. A connecting device starts a scan of its own
+/// when the last one is older than that, so an unused computer can be left alone.
+const AHEAD_FULL_SCAN_INTERVAL: Duration = Duration::from_secs(3600);
 /// After a scan slower than this, rest for a multiple of its duration, so a large
 /// history does not keep the computer busy.
 const SLOW_SCAN: Duration = Duration::from_secs(1);
@@ -99,7 +105,7 @@ pub struct ServeArgs {
         value_name = "SECONDS",
         default_value_t = DEFAULT_INTERVAL_SECS,
         value_parser = clap::value_parser!(u64).range(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS),
-        help = "Seconds between usage checks while a device is connected"
+        help = "Seconds between usage checks while a device is connected. Without one, usage is checked every 5 minutes, or less often when this is longer"
     )]
     pub interval: u64,
     #[command(flatten)]
@@ -275,6 +281,8 @@ struct Server {
     sessions: Arc<OnDemand>,
     hourly: Arc<OnDemand>,
     interval: Duration,
+    /// The interval while no device is connected.
+    ahead: Duration,
     token: String,
     latest: watch::Sender<Option<Snapshot>>,
     refreshing: Mutex<()>,
@@ -302,6 +310,7 @@ impl Server {
                 interval.max(HOURLY_INTERVAL),
             ),
             interval,
+            ahead: interval.max(AHEAD_INTERVAL),
             token,
             latest: watch::Sender::new(None),
             refreshing: Mutex::new(()),
@@ -315,10 +324,14 @@ impl Server {
         !resting && snapshot.checked.age() >= self.interval
     }
 
-    /// Return the newest snapshot, checking first when one is due. Unchanged
-    /// sources keep the last report without a scan. Concurrent callers wait for
-    /// one check instead of starting more.
     async fn current(&self) -> Option<Snapshot> {
+        self.check(FULL_SCAN_INTERVAL).await
+    }
+
+    /// Return the newest snapshot, checking first when one is due. Unchanged
+    /// sources keep the last report without a scan until it is `full_scan` old.
+    /// Concurrent callers wait for one check instead of starting more.
+    async fn check(&self, full_scan: Duration) -> Option<Snapshot> {
         let _scan = self.refreshing.lock().await;
         let previous = self.latest.borrow().clone();
         if previous
@@ -338,7 +351,7 @@ impl Server {
             if sources.is_some()
                 && sources == snapshot.sources
                 && !snapshot.status.stale
-                && snapshot.scanned.elapsed() < FULL_SCAN_INTERVAL
+                && snapshot.scanned.elapsed() < full_scan
             {
                 let mut unchanged = snapshot.clone();
                 unchanged.status.checked_at = checked_at;
@@ -414,13 +427,21 @@ impl Server {
         }
     }
 
-    /// Rescan on the interval, but only while a device is listening.
+    /// Check on the interval while a device is listening, and less often otherwise.
     async fn keep_fresh(self: Arc<Self>) {
+        let mut last = Checked::now();
         loop {
+            // Short sleeps, so a device that connects or a computer that wakes up does
+            // not wait for the rest of a long one.
             tokio::time::sleep(self.interval).await;
             if self.latest.receiver_count() > 0 {
                 self.current().await;
+            } else if last.age() >= self.ahead {
+                self.check(AHEAD_FULL_SCAN_INTERVAL).await;
+            } else {
+                continue;
             }
+            last = Checked::now();
         }
     }
 
@@ -1560,7 +1581,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn events_report_each_check_and_stop_scanning_when_nobody_listens() {
+    async fn events_report_each_check_and_checks_slow_down_when_nobody_listens() {
         let scans = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&scans);
         let server = graph_server(
@@ -1591,6 +1612,54 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(scans.load(Ordering::SeqCst), settled);
         assert_eq!(server.streams.available_permits(), MAX_STREAMS);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn usage_is_counted_ahead_for_the_next_device() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let files = Arc::new(AtomicUsize::new(0));
+        let (scanned, checked, state) =
+            (Arc::clone(&scans), Arc::clone(&checks), Arc::clone(&files));
+        let reports = Reports {
+            graph: Arc::new(move || {
+                Ok(report(&scanned.fetch_add(1, Ordering::SeqCst).to_string()))
+            }),
+            sources: Arc::new(move || {
+                checked.fetch_add(1, Ordering::SeqCst);
+                Some(state.load(Ordering::SeqCst).to_string())
+            }),
+            usage: unused("usage"),
+            sessions: unused("sessions"),
+            hourly: unused("hourly"),
+        };
+        let mut server = Server::new(reports, Duration::from_millis(10), TOKEN.to_owned());
+        assert_eq!(server.ahead, AHEAD_INTERVAL);
+        Arc::get_mut(&mut server).unwrap().ahead = Duration::from_millis(40);
+        server.current().await.unwrap();
+        // Older than a connected device would accept without another scan.
+        server.latest.send_modify(|latest| {
+            latest.as_mut().unwrap().scanned -= FULL_SCAN_INTERVAL;
+        });
+
+        let worker = tokio::spawn(Arc::clone(&server).keep_fresh());
+        let until = |count: &Arc<AtomicUsize>, least: usize| {
+            let count = Arc::clone(count);
+            async move {
+                while count.load(Ordering::SeqCst) < least {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, until(&checks, 3))
+            .await
+            .unwrap();
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+        files.store(1, Ordering::SeqCst);
+        tokio::time::timeout(limit, until(&scans, 2)).await.unwrap();
         worker.abort();
     }
 
