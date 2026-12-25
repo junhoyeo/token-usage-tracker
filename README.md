@@ -1161,6 +1161,7 @@ The regenerable CLI/TUI/pricing/Wrapped caches now live under `~/.config/tokscal
 
 - `tui-data-cache.json` — TUI startup cache
 - `source-message-cache-v2/` + `source-message-cache.lock` — sharded source-message cache + lock file
+- `serve/` — the same two for `tokscale serve`, which keeps its own copy
 - `pricing-litellm.json` / `pricing-openrouter.json` — pricing caches
 - `opencode-migration.json` — OpenCode migration record
 - `fonts/` and `images/` — Wrapped asset caches

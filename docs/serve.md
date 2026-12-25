@@ -17,7 +17,7 @@ tokscale serve enable --qr
 | --- | --- | --- |
 | `--bind <IP:PORT>` | `127.0.0.1:17425`, or found automatically with `--qr` or `enable` | Address to listen on. Repeat it to add another. |
 | `--url <HTTPS_URL>` | none | Address of your own HTTPS reverse proxy, shown for pairing. See [HTTPS](#https). |
-| `--interval <SECONDS>` | `30` | Time between usage checks while a device is connected, from 5 to 3600. |
+| `--interval <SECONDS>` | `10` | Time between usage checks while a device is connected, from 5 to 3600. |
 | `--client <CLIENTS>` | your default clients | Share only these clients. |
 | `--qr` | off | Show the addresses and access token as text and a QR code. |
 | `--titles` | off | Include session titles. They can quote your prompts. |
@@ -96,6 +96,8 @@ data: {"revision":"9de7f0ab…","checkedAt":"2026-12-21T19:00:00+00:00","stale":
 ```
 
 Request `/v1/graph` again when `revision` changes. `stale` means the last check failed and the revision is from an earlier one. Usage is checked once at startup, then on the interval while a device is connected here. A check first compares the session files' sizes and times, and reads them only when something changed or 5 minutes have passed. While no device is connected, usage is checked every 5 minutes instead, or on the interval when that is longer, so the next device to open finds recent usage. Unchanged files are then read once an hour. After a slow read, the next one waits at least as long as that read took, or four times as long while no device is connected.
+
+The server keeps its own copy of the parsed sessions, in the `cache/serve` folder of the [configuration directory](../README.md#configuration). An app that bundles a different Tokscale version can then use the shared cache without either one discarding what the other saved. The first start copies what this version can read from the shared cache, including Claude Code turns that are [no longer in a transcript](../README.md#cache-directory-layout).
 
 `/v1/graph` and `/v1/events` answer at once with the last report when it is under 10 minutes old, and check for newer usage in the background. `checkedAt` says when that report was read, and a new `revision` follows if usage changed.
 

@@ -30,14 +30,16 @@ use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 const DEFAULT_PORT: u16 = 17425;
-const DEFAULT_INTERVAL_SECS: u64 = 30;
-/// Every check rescans the session sources, so a shorter interval mostly costs
-/// CPU on the machine that is doing the work being measured.
+const DEFAULT_INTERVAL_SECS: u64 = 10;
+/// While sessions are being written, every check scans them, so a shorter interval
+/// mostly costs CPU on the machine that is doing the work being measured.
 const MIN_INTERVAL_SECS: u64 = 5;
 const MAX_INTERVAL_SECS: u64 = 3600;
 
 const SCHEMA_VERSION: u32 = 1;
 const TOKEN_FILE: &str = "serve-token.json";
+/// In the cache directory, for the parsed sessions of this server only.
+const CACHE_NAME: &str = "serve";
 const MAX_CONNECTIONS: usize = 32;
 const MAX_STREAMS: usize = 8;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -920,6 +922,11 @@ async fn follow_addresses(
 
 /// Starts checking usage, so a report is ready before the first device asks.
 fn start(reports: Reports, interval: Duration, token: String) -> (Arc<Server>, Arc<Semaphore>) {
+    // Before the first scan. An app that bundles another Tokscale version would
+    // otherwise discard what this server saves, and the other way around.
+    if let Err(error) = tokscale_core::use_own_source_cache(CACHE_NAME) {
+        eprintln!("  Using the shared session cache: {error}");
+    }
     let server = Server::new(reports, interval, token);
     tokio::spawn(Arc::clone(&server).keep_fresh());
     let first = Arc::clone(&server);

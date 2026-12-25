@@ -171,8 +171,88 @@ fn cache_dir() -> Option<PathBuf> {
     }
 }
 
+/// Where this process keeps its shards when it does not share them.
+static OWN_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn source_cache_dir() -> Option<PathBuf> {
+    OWN_CACHE_DIR.get().cloned().or_else(cache_dir)
+}
+
 fn cache_shard_dir() -> Option<PathBuf> {
-    Some(cache_dir()?.join(CACHE_SHARD_DIRNAME))
+    Some(source_cache_dir()?.join(CACHE_SHARD_DIRNAME))
+}
+
+/// Keep this process's shards in `name` under the cache directory from now on.
+///
+/// For a process that scans all the time. Another app can bundle a different
+/// Tokscale version, and two versions that write different shard formats each
+/// discard what the other saved, so both would read the whole history again.
+///
+/// The first call copies the shards this version can read, because they can
+/// hold history that is no longer in any transcript. After an error the shared
+/// shards stay in use.
+pub fn use_own_source_cache(name: &str) -> std::io::Result<()> {
+    let shared = cache_dir().ok_or_else(|| std::io::Error::other("no cache directory"))?;
+    let own = shared.join(name);
+    copy_readable_shards(&shared, &own)?;
+    let _ = OWN_CACHE_DIR.set(own);
+    Ok(())
+}
+
+fn copy_readable_shards(shared: &Path, own: &Path) -> std::io::Result<()> {
+    let open_lock = |dir: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(CACHE_LOCK_FILENAME))
+    };
+    ensure_cache_dir(own)?;
+    let own_lock = open_lock(own)?;
+    fs2::FileExt::lock_exclusive(&own_lock)?;
+    let target = own.join(CACHE_SHARD_DIRNAME);
+    if target.exists() {
+        return Ok(());
+    }
+
+    // Renamed once complete, so an interrupted copy is not mistaken for a full one.
+    let partial = own.join(format!("{CACHE_SHARD_DIRNAME}.partial"));
+    if partial.exists() {
+        fs::remove_dir_all(&partial)?;
+    }
+    ensure_cache_dir(&partial)?;
+    let source = shared.join(CACHE_SHARD_DIRNAME);
+    if source.exists() {
+        let shared_lock = open_lock(shared)?;
+        fs2::FileExt::lock_shared(&shared_lock)?;
+        for namespace in fs::read_dir(&source)? {
+            let namespace = namespace?;
+            let name = namespace.file_name();
+            let Some(identity) = name.to_str().and_then(CacheIdentity::current_for_namespace)
+            else {
+                continue;
+            };
+            let directory = partial.join(&name);
+            ensure_cache_dir(&directory)?;
+            let shards = fs::read_dir(namespace.path())?
+                .map(|shard| shard.map(|shard| shard.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            shards
+                .par_iter()
+                .filter(|shard| parse_shard_filename(shard).is_some())
+                .try_for_each(|shard| {
+                    let path = namespace.path().join(shard);
+                    match read_shard(&path, identity) {
+                        ShardReadStatus::Loaded(_) | ShardReadStatus::Migrated(_) => {
+                            fs::copy(&path, directory.join(shard)).map(|_| ())
+                        }
+                        _ => Ok(()),
+                    }
+                })?;
+        }
+    }
+    fs::rename(&partial, &target)
 }
 
 #[cfg(test)]
@@ -198,7 +278,7 @@ pub(crate) fn write_test_source_shard(
 }
 
 fn cache_lock_path() -> Option<PathBuf> {
-    Some(cache_dir()?.join(CACHE_LOCK_FILENAME))
+    Some(source_cache_dir()?.join(CACHE_LOCK_FILENAME))
 }
 
 /// Deletes the pre-v2 monolithic cache file, once per process.
@@ -6826,6 +6906,62 @@ mod tests {
         assert!(!monolith.exists(), "the v1 monolith must be deleted");
         assert!(lock.exists(), "the live lock file must survive");
         assert!(shards.exists(), "the v2 shard directory must survive");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_own_cache_starts_with_the_shards_this_version_can_read() {
+        let temp_home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(temp_home.path());
+        let transcript = temp_home.path().join("session.jsonl");
+        std::fs::write(&transcript, b"{}").unwrap();
+        let claude = CacheIdentity::for_client(ClientId::Claude);
+        write_test_source_shard(claude, &transcript, Vec::new());
+        // What another version saved for a client: same place, unknown parser.
+        let codex = CacheIdentity::for_client(ClientId::Codex);
+        write_test_source_shard(codex, &transcript, Vec::new());
+        let other = shard_path(
+            &cache_shard_dir().unwrap(),
+            &CacheKey::new(codex, &transcript).shard(),
+        );
+        let newer = bincode::options()
+            .serialize(&CachedShardEnvelope {
+                format_version: CODEX_CACHE_FORMAT_VERSION + 100,
+                parser_namespace: codex.namespace.to_string(),
+                parser_version: codex.parser_version + 100,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        std::fs::write(&other, &newer).unwrap();
+
+        let shared = cache_dir().unwrap();
+        let own = shared.join("serve");
+        // Left by a copy that was interrupted.
+        let partial = own.join(format!("{CACHE_SHARD_DIRNAME}.partial"));
+        std::fs::create_dir_all(partial.join("claude")).unwrap();
+        std::fs::write(partial.join("claude/shard-00.bin"), b"half").unwrap();
+
+        copy_readable_shards(&shared, &own).unwrap();
+
+        let shard = |root: &Path, identity| {
+            shard_path(
+                &root.join(CACHE_SHARD_DIRNAME),
+                &CacheKey::new(identity, &transcript).shard(),
+            )
+        };
+        assert!(!partial.exists());
+        assert!(matches!(
+            read_shard(&shard(&own, claude), claude),
+            ShardReadStatus::Loaded(entries) if entries.len() == 1
+        ));
+        assert!(!shard(&own, codex).exists());
+        assert!(shard(&shared, claude).exists());
+        assert_eq!(std::fs::read(&other).unwrap(), newer);
+
+        // Later starts keep what the own cache has learned since.
+        std::fs::remove_file(shard(&own, claude)).unwrap();
+        copy_readable_shards(&shared, &own).unwrap();
+        assert!(!shard(&own, claude).exists());
     }
 
     #[test]
