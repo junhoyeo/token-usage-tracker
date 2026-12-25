@@ -59,10 +59,11 @@ const AHEAD_INTERVAL: Duration = Duration::from_secs(300);
 /// `FULL_SCAN_INTERVAL` for those checks. A connecting device starts a scan of its own
 /// when the last one is older than that, so an unused computer can be left alone.
 const AHEAD_FULL_SCAN_INTERVAL: Duration = Duration::from_secs(3600);
-/// After a scan slower than this, rest for a multiple of its duration, so a large
-/// history does not keep the computer busy.
+/// After a scan slower than this, rest for at least as long as it took, so a large
+/// history keeps the computer busy at most half of the time.
 const SLOW_SCAN: Duration = Duration::from_secs(1);
-const REST_FACTOR: u32 = 4;
+/// The same rest as a multiple of the scan while no device is connected.
+const AHEAD_REST_FACTOR: u32 = 4;
 const STALE_HEADER: &str = "tokscale-stale";
 /// Sent with `Age` when the report is older than `READY_LIMIT` and a check is running.
 const CHECKING_HEADER: &str = "tokscale-checking";
@@ -319,9 +320,16 @@ impl Server {
     }
 
     fn due(&self, snapshot: &Snapshot) -> bool {
-        let resting =
-            snapshot.took >= SLOW_SCAN && snapshot.scanned.elapsed() < snapshot.took * REST_FACTOR;
-        !resting && snapshot.checked.age() >= self.interval
+        self.due_in(snapshot).is_zero()
+    }
+
+    fn due_in(&self, snapshot: &Snapshot) -> Duration {
+        let rest = if snapshot.took >= SLOW_SCAN {
+            snapshot.took.saturating_sub(snapshot.scanned.elapsed())
+        } else {
+            Duration::ZERO
+        };
+        rest.max(self.interval.saturating_sub(snapshot.checked.age()))
     }
 
     async fn current(&self) -> Option<Snapshot> {
@@ -429,19 +437,32 @@ impl Server {
 
     /// Check on the interval while a device is listening, and less often otherwise.
     async fn keep_fresh(self: Arc<Self>) {
-        let mut last = Checked::now();
+        let mut wait = self.interval;
+        let mut tried = Checked::now();
         loop {
-            // Short sleeps, so a device that connects or a computer that wakes up does
-            // not wait for the rest of a long one.
-            tokio::time::sleep(self.interval).await;
+            // Never longer than the interval while no device is connected, so one that
+            // connects or a computer that wakes up does not wait for the rest of it.
+            tokio::time::sleep(wait).await;
+            wait = self.interval;
+            let latest = self.latest.borrow().clone();
             if self.latest.receiver_count() > 0 {
+                // A request can have checked since, so wait for what is left.
+                let left = latest.map_or(Duration::ZERO, |snapshot| self.due_in(&snapshot));
+                if !left.is_zero() {
+                    wait = left;
+                    continue;
+                }
                 self.current().await;
-            } else if last.age() >= self.ahead {
-                self.check(AHEAD_FULL_SCAN_INTERVAL).await;
             } else {
-                continue;
+                let (age, rest) = latest.map_or((tried.age(), Duration::ZERO), |snapshot| {
+                    (snapshot.checked.age(), snapshot.took * AHEAD_REST_FACTOR)
+                });
+                if age < self.ahead.max(rest) {
+                    continue;
+                }
+                self.check(AHEAD_FULL_SCAN_INTERVAL).await;
             }
-            last = Checked::now();
+            tried = Checked::now();
         }
     }
 
@@ -1531,13 +1552,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_scan_is_followed_by_a_longer_rest() {
+    async fn a_slow_scan_is_followed_by_a_rest_as_long() {
         let server = graph_server(|| Ok(report("a")), Duration::ZERO, TOKEN.to_owned());
         let mut snapshot = server.current().await.unwrap();
         assert!(server.due(&snapshot));
         snapshot.took = Duration::from_secs(10);
         assert!(!server.due(&snapshot));
-        snapshot.scanned -= Duration::from_secs(40);
+        assert!(server.due_in(&snapshot) > Duration::from_secs(5));
+        snapshot.scanned -= Duration::from_secs(10);
         assert!(server.due(&snapshot));
     }
 
