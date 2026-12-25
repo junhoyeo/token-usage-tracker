@@ -96,6 +96,7 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   raven: "Raven",
   empryo: "Empryo",
   sable: "Sable",
+  codeaf: "Code AF",
 };
 
 // Client logos from GitHub CDN (public repo)
@@ -176,6 +177,7 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
   raven: "/assets/v2/agents/raven.png",
   empryo: `${GITHUB_CDN_BASE}/client-empryo.png`,
   sable: `${GITHUB_CDN_BASE}/client-sable.png`,
+  codeaf: `${GITHUB_CDN_BASE}/client-codeaf.png`,
 };
 
 export const SOURCE_COLORS: Record<ClientType, string> = {
@@ -250,6 +252,8 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   empryo: "#1ACB1A",
   // Sable: a dark amber that stays legible on both paper themes.
   sable: "#B45309",
+  // Code AF: a burnt orange that stays legible on both paper themes.
+  codeaf: "#C2410C",
 };
 
 // Derived values

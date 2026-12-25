@@ -12,6 +12,7 @@ pub mod capy;
 pub mod cherrystudio;
 pub mod claudecode;
 pub mod cline;
+pub mod codeaf;
 pub mod codebuddy;
 pub mod codebuff;
 pub mod codex;

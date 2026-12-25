@@ -1296,6 +1296,23 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    // Code AF appends one counts-only record per model turn to a single
+    // append-only log under `v3` of its data directory; `CODEAF_HOME`
+    // relocates that directory, so it is the scan root.
+    Codeaf = 67 => {
+        id: "codeaf",
+        display: "Code AF",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-codeaf.png"),
+        root: PathRoot::EnvVar {
+            var: "CODEAF_HOME",
+            fallback_relative: ".codeaf",
+        },
+        relative: "v3",
+        pattern: "usage.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 
