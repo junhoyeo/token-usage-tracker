@@ -2465,16 +2465,19 @@ pub(crate) fn parse_codex_file_incremental(
         }
 
         let archive_limit = archive_limit_for_path(path);
-        let reader = BufReader::new(decoder.take(archive_limit.saturating_add(1)));
+        let mut limited = decoder.take(archive_limit.saturating_add(1));
         let mut parsed = parse_codex_reader_with_record_limit(
-            reader,
+            BufReader::new(&mut limited),
             &session_id,
             fallback_timestamp,
             0,
             state,
             record_limit_for_path(path),
         );
-        parsed.archive_failure = if parsed.consumed_offset > archive_limit {
+        // Ask the bounded reader rather than `consumed_offset`: a cut inside a
+        // multi-byte character fails the last line's UTF-8 check, so that line
+        // is never counted and an oversized archive would look corrupt.
+        parsed.archive_failure = if limited.limit() == 0 {
             Some(CodexArchiveFailure::decoded_size_limit(path, archive_limit))
         } else if let Some((kind, message)) = parsed.reader_error.take() {
             // Corrupt and truncated frames surface while the decoder is read.
@@ -5827,6 +5830,43 @@ mod tests {
         assert!(parsed.parse_succeeded);
         assert!(parsed.archive_failure.is_none());
         assert!(parsed.consumed_offset > SIMULATED_LEGACY_LIMIT);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].tokens.total(), 160);
+    }
+
+    #[test]
+    fn compressed_archive_over_limit_reports_size_when_the_cut_splits_a_character() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("multibyte-at-limit.jsonl.zst");
+        let record_prefix = concat!(
+            r#"{"timestamp":"2026-10-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","#,
+            r#""content":[{"type":"input_text","text":""#,
+        );
+        let content = format!(
+            "{COMPRESSED_TURN_CONTEXT}\n{record_prefix}{}\"}}]}}}}\n{COMPRESSED_USAGE}\n",
+            "\u{d55c}".repeat(16)
+        );
+        std::fs::write(&path, zstd::encode_all(content.as_bytes(), 0).unwrap()).unwrap();
+
+        // Every cut inside the text, on and between character boundaries,
+        // describes the same problem: the archive is larger than the limit.
+        let text_start = COMPRESSED_TURN_CONTEXT.len() + 1 + record_prefix.len();
+        for limit_bytes in (text_start..text_start + 6).map(|offset| offset as u64) {
+            let _limit = register_archive_limit_override(&path, limit_bytes);
+            let parsed = parse_codex_file_incremental(&path, 0, CodexParseState::default());
+
+            assert!(!parsed.parse_succeeded);
+            assert!(parsed.messages.is_empty());
+            assert_eq!(
+                parsed.archive_failure.expect("decoded-size failure").cause,
+                CodexArchiveFailureCause::DecodedSizeLimit { limit_bytes }
+            );
+        }
+
+        // At its exact size the archive is within the limit and keeps its usage.
+        let _limit = register_archive_limit_override(&path, content.len() as u64);
+        let parsed = parse_codex_file_incremental(&path, 0, CodexParseState::default());
+        assert!(parsed.archive_failure.is_none());
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].tokens.total(), 160);
     }
