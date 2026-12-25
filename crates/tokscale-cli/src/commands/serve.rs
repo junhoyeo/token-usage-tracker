@@ -452,7 +452,9 @@ impl Server {
                     wait = left;
                     continue;
                 }
-                self.current().await;
+                // As its own task, so a check that panics does not end this loop.
+                let server = Arc::clone(&self);
+                finish(async move { server.current().await }).await;
             } else {
                 let (age, rest) = latest.map_or((tried.age(), Duration::ZERO), |snapshot| {
                     (snapshot.checked.age(), snapshot.took * AHEAD_REST_FACTOR)
@@ -460,7 +462,8 @@ impl Server {
                 if age < self.ahead.max(rest) {
                     continue;
                 }
-                self.check(AHEAD_FULL_SCAN_INTERVAL).await;
+                let server = Arc::clone(&self);
+                finish(async move { server.check(AHEAD_FULL_SCAN_INTERVAL).await }).await;
             }
             tried = Checked::now();
         }

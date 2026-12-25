@@ -6929,7 +6929,7 @@ fn serve_reports(
                 &DateRangeFlags::default(),
                 None,
             );
-            let graph = tokio::runtime::Runtime::new()?
+            let graph = serve_runtime()?
                 .block_on(context.report().graph())
                 .map_err(|e| anyhow::anyhow!(e))?;
             serve_report(to_ts_token_contribution_data(&graph, None, None))
@@ -6965,6 +6965,15 @@ fn serve_reports(
         sessions: std::sync::Arc::new(sessions),
         hourly: std::sync::Arc::new(hourly),
     }
+}
+
+/// A runtime on the current thread only. A multi-thread one starts its workers for
+/// every scan, and when the system refuses one, dropping it waits forever for the
+/// others. The server would then keep sharing its last report until it is restarted.
+fn serve_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 /// Identifies the state of every session file and database by path, size, and
@@ -7247,7 +7256,7 @@ fn serve_hourly(
         ..Default::default()
     };
     let context = LocalReportContext::new(home_dir.clone(), clients.clone(), &date, None);
-    let report = tokio::runtime::Runtime::new()?
+    let report = serve_runtime()?
         .block_on(context.report().hourly())
         .map_err(|e| anyhow::anyhow!(e))?;
     Ok(serve_body(shared_hourly(&report)?))
