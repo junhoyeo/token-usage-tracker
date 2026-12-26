@@ -75,6 +75,15 @@ function mockSettingsFetch(options: {
       });
     }
 
+    if (url === "/api/settings/hidden-usage") {
+      return Response.json({
+        revision: "initial",
+        hidden: { clients: [], models: [] },
+        entries: { clients: [], models: [] },
+        mcp: { names: [], hidden: [], hideAll: false },
+      });
+    }
+
     if (url === "/api/settings/tokens") {
       return new Response(JSON.stringify({ tokens: [] }), {
         status: 200,

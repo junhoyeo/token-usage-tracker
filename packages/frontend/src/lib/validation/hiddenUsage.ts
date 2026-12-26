@@ -18,11 +18,16 @@ const hiddenUsageKey = z
     message: "Entries must not contain control characters",
   });
 
-/** Body of `PUT /api/settings/hidden-usage`: the complete hide list. */
+/** Older clients omit mcp; an omitted policy is preserved under the user lock. */
 export const UpdateHiddenUsageSchema = z
   .object({
     clients: z.array(hiddenUsageKey).max(MAX_HIDDEN_USAGE_ENTRIES),
     models: z.array(hiddenUsageKey).max(MAX_HIDDEN_USAGE_ENTRIES),
+    revision: z.string().max(128).optional(),
+    mcp: z.object({
+      hideAll: z.boolean(),
+      hidden: z.array(hiddenUsageKey).max(MAX_HIDDEN_USAGE_ENTRIES),
+    }).strict().optional(),
   })
   .strict();
 

@@ -1368,7 +1368,13 @@ You can also use a shields.io-style badge for a more compact display:
 
 ### Hiding Clients or Models
 
-Settings > Hidden clients and models stops naming chosen clients (for example a local LM Studio setup) or models on your public profile, model pages, explore rankings and filtered leaderboard searches. Totals and ranks still include them. In the profile's model table, their combined usage appears as one unnamed "Hidden by owner" row. Your submitted data is not changed.
+In **Settings > Public visibility**, select the clients or models you want to hide and click **Save visibility**. Tokscale omits their names from public profiles, model pages, explore rankings and filtered leaderboard searches. The profile's model table combines their usage in a single "Hidden by owner" row. Your submitted data, totals and rank stay the same.
+
+### MCP Server Visibility
+
+The CLI submits configured MCP server names, which appear on your public profile and in the public API by default. In [Settings](https://tokscale.ai/settings) under **Public visibility > MCP server names**, select **Hidden** next to specific names or **Hide all MCP server names** to cover future submissions as well. Click **Save visibility**. You can hide all names before your first submission.
+
+Individual choices ignore capitalization and persist if a server disappears and returns. Hiding all names preserves those choices. These controls affect public display only. Tokscale still collects and stores the names for analysis, and the settings do not redact local exports.
 
 ### Data Validation
 

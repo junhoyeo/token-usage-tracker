@@ -4,7 +4,7 @@ import { LegalPageShell } from "@/components/layout/LegalPageShell";
 import { legalUrl } from "@/lib/seo/urls";
 
 const DESCRIPTION =
-  "What Tokscale collects, what it never collects, and how to delete your data. Tokscale records token counts and costs only — never prompts, responses, or source code.";
+  "What Tokscale collects, what appears on your public profile, and how to hide or delete data.";
 
 export const metadata: Metadata = {
   title: "Privacy Policy | Tokscale",
@@ -21,7 +21,7 @@ export const metadata: Metadata = {
 
 export default function PrivacyPage() {
   return (
-    <LegalPageShell title="Privacy Policy" lastUpdated="July 30, 2026">
+    <LegalPageShell title="Privacy Policy" lastUpdated="December 26, 2026">
       <p>
         Tokscale is an open-source tool and public leaderboard for tracking AI
         coding assistant token usage. It is operated by Junho Yeo. The full
@@ -54,8 +54,8 @@ export default function PrivacyPage() {
         </li>
       </ul>
       <p>
-        Only the aggregate numbers described below leave your machine. You can
-        inspect exactly what would be sent before submitting anything.
+        <code>tokscale submit --dry-run</code> previews usage totals without
+        uploading them. It does not list all the metadata in a submission.
       </p>
 
       <h2>Information from your GitHub account</h2>
@@ -84,7 +84,7 @@ export default function PrivacyPage() {
           Session timing metrics: total active time, longest continuous session,
           maximum concurrent sessions, and session count
         </li>
-        <li>The names of MCP servers configured in your clients</li>
+        <li>The names of configured MCP servers, even if you have not used them</li>
         <li>The version of the Tokscale CLI used</li>
       </ul>
       <p>
@@ -99,6 +99,13 @@ export default function PrivacyPage() {
         not signed in. That covers your username, avatar, display name, total
         tokens and cost, contribution graph, per-client and per-model breakdown,
         your devices, and any groups you join.
+      </p>
+      <p>
+        MCP server names are public by default. In <Link href="/settings">Settings</Link>,
+        choose which names to hide from your profile and the public API. You can
+        also hide all current and future names, even before your first submission.
+        The CLI still sends the names, and Tokscale stores them for analysis.
+        Your usage totals and rank do not change.
       </p>
       <p>
         These profile pages are also listed in the Tokscale sitemap, which means

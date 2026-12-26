@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
-import { db, users } from "@/lib/db";
+import { db, submissions, users } from "@/lib/db";
 import { getSessionFromRequest } from "@/lib/auth/requestSession";
 import { advanceExploreCacheRevision } from "@/lib/explore/revision";
 import { normalizeHiddenUsage, parseHiddenUsage, type HiddenUsage } from "@/lib/hiddenUsage";
+import { normalizeMcpVisibility, parseMcpVisibility, submittedMcpNames } from "@/lib/hiddenUsage/mcp";
+import { visibilityRevision } from "@/lib/hiddenUsage/visibilityRevision";
 import { invalidateHiddenUsageCaches } from "@/lib/hiddenUsage/cache";
 import { getSubmittedUsageEntries } from "@/lib/hiddenUsage/entries";
 import { UpdateHiddenUsageSchema } from "@/lib/validation/hiddenUsage";
@@ -13,9 +15,8 @@ const EMPTY: HiddenUsage = { clients: [], models: [] };
 /**
  * GET /api/settings/hidden-usage
  *
- * The signed-in user's hide list, and every client and model in their stored
- * usage (with lifetime totals) to choose from. Owner-only: the hide list is
- * never part of any public response.
+ * Only the signed-in owner sees the hide lists and unfiltered MCP server names.
+ * Users can turn off MCP publication before their first submission.
  */
 export async function GET(request: Request) {
   try {
@@ -28,8 +29,9 @@ export async function GET(request: Request) {
 
     const [[user], entries] = await Promise.all([
       db
-        .select({ hiddenUsage: users.hiddenUsage })
+        .select({ hiddenUsage: users.hiddenUsage, mcpServers: submissions.mcpServers })
         .from(users)
+        .leftJoin(submissions, eq(submissions.userId, users.id))
         .where(eq(users.id, session.id))
         .limit(1),
       getSubmittedUsageEntries(session.id),
@@ -39,9 +41,14 @@ export async function GET(request: Request) {
     }
 
     return NextResponse.json({
+      revision: visibilityRevision(session.id, user.hiddenUsage),
       hidden: parseHiddenUsage(user.hiddenUsage) ?? EMPTY,
       entries,
-    });
+      mcp: {
+        ...parseMcpVisibility(user.hiddenUsage),
+        names: submittedMcpNames(user.mcpServers),
+      },
+    }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("Hidden usage read error:", error);
     return NextResponse.json(
@@ -54,9 +61,8 @@ export async function GET(request: Request) {
 /**
  * PUT /api/settings/hidden-usage
  *
- * Replaces the hide list with `{ clients, models }`. Entries need not occur in
- * the stored usage: hiding a model before it is submitted keeps it hidden
- * when it arrives. Stored usage rows are never modified.
+ * Replaces client and model preferences, and MCP preferences if supplied.
+ * A name need not be present in the latest submission to stay hidden.
  */
 export async function PUT(request: Request) {
   try {
@@ -85,7 +91,7 @@ export async function PUT(request: Request) {
       );
     }
 
-    const hiddenUsage = normalizeHiddenUsage(parsed.data);
+    const hidden = normalizeHiddenUsage(parsed.data);
     const result = await db.transaction(async (tx) => {
       const [current] = await tx
         .select({ username: users.username, hiddenUsage: users.hiddenUsage })
@@ -95,34 +101,55 @@ export async function PUT(request: Request) {
         .limit(1);
       if (!current) return null;
 
-      const changed =
-        JSON.stringify(parseHiddenUsage(current.hiddenUsage)) !== JSON.stringify(hiddenUsage);
-      if (changed) {
-        await tx
-          .update(users)
-          .set({ hiddenUsage })
-          .where(eq(users.id, session.id));
-        // Explore rollups are cached across users; a fresh namespace keeps
-        // a cached model page from still listing a newly hidden model.
-        await advanceExploreCacheRevision(tx);
+      // A stale tab must not silently undo a newer hide-all or per-name choice.
+      // Legacy forms can only change clients and models and have no revision.
+      if (
+        (parsed.data.mcp || parsed.data.revision !== undefined) &&
+        parsed.data.revision !== visibilityRevision(session.id, current.hiddenUsage)
+      ) {
+        return { conflict: true } as const;
       }
-      return { username: current.username, changed };
+      const previousMcp = parseMcpVisibility(current.hiddenUsage);
+      const mcp = parsed.data.mcp ? normalizeMcpVisibility(parsed.data.mcp) : previousMcp;
+      const usageChanged = JSON.stringify(parseHiddenUsage(current.hiddenUsage)) !== JSON.stringify(hidden);
+      const mcpChanged = JSON.stringify(previousMcp) !== JSON.stringify(mcp);
+      const hiddenUsage = mcp.hideAll || mcp.hidden.length ? { ...(hidden ?? EMPTY), mcp } : hidden;
+      if (usageChanged || mcpChanged) {
+        await tx.update(users).set({ hiddenUsage }).where(eq(users.id, session.id));
+        // MCP names only appear on profiles, never in cross-user rollups.
+        if (usageChanged) await advanceExploreCacheRevision(tx);
+      }
+      return {
+        username: current.username, usageChanged, mcpChanged, mcp,
+        revision: visibilityRevision(session.id, hiddenUsage),
+      };
     });
 
     if (!result) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
-    if (result.changed) {
-      await invalidateHiddenUsageCaches({ id: session.id, username: result.username });
+    if ("conflict" in result) {
+      return NextResponse.json(
+        { error: "Visibility settings changed. Reload the page before saving again." },
+        { status: 409 },
+      );
+    }
+
+    if (result.usageChanged || result.mcpChanged) {
+      await invalidateHiddenUsageCaches({
+        id: session.id,
+        username: result.username,
+        profileOnly: !result.usageChanged,
+      });
     }
 
     return NextResponse.json({
-      success: true,
-      hidden: hiddenUsage ?? EMPTY,
+      success: true, revision: result.revision, hidden: hidden ?? EMPTY, mcp: result.mcp,
     });
-  } catch (error) {
-    console.error("Hidden usage update error:", error);
+  } catch {
+    // A database error can include the private names in its bound parameters.
+    console.error("Hidden usage update failed");
     return NextResponse.json(
       { error: "Failed to update hidden usage" },
       { status: 500 },

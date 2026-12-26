@@ -1,6 +1,7 @@
+import { visibilityRevision } from "@/lib/hiddenUsage/visibilityRevision";
 import { after, NextResponse } from "next/server";
 import { unstable_cache } from "next/cache";
-import { db, submissions, dailyBreakdown } from "@/lib/db";
+import { db, submissions, dailyBreakdown, users } from "@/lib/db";
 import { eq, desc, sql, and, gte, lte } from "drizzle-orm";
 import {
   AmbiguousUsernameError,
@@ -35,6 +36,7 @@ import {
   parseHiddenUsage,
   type UsageParts,
 } from "@/lib/hiddenUsage";
+import { filterMcpServers, parseMcpVisibility } from "@/lib/hiddenUsage/mcp";
 
 const LEGACY_CLIENT_ALIASES: Record<string, string> = { kilocode: "kilo" };
 function normalizeClientId(id: string): string {
@@ -166,6 +168,7 @@ export async function getPublicProfileResponse(
 
     return NextResponse.json(
       await getPublicProfileData(user, period, customRange, now),
+      { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
     if (error instanceof AmbiguousUsernameError) {
@@ -260,9 +263,11 @@ async function getPublicProfileData(
           cliVersion: submissions.cliVersion,
           schemaVersion: submissions.schemaVersion,
           mcpServers: submissions.mcpServers,
+          visibility: users.hiddenUsage,
           hasBackfill: submissions.hasBackfill,
         })
         .from(submissions)
+        .innerJoin(users, eq(submissions.userId, users.id))
         .where(eq(submissions.userId, user.id))
         .orderBy(desc(submissions.updatedAt))
         .limit(1),
@@ -922,7 +927,13 @@ async function getPublicProfileData(
     }),
     clients: isPeriodFiltered ? periodClients : lifetimeClients,
     models: isPeriodFiltered ? periodModels : lifetimeModels,
-    mcpServers: latestSubmission?.mcpServers || [],
+    mcpServers: filterMcpServers(
+      latestSubmission?.mcpServers,
+      // A new submission can land after the owner lookup. Respect both the
+      // cache key's policy and the policy read atomically with these names.
+      parseMcpVisibility(user.hiddenUsage),
+      parseMcpVisibility(latestSubmission?.visibility),
+    ),
     // Sticky per-user flag: true once any accepted submission carried a
     // backfill provenance tag (badge-only; ranking is unaffected).
     hasBackfill: latestSubmission?.hasBackfill ?? false,
@@ -959,14 +970,19 @@ export async function loadPublicProfileForPage(
     const now = new Date();
     const utcDateKey =
       period === "all" ? "all" : toUtcDateString(getUtcToday(now));
+    // A read started before a visibility change can fill the cache after
+    // invalidation. Bind the entry to the owner's current policy without
+    // putting private names in cache keys or tags.
+    const policyDigest = visibilityRevision(user.id, user.hiddenUsage);
     const data = await unstable_cache(
       () => getPublicProfileData(user, period, customRange, now, privacyRevision),
       [
-        "public-profile-page",
+        "public-profile-page-v2",
         user.id,
         user.username,
         period,
         utcDateKey,
+        policyDigest,
         ...(customRange ? [customRange.start, customRange.end] : []),
         ...(privacyRevision ? [privacyRevision] : []),
       ],

@@ -39,13 +39,13 @@ function stubBrowser({ reducedMotion = false } = {}) {
 }
 
 describe("tracker flow diagram", () => {
-  it("keeps the logs and the CLI inside the machine and sends only counts", () => {
+  it("keeps the logs and the CLI inside the machine and shows what is submitted", () => {
     const html = renderToStaticMarkup(<FlowDiagram agents={agents} />);
     expect(html).toContain("Your Machine");
     expect(html).toContain("Claude Code, Codex CLI, Cursor and 56 more.");
     expect(html).toContain("+55");
     expect(html).toContain("tokscale submit");
-    expect(html).toContain("sends counts, never content");
+    expect(html).toContain("sends usage and metadata");
     for (const command of ["bunx tokscale@latest", "tokscale login", "tokscale autosubmit enable"]) {
       expect(html).toContain(command);
     }

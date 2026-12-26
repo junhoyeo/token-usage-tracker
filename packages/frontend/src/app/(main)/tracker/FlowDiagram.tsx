@@ -11,7 +11,7 @@ const STACK = "980px";
 
 /**
  * How Tokscale works, drawn as a flow: your agents' logs and the tokscale CLI sit inside a
- * dotted "Your machine" boundary; only `tokscale submit` crosses it, with counts.
+ * dotted "Your machine" boundary; only `tokscale submit` crosses it, with usage and metadata.
  */
 export function FlowDiagram({ agents }: { agents: SupportedAgent[] }) {
   const shown = agents.slice(0, ICON_COUNT);
@@ -59,7 +59,7 @@ export function FlowDiagram({ agents }: { agents: SupportedAgent[] }) {
         <Connector aria-hidden="true" $strong />
         <CrossingLabel>
           <code>tokscale submit</code>
-          <span>sends counts, never content</span>
+          <span>sends usage and metadata</span>
         </CrossingLabel>
       </Crossing>
 

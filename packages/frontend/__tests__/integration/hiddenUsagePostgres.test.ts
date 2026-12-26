@@ -4,8 +4,17 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Public loaders wrap their queries in unstable_cache; outside a Next request
 // run the queries directly.
-vi.mock("next/cache", () => ({ unstable_cache: (fn: () => unknown) => fn }));
+vi.mock("next/cache", () => ({
+  unstable_cache: (fn: () => unknown) => fn,
+  revalidatePath: vi.fn(),
+  revalidateTag: vi.fn(),
+}));
+const sessionCookies = vi.hoisted(() => new Map<string, { value: string }>());
+vi.mock("next/headers", () => ({ cookies: async () => sessionCookies }));
 
+import { GET as getSettings, PUT as putSettings } from "@/app/api/settings/hidden-usage/route";
+import { GET as getProfile } from "@/app/api/users/[username]/route";
+import { createSession } from "@/lib/auth/session";
 import { getLeaderboardData, getUserRank } from "@/lib/leaderboard/getLeaderboard";
 import { getGroupLeaderboardData } from "@/lib/groups/getGroupLeaderboard";
 import { loadPublicProfileForPage } from "@/lib/publicProfileData";
@@ -200,5 +209,94 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
       ["kilo", 300],
     ]);
     expect(entries.models.map((entry) => entry.key)).toEqual(["qwen-mlx", "opus", "unknown", "local-x", "secret-model"]);
+  });
+
+  it("keeps MCP opt-outs private across submissions and older client/model settings edits", async () => {
+    const { user, username, submission } = ids.plain;
+    const url = "http://localhost:3000/api/settings/hidden-usage";
+    const empty = { clients: [], models: [] };
+    const defaults = { hidden: [], hideAll: false };
+    const selected = { hidden: ["internal-mcp"], hideAll: false };
+    const read = async () => {
+      const response = await getSettings(new Request(url));
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    let revision: string;
+    const save = async (body: Record<string, unknown>, expectedStatus = 200) => {
+      const response = await putSettings(new Request(url, {
+        method: "PUT",
+        headers: { Origin: "http://localhost:3000", "Content-Type": "application/json" },
+        body: JSON.stringify("mcp" in body ? { revision, ...body } : body),
+      }));
+      expect(response.status).toBe(expectedStatus);
+      const result = await response.json();
+      if (response.ok) revision = result.revision;
+      return result;
+    };
+    // The submit route replaces this snapshot on the user's single submission row.
+    const snapshot = async (names: string[]) => {
+      await sql`UPDATE submissions SET mcp_servers = ${sql.json(names)} WHERE id = ${submission}`;
+    };
+    const rawNames = async () =>
+      (await sql`SELECT mcp_servers FROM submissions WHERE id = ${submission}`)[0].mcp_servers;
+    const rank = (await getUserRank(username))?.rank;
+    expect(rank).toBeGreaterThan(0);
+    const expectPublic = async (visible: string[], privateNames: string[] = []) => {
+      const page = await loadPublicProfileForPage(username, "all");
+      expect(page.kind).toBe("data");
+      if (page.kind !== "data") return;
+      const response = await getProfile(new Request(`http://localhost:3000/api/users/${username}`), {
+        params: Promise.resolve({ username }),
+      });
+      expect(response.status).toBe(200);
+      for (const profile of [page.data, await response.json()]) {
+        expect(profile.mcpServers).toEqual(visible);
+        expect(profile.stats).toMatchObject({ totalTokens: 450, totalCost: 4.5 });
+        expect(profile.user.rank).toBe(rank);
+        const payload = JSON.stringify(profile).toLowerCase();
+        expect(payload).not.toContain('"hideall"');
+        for (const name of privateNames) expect(payload).not.toContain(name.toLowerCase());
+      }
+    };
+
+    const initial = [" Docs-MCP ", "Internal-MCP", "internal-mcp"];
+    await snapshot(initial);
+    await expectPublic(["Docs-MCP", "Internal-MCP"]);
+    expect((await getSettings(new Request(url))).status).toBe(401);
+    sessionCookies.set("tt_session", { value: await createSession(user) });
+    const first = await read();
+    revision = first.revision;
+    expect(first.mcp).toEqual({ ...defaults, names: ["Docs-MCP", "Internal-MCP"] });
+    expect(await save({ ...empty, mcp: { hidden: [" INTERNAL-MCP "], hideAll: false } })).toMatchObject({
+      success: true, hidden: empty, mcp: selected,
+    });
+    await expectPublic(["Docs-MCP"], selected.hidden);
+    expect(await rawNames()).toEqual(initial);
+
+    // A name can disappear, then return with different casing. A settings client
+    // unaware of MCP preferences must not clear that choice in the meantime.
+    await snapshot(["New-MCP"]);
+    const usage = { clients: ["claude"], models: ["opus"] };
+    expect(await save(usage)).toMatchObject({ success: true, hidden: usage, mcp: selected });
+    expect(await read()).toMatchObject({ hidden: usage, mcp: { ...selected, names: ["New-MCP"] } });
+    await snapshot([" INTERNAL-mcp ", "New-MCP"]);
+    await expectPublic(["New-MCP"], selected.hidden);
+
+    const all = { ...selected, hideAll: true };
+    const olderTab = revision;
+    await save({ ...usage, mcp: all });
+    await save({ ...empty, mcp: selected, revision: olderTab }, 409);
+    expect(await read()).toMatchObject({ hidden: usage, mcp: all });
+    expect(await save(empty)).toMatchObject({ success: true, hidden: empty, mcp: all });
+    const latest = ["Future-MCP", "Internal-MCP", "New-MCP"];
+    await snapshot(latest);
+    await expectPublic([], latest);
+    expect((await read()).mcp).toEqual({ ...all, names: latest });
+    expect(await rawNames()).toEqual(latest);
+
+    await save({ ...empty, mcp: defaults });
+    expect((await read()).mcp).toEqual({ ...defaults, names: latest });
+    await expectPublic(latest);
   });
 });

@@ -101,7 +101,9 @@ const CELL_TOKENS = sql`COALESCE((m.value->>'tokens')::float8, 0)`;
 async function loadHideLists(executor: DbExecutor = db): Promise<string> {
   try {
     const rows = await executor.execute<{ id: string; hidden_usage: unknown }>(sql`
-      SELECT id::text AS id, hidden_usage FROM users WHERE hidden_usage IS NOT NULL
+      SELECT id::text AS id, hidden_usage - 'mcp' AS hidden_usage
+      FROM users WHERE hidden_usage IS NOT NULL
+        AND (hidden_usage->'clients' <> '[]'::jsonb OR hidden_usage->'models' <> '[]'::jsonb)
     `);
     return JSON.stringify(Object.fromEntries(rows.map((row) => [row.id, row.hidden_usage])));
   } catch (error) {

@@ -7,15 +7,17 @@ const mockState = vi.hoisted(() => {
   const getSubmittedUsageEntries = vi.fn(async () => ({ clients: [], models: [] }));
   const updates: unknown[] = [];
   let storedHiddenUsage: unknown = null;
+  let submittedNames: string[] | null = null;
   let userExists = true;
 
   function selectBuilder() {
     const builder = {
       from: vi.fn(() => builder),
+      leftJoin: vi.fn(() => builder),
       where: vi.fn(() => builder),
       for: vi.fn(() => builder),
       limit: vi.fn(async () =>
-        userExists ? [{ username: "Alice", hiddenUsage: storedHiddenUsage }] : [],
+        userExists ? [{ username: "Alice", hiddenUsage: storedHiddenUsage, mcpServers: submittedNames }] : [],
       ),
     };
     return builder;
@@ -50,7 +52,11 @@ const mockState = vi.hoisted(() => {
       db.update.mockClear();
       updates.length = 0;
       storedHiddenUsage = null;
+      submittedNames = null;
       userExists = true;
+    },
+    setSubmittedNames(names: string[]) {
+      submittedNames = names;
     },
     setStored(value: unknown) {
       storedHiddenUsage = value;
@@ -64,6 +70,7 @@ const mockState = vi.hoisted(() => {
 vi.mock("drizzle-orm", () => ({ eq: vi.fn(() => "eq") }));
 vi.mock("@/lib/db", () => ({
   db: mockState.db,
+  submissions: { userId: "submissions.userId", mcpServers: "submissions.mcpServers" },
   users: { id: "users.id", username: "users.username", hiddenUsage: "users.hiddenUsage" },
 }));
 vi.mock("@/lib/auth/requestSession", () => ({
@@ -107,7 +114,8 @@ describe("GET /api/settings/hidden-usage", () => {
   });
 
   it("returns the stored list and the owner's submitted entries", async () => {
-    mockState.setStored({ clients: ["lmstudio"], models: ["qwen"] });
+    mockState.setStored({ clients: ["lmstudio"], models: ["qwen"], mcp: { hideAll: true, hidden: ["team"] } });
+    mockState.setSubmittedNames(["Team", "team", " Other "]);
     mockState.getSubmittedUsageEntries.mockResolvedValueOnce({
       clients: [{ key: "lmstudio", tokens: 10, cost: 0 }],
       models: [],
@@ -116,7 +124,11 @@ describe("GET /api/settings/hidden-usage", () => {
     const response = await GET(new Request("http://localhost:3000/api/settings/hidden-usage"));
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(mockState.getSessionFromRequest).toHaveBeenCalledWith(expect.anything(), { allowAuthorizationHeader: false });
     expect(await response.json()).toEqual({
+      revision: expect.any(String),
+      mcp: { names: ["Team", "Other"], hideAll: true, hidden: ["team"] },
       hidden: { clients: ["lmstudio"], models: ["qwen"] },
       entries: { clients: [{ key: "lmstudio", tokens: 10, cost: 0 }], models: [] },
     });
@@ -125,7 +137,10 @@ describe("GET /api/settings/hidden-usage", () => {
 
   it("reports an empty list when nothing is hidden", async () => {
     const response = await GET(new Request("http://localhost:3000/api/settings/hidden-usage"));
-    expect((await response.json()).hidden).toEqual({ clients: [], models: [] });
+    expect(await response.json()).toMatchObject({
+      hidden: { clients: [], models: [] },
+      mcp: { names: [], hideAll: false, hidden: [] },
+    });
   });
 });
 
@@ -146,6 +161,10 @@ describe("PUT /api/settings/hidden-usage", () => {
     ["an entry over 256 characters", { clients: [], models: ["m".repeat(257)] }],
     ["more than 200 entries", { clients: [], models: Array.from({ length: 201 }, (_, i) => `m${i}`) }],
     ["unknown keys", { clients: [], models: [], devices: [] }],
+    ["invalid MCP switch", { clients: [], models: [], mcp: { hideAll: "false", hidden: [] } }],
+    ["missing MCP list", { clients: [], models: [], mcp: { hideAll: true } }],
+    ["unsafe name", { clients: [], models: [], mcp: { hideAll: false, hidden: ["a\u0000b"] } }],
+    ["submitting names via settings", { clients: [], models: [], mcp: { hideAll: false, hidden: [], names: [] } }],
   ])("rejects %s", async (_label, body) => {
     const response = await PUT(putRequest(body));
     expect(response.status).toBe(400);
@@ -160,10 +179,10 @@ describe("PUT /api/settings/hidden-usage", () => {
 
     expect(response.status).toBe(200);
     const expected = { clients: ["kilo", "lmstudio"], models: ["Gemma", "qwen-mlx"] };
-    expect(await response.json()).toEqual({ success: true, hidden: expected });
+    expect(await response.json()).toEqual({ success: true, revision: expect.any(String), hidden: expected, mcp: { hideAll: false, hidden: [] } });
     expect(mockState.updates).toEqual([{ hiddenUsage: expected }]);
     expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledTimes(1);
-    expect(mockState.invalidateHiddenUsageCaches).toHaveBeenCalledWith({ id: "user-1", username: "Alice" });
+    expect(mockState.invalidateHiddenUsageCaches).toHaveBeenCalledWith({ id: "user-1", username: "Alice", profileOnly: false });
   });
 
   it("stores NULL when the list is emptied", async () => {
@@ -171,9 +190,50 @@ describe("PUT /api/settings/hidden-usage", () => {
 
     const response = await PUT(putRequest({ clients: [], models: [] }));
 
-    expect(await response.json()).toEqual({ success: true, hidden: { clients: [], models: [] } });
+    expect(await response.json()).toEqual({ success: true, revision: expect.any(String), hidden: { clients: [], models: [] }, mcp: { hideAll: false, hidden: [] } });
     expect(mockState.updates).toEqual([{ hiddenUsage: null }]);
     expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps MCP choices across a legacy save without invalidating shared stats for MCP-only changes", async () => {
+    const empty = { clients: [], models: [] };
+    const mcp = { hideAll: true, hidden: ["private"] };
+    const loaded = await GET(new Request("http://localhost:3000/api/settings/hidden-usage"));
+    const { revision } = await loaded.json();
+    const saved = await PUT(putRequest({ ...empty, revision, mcp: { hideAll: true, hidden: [" Private ", "PRIVATE"] } }));
+    const first = await saved.json();
+    expect(first).toEqual({ success: true, revision: expect.any(String), hidden: empty, mcp });
+    expect(first.revision).not.toBe(revision);
+    expect(mockState.updates).toEqual([{ hiddenUsage: { ...empty, mcp } }]);
+    expect(mockState.advanceExploreCacheRevision).not.toHaveBeenCalled();
+    expect(mockState.invalidateHiddenUsageCaches).toHaveBeenCalledWith({
+      id: "user-1", username: "Alice", profileOnly: true,
+    });
+
+    await PUT(putRequest({ ...empty, mcp, revision: first.revision }));
+    expect(mockState.updates).toHaveLength(1);
+    const oldClientSave = await PUT(putRequest({ clients: ["codex"], models: [] }));
+    const current = await oldClientSave.json();
+    expect(current.mcp).toEqual(mcp);
+    expect(mockState.updates.at(-1)).toEqual({ hiddenUsage: { clients: ["codex"], models: [], mcp } });
+    expect(mockState.advanceExploreCacheRevision).toHaveBeenCalledTimes(1);
+
+    await PUT(putRequest({ ...empty, revision: current.revision, mcp: { hideAll: false, hidden: [] } }));
+    expect(mockState.updates.at(-1)).toEqual({ hiddenUsage: null });
+  });
+
+  it("rejects stale tabs and unversioned MCP writes instead of making hidden names public", async () => {
+    const loaded = await GET(new Request("http://localhost:3000/api/settings/hidden-usage"));
+    const { revision } = await loaded.json();
+    const initial = { clients: [], models: [] };
+    const mcp = { hideAll: false, hidden: ["one"] };
+    mockState.setStored({ ...initial, models: ["private"], mcp: { hideAll: true, hidden: [] } });
+    for (const body of [{ ...initial, mcp, revision }, { ...initial, revision }, { ...initial, mcp }]) {
+      const response = await PUT(putRequest(body));
+      expect(response.status).toBe(409);
+    }
+    expect(mockState.updates).toEqual([]);
+    expect(mockState.invalidateHiddenUsageCaches).not.toHaveBeenCalled();
   });
 
   it("skips the write and cache refresh when nothing changed", async () => {
