@@ -1,0 +1,62 @@
+.trigger, .actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--board-hairline);
+  border-radius: 20px;
+  background: var(--board-surface);
+  color: var(--board-subtle);
+  font: inherit;
+  line-height: 21px;
+}
+
+.dialog::backdrop { background: rgb(0 0 0 / 70%); }
+
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+}
+
+.header { display: flex; align-items: center; gap: 12px; }
+.icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  color: var(--board-danger);
+  background: color-mix(in srgb, var(--board-danger) 12%, transparent);
+}
+
+.step { font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.header h2 {
+  font-size: 17px;
+  line-height: 24px;
+  letter-spacing: -0.025em;
+  font-weight: 600;
+  color: var(--service-text);
+}
+
+.field { display: grid; gap: 8px; }
+.field strong { font-weight: 600; color: var(--service-text); }
+.actions { flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+
+@media (max-width: 540px) {
+  .trigger button { flex: 1; }
+  .content { padding: 16px; }
+}
+
+@media (max-width: 360px) {
+  .actions { flex-direction: column; }
+}

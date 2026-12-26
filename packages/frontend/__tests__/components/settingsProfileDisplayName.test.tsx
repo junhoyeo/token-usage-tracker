@@ -21,8 +21,8 @@ vi.mock("@/components/layout/Navigation", () => ({
   Navigation: () => <nav data-testid="nav" />,
 }));
 
-vi.mock("@/components/layout/Footer", () => ({
-  Footer: () => <footer data-testid="footer" />,
+vi.mock("@/components/layout/PublicFooter", () => ({
+  PublicFooter: () => <footer data-testid="footer" />,
 }));
 
 vi.mock("@/lib/useSettings", () => ({
@@ -139,6 +139,36 @@ function mockSettingsFetch(options: {
   return fetchMock;
 }
 
+describe("Settings navigation", () => {
+  afterEach(() => {
+    window.history.replaceState(null, "", "/settings");
+  });
+
+  it("supports visibility links and retains unsaved edits when switching panels", async () => {
+    window.history.replaceState(null, "", "/settings?section=visibility");
+    const fetchMock = mockSettingsFetch();
+    render(<SettingsClient />);
+
+    expect(await screen.findByRole("tab", { name: "Visibility", selected: true })).toBeTruthy();
+    const visibility = await screen.findByRole("switch", { name: "Show MCP server names publicly" });
+    fireEvent.click(visibility);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Account" }));
+    await screen.findByRole("tab", { name: "Account", selected: true });
+    const input = screen.getByLabelText("Display name");
+    fireEvent.change(input, { target: { value: "Work in progress" } });
+    fireEvent.click(screen.getByRole("button", { name: "Manage public visibility" }));
+    await screen.findByRole("tab", { name: "Visibility", selected: true });
+    const restored = screen.getByRole("switch", { name: "Show MCP server names publicly" });
+    expect((restored as HTMLInputElement).checked).toBe(false);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Account" }));
+    await screen.findByRole("tab", { name: "Account", selected: true });
+    expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Work in progress");
+    expect(fetchMock.mock.calls.filter(([path]) => path === "/api/settings/hidden-usage")).toHaveLength(1);
+  });
+});
+
 describe("SettingsClient loading", () => {
   it("loads the session, tokens, and devices only once across rerenders", async () => {
     const fetchMock = mockSettingsFetch();
@@ -166,7 +196,7 @@ describe("SettingsClient loading", () => {
     render(<SettingsClient />);
 
     await waitFor(() => {
-      expect(mockPush).toHaveBeenCalledWith("/api/auth/github?returnTo=/settings");
+      expect(mockPush).toHaveBeenCalledWith("/api/auth/github?returnTo=%2Fsettings");
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });

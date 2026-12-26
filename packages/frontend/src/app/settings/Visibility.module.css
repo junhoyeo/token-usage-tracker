@@ -1,0 +1,59 @@
+.toolbar {
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--board-hairline);
+  background: var(--board-raised);
+}
+
+.actions,
+.buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.actions,
+.empty,
+.visibility,
+.otherHidden {
+  font-size: 13px;
+  color: var(--board-subtle);
+}
+
+.buttons {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+
+.visibility { flex-direction: row-reverse; }
+
+.list {
+  min-width: 0;
+  max-height: min(22rem, 46dvh);
+  overflow-y: auto;
+}
+
+.otherHidden {
+  padding-block: 10px;
+  border-bottom: 1px solid var(--board-hairline);
+}
+
+@media (min-height: 580px) {
+  .toolbar {
+    /* Allow 8px below the fixed 56px navigation bar. */
+    position: sticky;
+    top: 64px;
+    z-index: 2;
+    max-height: 26dvh;
+    overflow-y: auto;
+  }
+
+  .toolbar ~ section :is(input, label) { scroll-margin-block-start: calc(26dvh + 72px); }
+}
+
+@media (max-width: 540px) {
+  .toolbar { padding-inline: 10px; }
+  .buttons { width: 100%; }
+  .buttons button { flex: 1 1 auto; }
+}

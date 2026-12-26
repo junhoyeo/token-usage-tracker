@@ -1,0 +1,85 @@
+.main {
+  width: 100%;
+  max-width: 1040px;
+  margin-inline: auto;
+  padding: 98px 32px 72px;
+  flex: 1;
+}
+.titleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+.titleRow h1 {
+  font-size: 30px;
+  line-height: 38px;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  font-variation-settings: var(--v2-display-settings);
+}
+.profileLink, .manage {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  color: var(--board-subtle);
+  font-weight: 500;
+  font-size: 14px;
+  border-radius: 7px;
+}
+.profileLink:hover { color: var(--service-text); }
+.manage { padding-inline: 0; color: var(--board-accent); }
+.manage:hover { color: var(--service-focus); }
+.manage:focus-visible, .profileLink:focus-visible { outline: 2px solid var(--service-focus); outline-offset: 3px; }
+.loading {
+  margin-block-start: 24px;
+  border-top: 1px solid var(--board-hairline);
+  color: var(--board-subtle);
+  padding: 40px 0;
+}
+.identity, .person, .edit { display: flex; align-items: center; }
+.identity { flex-wrap: wrap; justify-content: space-between; padding: 4px 0; gap: 16px; }
+.person { gap: 14px; min-width: 0; flex: 1 1 160px; }
+.photo { position: relative; flex: none; }
+.photo img { border-radius: 50%; background: var(--board-raised); }
+.photo > span {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  inset-inline-end: -3px;
+  inset-block-end: -2px;
+  background: var(--board-surface);
+  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+}
+.name { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.name strong { font-weight: 600; font-size: 16px; line-height: 22px; letter-spacing: -0.01em; }
+.name span { color: var(--board-subtle); font-size: 13px; line-height: 18px; }
+.edit { gap: 8px; width: 100%; }
+.zone {
+  --select-width: 100%;
+  --select-radius: 10px;
+  --select-background: var(--board-button);
+  --select-border-color: var(--board-outline);
+  --select-height: 36px;
+}
+@media (max-width: 720px) {
+  .main { padding: 80px 18px 54px; }
+  .titleRow h1 { font-size: 26px; }
+  .titleRow { margin-bottom: 12px; }
+  .edit { gap: 6px; }
+}
+@media (max-width: 540px) {
+  .main { padding-inline: 14px; }
+  .identity { gap: 12px; }
+  .profileLink, .manage { min-height: 44px; }
+  .zone { --select-height: 42px; }
+}
+@media (max-width: 400px) {
+  .identity > button { width: 100%; }
+  .edit { flex-wrap: wrap; }
+  .edit > :first-child { flex: 1 1 140px; }
+}

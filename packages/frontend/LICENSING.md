@@ -14,6 +14,8 @@ The full text is in [`LICENSE`](./LICENSE).
 
 The Wrapped 2026 card adapts Slopie’s MIT-licensed design and artwork. The [Wrapped notices](./src/lib/wrapped/assets/NOTICES.txt) include the original MIT license and the OFL licenses for its bundled fonts.
 
+The settings UI adapts public MIT-licensed BoardUI components. The [BoardUI notices](./src/components/boardui/NOTICES.txt) include the upstream source revision and its MIT license.
+
 ## Earlier MIT releases
 
 Until the commit that added this file, this directory was published under the MIT License. Versions released before that commit stay available under MIT, and the MIT copyright and permission notice in [`../../LICENSE`](../../LICENSE) is kept for the code that came from them.

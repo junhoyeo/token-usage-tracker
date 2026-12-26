@@ -2,8 +2,9 @@ import type { Metadata } from 'next';
 import SettingsClient from './SettingsClient';
 
 export const metadata: Metadata = {
-  title: 'Settings - Token Usage',
-  description: 'Manage your account settings and API tokens',
+  title: 'Settings',
+  description: 'Manage your profile, public visibility, devices and API tokens.',
+  robots: { index: false, follow: false },
 };
 
 export default function SettingsPage() {

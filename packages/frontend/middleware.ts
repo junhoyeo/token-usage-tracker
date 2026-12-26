@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
+import { settingsPath, settingsSection } from "./src/lib/settingsSections";
 
 // Routes that require authentication
 const PROTECTED_ROUTES = ["/settings"];
@@ -22,7 +23,8 @@ export function middleware(request: NextRequest) {
   if (!sessionToken) {
     // Redirect to login
     const loginUrl = new URL("/api/auth/github", request.url);
-    loginUrl.searchParams.set("returnTo", pathname);
+    const section = settingsSection(request.nextUrl.searchParams.get("section"));
+    loginUrl.searchParams.set("returnTo", pathname === "/settings" ? settingsPath(section) : pathname);
     return NextResponse.redirect(loginUrl);
   }
 

@@ -101,7 +101,7 @@ export default function PrivacyPage() {
         your devices, and any groups you join.
       </p>
       <p>
-        MCP server names are public by default. In <Link href="/settings">Settings</Link>,
+        MCP server names are public by default. In <Link href="/settings?section=visibility">Settings &gt; Visibility</Link>,
         choose which names to hide from your profile and the public API. You can
         also hide all current and future names, even before your first submission.
         The CLI still sends the names, and Tokscale stores them for analysis.
@@ -161,7 +161,7 @@ export default function PrivacyPage() {
       <h2>Deleting your data</h2>
       <p>
         Both options are available from{" "}
-        <Link href="/settings">your settings page</Link>:
+        <Link href="/settings?section=data">Settings &gt; Data</Link>:
       </p>
       <ul>
         <li>
