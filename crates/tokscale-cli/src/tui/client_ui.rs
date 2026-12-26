@@ -95,6 +95,7 @@ pub const CLIENT_UI: [ClientUi; ClientId::COUNT] = [
     ClientUi { hotkey: '#' }, // Devin Cloud
     ClientUi { hotkey: '$' }, // Factory Cloud
     ClientUi { hotkey: '%' }, // Sable
+    ClientUi { hotkey: '&' }, // Code AF
 ];
 
 pub fn display_name(client: ClientId) -> &'static str {

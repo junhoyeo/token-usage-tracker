@@ -68,6 +68,7 @@ export const SUPPORTED_CLIENT_TYPES = [
   "devin-cloud",
   "factory-cloud",
   "sable",
+  "codeaf",
   "synthetic",
   "9router",
 ] as const;

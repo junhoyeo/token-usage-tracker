@@ -961,8 +961,14 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                 // the direct parent keeps copies nested under session or
                 // backup directories out of the scan; the parser dedupes by
                 // event id across any copies that do get scanned.
+                // Code AF keeps the same kind of log one level deeper
+                // (`~/.codeaf/v3/usage.jsonl`), so that layout is accepted
+                // too; the root passed here is the joined scan root, and
+                // `..` normalizes it to the same lexical form on both sides.
                 "usage.jsonl" => {
-                    file_name == "usage.jsonl" && path.parent() == Some(Path::new(root))
+                    file_name == "usage.jsonl"
+                        && (path.parent() == Some(Path::new(root))
+                            || path.parent().and_then(Path::parent) == Some(Path::new(root)))
                 }
                 "events.jsonl" => file_name == "events.jsonl",
                 // Muse Code: one `session.jsonl` per session directory at any
