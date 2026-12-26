@@ -157,6 +157,7 @@ AI支援開発の時代において、**トークンは新しいエネルギー*
   - [価格検索](#価格検索)
   - [カスタム価格オーバーライド](#カスタム価格オーバーライド)
   - [ソーシャルプラットフォームコマンド](#ソーシャルプラットフォームコマンド)
+    - [価格が不明な場合の使用量の送信](#価格が不明な場合の使用量の送信)
   - [Autosubmit](#autosubmit)
   - [Cursor IDEコマンド](#cursor-ideコマンド)
   - [Antigravity コマンド](#antigravity-コマンド)
@@ -629,20 +630,20 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### 価格未設定の使用量は送信から除外されます
+#### 価格が不明な場合の使用量の送信
 
-送信前に、すべてのメッセージが、そのメッセージが実際に使用したトークンバケット（入力・出力・キャッシュ読み・キャッシュ書き）をすべてカバーする権威ある価格に解決されている必要があります。価格を解決できないメッセージはスキップされ、`Warning: excluded N unpriced provider/model message(s)` として報告されます。未知のモデルが推測された料金で送信されることはなく、残りの価格済み使用量は通常どおり送信されます。
+| 価格情報の状況 | `tokscale submit` の動作 |
+| --- | --- |
+| 信頼できる価格表はあるが、プロバイダーからの料金の報告がなく、モデルの価格または必要な単価がない | すべてのトークンを集計し、該当するメッセージの料金を一時的に 1 件あたり `$0.00` とします。該当日にのみ `costIsComplete: false` が付き、サーバーに記録済みのその日の支出額のほうが高ければ、その額が維持されます。 |
+| 価格表がまったく利用できず、一時的に料金をゼロとする必要がある | 送信全体を中止し、`pricing data is unavailable for submission` と表示します。 |
+| すべての記録にプロバイダーが報告した確定料金がある | 価格表がなくても、その料金で送信します。 |
+| 必要なすべての単価に明示的に `0` を設定した | 無料として扱います。これによって当日の料金が不完全と判定されることはありません。 |
 
-除外理由：
+たとえば、ゲートウェイ経由のメッセージでキャッシュされた入力を使い、キャッシュ読み取り単価がない場合も、トークンは合計に含まれます。CLI は `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` とその理由を表示します。料金が確定した他のメッセージの金額は変わりません。
 
-- `no authoritative model-to-price mapping` — モデル ID が LiteLLM・OpenRouter・models.dev・カスタム価格のいずれにも存在しません。
-- `generic routing label has no authoritative model-to-price mapping` — その ID はルーターラベル（`auto`、`gemini-default` など）で、リクエストごとに実際のモデルが変わるため、そのままでは拒否されます。実際のレートが分かっている場合は、`custom-pricing.json` に明示的なエントリを追加することが公式にサポートされた方法です。
-- `pricing does not cover every populated token bucket` — 価格行は見つかったものの、実際に使用されたトークンのレート（多くの場合キャッシュ読みまたはキャッシュ書き）が欠けています。
-- `model price match does not establish the requested provider` — モデル ID のモデル部分のみ、またはプロバイダー接頭辞の推測で価格行が見つかっただけで、その料金が実際のプロバイダーの料金である確証がありません。
-- `model price match does not exactly name the requested model` — 曖昧一致で価格行が見つかりましたが、そのキーが実際に使用したモデルを正確に指している保証がありません。
-- `model price lookup is ambiguous across non-equivalent candidates` — 複数の候補行が一致しましたが、それぞれ異なる価格を示しています。
+`tokscale pricing explain --json --no-spinner` でログの元のモデル ID と課金チャネルを確認します。[custom-pricing.json](#カスタム価格オーバーライド) のグローバルな `models` では、モデル ID と完全に一致するキーを使います。特定のゲートウェイだけに適用するには、`provider_overrides` に項目を追加し、`provider_id` に課金チャネルの完全な名前、`model_id` に元のモデル ID、`pricing` に単価を指定します。
 
-除外された使用量を含めるには、`~/.config/tokscale/custom-pricing.json` に完全一致のエントリを追加し——明示的な `0` は本物の無料モデルの宣言です——その後 `tokscale submit --dry-run` を再実行して警告がなくなることを確認してください。`tokscale pricing <model-id>` でどのエントリが一致したかを確認できます。このファイルのキーはモデル ID のみです（警告に表示される `provider/model` のうち `model` の部分）。
+`tokscale pricing my-model --billing-provider gateway --source custom --no-spinner` で一致する設定を確認します。`tokscale submit --dry-run --no-spinner` で警告が消えたことを確認してから再送信し、当日の料金を更新します。
 
 ### Autosubmit
 

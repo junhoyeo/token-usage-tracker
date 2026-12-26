@@ -155,6 +155,7 @@ AI 지원 개발 시대에 **토큰은 새로운 에너지**입니다. 토큰은
   - [가격 조회](#가격-조회)
   - [사용자 정의 가격 오버라이드](#사용자-정의-가격-오버라이드)
   - [소셜 플랫폼 명령어](#소셜-플랫폼-명령어)
+    - [가격 정보가 부족할 때 사용량 제출](#가격-정보가-부족할-때-사용량-제출)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 명령어](#cursor-ide-명령어)
   - [Antigravity 명령어](#antigravity-명령어)
@@ -625,20 +626,20 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### 가격이 책정되지 않은 사용량은 제출에서 제외됩니다
+#### 가격 정보가 부족할 때 사용량 제출
 
-제출하기 전에 모든 메시지는 해당 메시지가 실제로 사용한 토큰 버킷(입력, 출력, 캐시 읽기, 캐시 쓰기)을 모두 커버하는 신뢰할 수 있는 가격으로 확인되어야 합니다. 가격을 확인할 수 없는 메시지는 건너뛰며 `Warning: excluded N unpriced provider/model message(s)` 경고로 보고됩니다. 알 수 없는 모델이 추측된 요금으로 제출되는 일은 없으며, 나머지 가격이 책정된 사용량은 정상적으로 제출됩니다.
+| 가격 정보 상태 | `tokscale submit` 동작 |
+| --- | --- |
+| 신뢰할 수 있는 가격표가 있지만 공급자가 비용을 보고하지 않았고 모델 가격이나 필요한 단가가 누락된 경우 | 모든 토큰을 집계하고 해당 메시지의 비용을 건당 `$0.00`로 임시 처리합니다. 해당 날짜에만 `costIsComplete: false`를 표시해 서버에 이미 기록된 일일 지출액이 더 높으면 그 금액을 유지합니다. |
+| 가격표를 전혀 사용할 수 없고 비용을 임시로 0으로 처리해야 하는 사용량이 있는 경우 | 전체 제출을 중단하고 `pricing data is unavailable for submission`을 표시합니다. |
+| 모든 기록에 공급자가 보고한 확정 비용이 있는 경우 | 가격표가 없어도 해당 비용으로 제출합니다. |
+| 필요한 모든 단가를 명시적으로 `0`으로 설정한 경우 | 무료로 처리합니다. 이 사용량 때문에 해당 날짜의 비용이 불완전한 것으로 표시되지는 않습니다. |
 
-제외 사유:
+예를 들어 게이트웨이를 통해 보낸 메시지가 캐시된 입력을 사용했는데 캐시 읽기 단가가 없어도 토큰은 합계에 포함됩니다. CLI는 `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` 경고와 함께 이유를 표시합니다. 가격이 확인된 다른 메시지의 비용은 그대로 유지됩니다.
 
-- `no authoritative model-to-price mapping` — 모델 ID가 LiteLLM, OpenRouter, models.dev, 사용자 지정 가격 어디에도 존재하지 않습니다.
-- `generic routing label has no authoritative model-to-price mapping` — 해당 ID는 라우팅 레이블(`auto`, `gemini-default` 등)로, 요청마다 실제 모델이 달라지므로 그대로는 거부됩니다. 실제 요금을 알고 있다면 `custom-pricing.json`에 명시적 항목을 추가하는 것이 공식적으로 지원되는 방법입니다.
-- `pricing does not cover every populated token bucket` — 가격 행을 찾았지만, 실제로 사용된 토큰(대개 캐시 읽기 또는 캐시 쓰기)에 대한 요금이 누락되었습니다.
-- `model price match does not establish the requested provider` — 모델 ID의 모델 부분만으로, 또는 공급자 접두사 추정으로 가격 행을 찾았을 뿐이어서 해당 요금이 실제 공급자의 요금이라고 확정할 수 없습니다.
-- `model price match does not exactly name the requested model` — 유사 일치로 가격 행을 찾았지만, 그 키가 실제로 사용한 모델을 정확히 가리킨다는 근거가 없습니다.
-- `model price lookup is ambiguous across non-equivalent candidates` — 여러 후보 행이 일치했지만 서로 다른 가격을 제시합니다.
+`tokscale pricing explain --json --no-spinner`로 로그에 기록된 원본 모델 ID와 결제 채널을 확인하세요. [custom-pricing.json](#사용자-정의-가격-오버라이드)의 전역 `models` 항목은 모델 ID와 정확히 일치하는 키를 사용합니다. 특정 게이트웨이에만 적용하려면 `provider_overrides`에 항목을 추가하고 `provider_id`에 전체 결제 채널 이름을, `model_id`에 원본 모델 ID를, `pricing`에 단가를 입력하세요.
 
-제외된 사용량을 포함하려면 `~/.config/tokscale/custom-pricing.json`에 정확히 일치하는 항목을 추가하세요(명시적인 `0`은 실제 무료 모델의 선언입니다). 그런 다음 `tokscale submit --dry-run`을 다시 실행하여 경고가 없어졌는지 확인하세요. `tokscale pricing <model-id>`로 어떤 항목이 일치했는지 확인할 수 있습니다. 이 파일의 키는 모델 ID 단독입니다 — 경고에 표시되는 `provider/model` 중 `model` 부분만 사용하세요.
+`tokscale pricing my-model --billing-provider gateway --source custom --no-spinner`로 일치하는 설정을 확인하세요. `tokscale submit --dry-run --no-spinner`로 경고가 사라졌는지 확인한 후 다시 제출해 일일 비용을 갱신하세요.
 
 ### Autosubmit
 
