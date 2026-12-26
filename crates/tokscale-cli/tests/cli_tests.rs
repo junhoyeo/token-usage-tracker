@@ -3459,6 +3459,8 @@ fn test_hourly_cursor_explicit_missing_cache_reports_setup_warning_json() {
 
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["entries"], serde_json::json!([]));
+    assert_eq!(json["totalCost"], 0.0);
     assert_cursor_setup_warning(&json);
 }
 
@@ -4988,6 +4990,98 @@ fn test_monthly_v2_outputs_reasoning_in_json_and_table() {
         // With no input/output/cache tokens, this finite Cost/1M value proves
         // the table's token total includes the 321 reasoning tokens.
         .stdout(predicate::str::contains("$100.00/M"));
+}
+
+fn offline_report(base: &Path, args: &[&str]) -> serde_json::Value {
+    let output = cmd_with_home(base)
+        .args(["--no-spinner", "--offline"])
+        .args(args)
+        .assert()
+        .success();
+    serde_json::from_slice(&output.get_output().stdout).unwrap()
+}
+
+fn assert_hourly_rate(base: &Path, client: &str, rate: &str) {
+    cmd_with_home(base)
+        .args([
+            "--no-spinner",
+            "--offline",
+            "hourly",
+            "--light",
+            "-c",
+            client,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(rate.to_owned()));
+}
+
+#[test]
+fn test_hourly_codex_splits_reasoning_without_changing_cost() {
+    let tmp = create_codex_fixture_dir();
+    let base = tmp.path();
+    pin_bucket_timezone(base, "UTC");
+    let pricing = r#"{"timestamp":1,"data":{"gpt-4o-mini":{"input_cost_per_token":0.00001,"output_cost_per_token":0.00001}}}"#;
+    write_canonical_pricing_cache_files(base, pricing, pricing, pricing);
+    fs::write(
+        base.join(".codex/sessions/session-1.jsonl"),
+        concat!(
+            r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":3000,"reasoning_output_tokens":1000}}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let hourly = offline_report(base, &["hourly", "--json", "-c", "codex"]);
+    assert_eq!(
+        hourly["entries"],
+        serde_json::json!([{
+            "hour": "2026-01-01 00:00", "clients": ["codex"], "models": ["gpt-4o-mini"],
+            "input": 10000, "output": 2000, "cacheRead": 0, "cacheWrite": 0,
+            "reasoning": 1000, "messageCount": 1, "turnCount": 0, "cost": 0.13
+        }])
+    );
+    assert_eq!(hourly["totalCost"], 0.13);
+    let graph = offline_report(base, &["graph", "-c", "codex"]);
+    assert_eq!(graph["summary"]["totalTokens"], 13000);
+    assert_hourly_rate(base, "codex", "$10.00/M");
+}
+
+#[test]
+fn test_hourly_reconciles_with_graph_by_pinned_day() {
+    let tmp = create_bucket_timezone_fixture_dir();
+    let base = tmp.path();
+    pin_bucket_timezone(base, "Pacific/Kiritimati");
+    add_reasoning_only_opencode_message(base);
+
+    let hourly = offline_report(base, &["hourly", "--json", "-c", "opencode"]);
+    let rows = hourly["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let mut days = std::collections::BTreeMap::new();
+    for row in rows {
+        let hour = row["hour"].as_str().unwrap();
+        let day = &hour[..10];
+        assert_eq!(row["reasoning"], if day == "2026-02-16" { 321 } else { 0 });
+        let tokens: i64 = ["input", "output", "cacheRead", "cacheWrite", "reasoning"]
+            .iter()
+            .map(|key| row[key].as_i64().unwrap())
+            .sum();
+        *days.entry(day).or_insert(0i64) += tokens;
+    }
+    assert_eq!(days.len(), 2);
+    let graph = offline_report(base, &["graph", "-c", "opencode"]);
+    for day in graph["contributions"].as_array().unwrap() {
+        if day["totals"]["messages"] != 0 {
+            assert_eq!(
+                days.remove(day["date"].as_str().unwrap()),
+                day["totals"]["tokens"].as_i64()
+            );
+        }
+    }
+    assert!(days.is_empty());
+    assert_hourly_rate(base, "opencode", "$100.00/M");
 }
 
 #[test]
