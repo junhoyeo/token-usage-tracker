@@ -836,10 +836,40 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     }
 }
 
+impl Cli {
+    fn validate_filter_placement(&self) -> Result<()> {
+        // Only the bare command reads the root filters. Subcommands parse their own.
+        if self.command.is_none() {
+            return Ok(());
+        }
+
+        let misplaced: Vec<_> = [
+            (!self.clients.clients.is_empty(), "-c/--client"),
+            (self.date.today, "--today"),
+            (self.date.yesterday, "--yesterday"),
+            (self.date.week, "--week"),
+            (self.date.month, "--month"),
+            (self.date.since.is_some(), "--since"),
+            (self.date.until.is_some(), "--until"),
+            (self.date.year.is_some(), "--year"),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+        .collect();
+        anyhow::ensure!(
+            misplaced.is_empty(),
+            "Move {} after the subcommand or remove unsupported filters. Filters before a subcommand would be ignored.",
+            misplaced.join(", ")
+        );
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     use std::io::IsTerminal;
 
     let cli = Cli::parse();
+    cli.validate_filter_placement()?;
     if cli.debug {
         tokscale_core::enable_codex_usage_debug();
     }
@@ -10195,6 +10225,97 @@ mod tests {
     fn test_client_flag_rejects_unknown_and_empty_values() {
         assert!(Cli::try_parse_from(["tokscale", "--client", "unknown"]).is_err());
         assert!(Cli::try_parse_from(["tokscale", "--client", ""]).is_err());
+    }
+
+    #[test]
+    fn global_flags_work_on_either_side_of_the_subcommand() {
+        for args in [
+            ["--no-spinner", "--offline", "--home", "fixture", "models"],
+            ["models", "--no-spinner", "--offline", "--home", "fixture"],
+        ] {
+            let cli = Cli::try_parse_from(["tokscale"].into_iter().chain(args)).unwrap();
+            cli.validate_filter_placement().unwrap();
+            assert!(cli.no_spinner && cli.offline);
+            assert_eq!(cli.home.as_deref(), Some("fixture"));
+        }
+    }
+
+    #[test]
+    fn headless_source_filters_are_not_root_filters() {
+        let args = [
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "--offline",
+            "--home",
+            "/source",
+        ];
+        let cli = Cli::try_parse_from(
+            ["tokscale", "--no-spinner", "headless", "codex", "--"]
+                .into_iter()
+                .chain(args),
+        )
+        .unwrap();
+        cli.validate_filter_placement().unwrap();
+        assert!(!cli.offline);
+        assert!(cli.home.is_none());
+        let Some(Commands::Headless {
+            args: forwarded, ..
+        }) = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(forwarded, args);
+    }
+
+    #[test]
+    fn submit_filter_placement() {
+        let before = Cli::try_parse_from([
+            "tokscale",
+            "--no-spinner",
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "submit",
+            "--dry-run",
+        ])
+        .unwrap();
+        let error = before.validate_filter_placement().unwrap_err().to_string();
+        assert!(error.contains("--client"));
+        assert!(error.contains("--since"));
+        assert!(error.contains("after the subcommand"));
+
+        let after = Cli::try_parse_from([
+            "tokscale",
+            "--no-spinner",
+            "submit",
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "--dry-run",
+        ])
+        .unwrap();
+        after.validate_filter_placement().unwrap();
+        let Some(Commands::Submit {
+            clients,
+            date,
+            dry_run,
+            ..
+        }) = after.command
+        else {
+            panic!()
+        };
+        assert!(dry_run);
+        assert_eq!(
+            effective_submit_clients(build_submit_client_filter(clients)),
+            ["codex"]
+        );
+        let (since, until) = build_date_filter_for_date(&date, chrono::NaiveDate::MIN);
+        assert_eq!(since.as_deref(), Some("2026-01-03"));
+        assert_eq!(until, None);
     }
 
     #[test]
