@@ -4909,6 +4909,64 @@ fn missing_codex_usage_task_report_warns_and_excludes_injected_context() {
 }
 
 #[test]
+fn test_models_counts_codex_reasoning_once_across_groupings() {
+    let tmp = create_empty_fixture_dir();
+    let sessions = tmp.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("session-1.jsonl"),
+        r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}
+{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":3000,"reasoning_output_tokens":1000,"total_tokens":13000}}}}
+"#,
+    )
+    .unwrap();
+    let config = sandbox_config_dir(tmp.path());
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("custom-pricing.json"),
+        r#"{"models":{"gpt-5.4":{"input_cost_per_million_tokens":10,"output_cost_per_million_tokens":10}}}"#,
+    )
+    .unwrap();
+
+    for group in [
+        "model",
+        "client,model",
+        "client,provider,model",
+        "workspace,model",
+        "session,model",
+        "client,session,model",
+        "machine,model",
+    ] {
+        let output = offline_cmd_with_home(tmp.path())
+            .args([
+                "--no-spinner",
+                "--offline",
+                "models",
+                "--light",
+                "-c",
+                "codex",
+                "--group-by",
+                group,
+            ])
+            .assert()
+            .success();
+        let table = String::from_utf8_lossy(&output.get_output().stdout);
+        assert!(
+            table.contains("1 messages, 13,000 tokens"),
+            "{group}: {table}"
+        );
+        assert_eq!(table.matches("$0.13").count(), 3, "{group}: {table}");
+        // Compact layouts omit some columns. Check both row and total when shown.
+        if table.contains("Cache Read") || group.contains("session") {
+            assert_eq!(table.matches("13,000").count(), 3, "{group}: {table}");
+        }
+        if table.contains("Cost/1M") {
+            assert_eq!(table.matches("$10.00/M").count(), 2, "{group}: {table}");
+        }
+    }
+}
+
+#[test]
 fn test_hide_zero_keeps_message_counts_in_report_tables() {
     let tmp = create_empty_fixture_dir();
     add_zero_usage_opencode_message(tmp.path());
@@ -4949,6 +5007,10 @@ fn test_hide_zero_keeps_message_counts_in_report_tables() {
         };
         assert_eq!(row(label), Some("1"), "{command}: {table}");
         assert_eq!(row("Total"), Some("2"), "{command}: {table}");
+        assert_eq!(table.matches("$100.00/M").count(), 2, "{command}: {table}");
+        if command == "models" {
+            assert!(table.contains("2 messages, 321 tokens"), "{table}");
+        }
     }
 }
 
