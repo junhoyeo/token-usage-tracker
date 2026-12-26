@@ -19,7 +19,7 @@ describe("getModelSummary", () => {
 
     expect(await getModelSummary("claude-opus-5", "7d")).toBe(row);
     expect(await getModelSummary("no-such-model", "7d")).toBeNull();
-    expect(getPeriodRollup.mock.calls).toEqual([["7d"], ["7d"]]);
+    expect(getPeriodRollup.mock.calls).toEqual([["7d", "claude-opus-5"], ["7d", "no-such-model"]]);
     expect(getModelDetailCached).not.toHaveBeenCalled();
   });
 

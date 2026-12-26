@@ -4,6 +4,7 @@ import { Navigation } from "@/components/layout/Navigation";
 import { PublicFooter } from "@/components/layout/PublicFooter";
 import { getModelDetail, getModelSummary, type ExplorePeriod, type ModelDetail, type ModelRef, type ModelUsageRow } from "@/lib/explore";
 import { modelKey } from "@/lib/explore/modelKey";
+import { ExploreRefreshUnavailable } from "@/lib/explore/snapshot";
 import { modelRef } from "@/lib/explore/modelMeta";
 import { benchmarkData } from "@/lib/benchmarks";
 import { buildModelResearch, hasModelResearch, researchLabel, researchParts } from "@/lib/benchmarks/modelPage";
@@ -69,6 +70,13 @@ function researchOnlyKey(key: string): string | null {
   return hasModelResearch(benchmarkData, canonical) ? canonical : null;
 }
 
+// Null is a confirmed absence; undefined means we could not check. Do not
+// turn a temporary failure into a 404, a no-usage claim or an all-time scan.
+function unavailableOnRefreshError(error: unknown): undefined {
+  if (!(error instanceof ExploreRefreshUnavailable)) throw error;
+  return undefined;
+}
+
 /** Token mixes for the price estimate. A failure shows the estimate as unavailable instead of failing the page. */
 async function loadMixes(period: ExplorePeriod) {
   try {
@@ -99,7 +107,8 @@ async function loadSummary(key: string): Promise<ModelUsageRow | null> {
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { key: rawKey } = await params;
   const key = decodeKey(rawKey);
-  const summary = key ? await loadSummary(key) : null;
+  const summary = key ? await loadSummary(key).catch(unavailableOnRefreshError) : null;
+  if (summary === undefined) return { title: "Model | Tokscale", robots: { index: false, follow: true } };
   if (key && !summary) {
     const researchKey = researchOnlyKey(key);
     if (researchKey) {
@@ -149,28 +158,32 @@ export default async function ModelPage({ params, searchParams }: PageProps) {
   const requested = resolveExplorePeriod(query.period);
   // Mixes for the requested period load alongside the detail; most pages show that period.
   const requestedMixes = loadMixes(requested);
-  const loaded = await loadDetail(key, requested);
+  const loaded = await loadDetail(key, requested).catch(unavailableOnRefreshError);
 
   if (!loaded) {
+    const unavailable = loaded === undefined;
     const researchKey = researchOnlyKey(key);
-    if (!researchKey) notFound();
-    const model = researchModelRef(researchKey);
-    const research = buildModelResearch(benchmarkData, researchKey, { usage: null, mixes: await requestedMixes });
+    if (!researchKey && !unavailable) notFound();
+    const model = researchModelRef(researchKey ?? modelKey(key));
+    const research = researchKey ? buildModelResearch(benchmarkData, researchKey, {
+      usage: null, mixes: unavailable ? null : await requestedMixes,
+    }) : null;
     const crumbs = [
       { name: "Tokscale", url: homeUrl() },
       { name: "Models", url: modelsIndexUrl() },
-      { name: model.name, url: modelUrl(researchKey) },
+      { name: model.name, url: modelUrl(model.key) },
     ];
     return (
       <div className="service-page-shell">
         <Navigation />
         <main className="service-main" id="main-content">
-          <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeJsonLd(breadcrumbJsonLd(crumbs)) }} />
+          {researchKey && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeJsonLd(breadcrumbJsonLd(crumbs)) }} />}
           <ModelNoUsageView
             model={model}
             research={research}
             period={requested}
-            shows={researchLabel(researchParts(benchmarkData, researchKey)).phrase}
+            unavailable={unavailable}
+            shows={researchKey ? researchLabel(researchParts(benchmarkData, researchKey)).phrase : null}
           />
         </main>
         <PublicFooter />
