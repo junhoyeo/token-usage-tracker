@@ -70,9 +70,38 @@ tokscale models --client 9router
 tokscale pricing "deepseek-ai/deepseek-v4-flash"
 ```
 
-Bridge messages are stamped with client `9router`. `--client 9router`
-shows only bridge data; `--client gjc` is a superset that shows native
-gjc sessions *plus* bridge data (9Router data is gjc-format).
+The bridge sets `message.source` to `"9router"`. Use `--client 9router` for
+bridge records alone. `--client gjc` also includes native GJC sessions.
+
+## Avoid double counting Pi requests routed through 9Router
+
+If Pi logs a request and the bridge exports that same request, Tokscale can
+count its tokens and cost twice ([#901](https://github.com/junhoyeo/tokscale/issues/901)).
+Pi and the bridge do not reliably share a request ID, so Tokscale cannot
+automatically match the two records.
+
+Choose **one source** that covers the period and traffic you want to reconcile.
+If you compare the reports, use the same date range and avoid adding
+overlapping totals.
+
+```bash
+# Pi sessions, including requests routed through 9Router
+tokscale --no-spinner --offline graph --client pi
+
+# Gateway traffic from all clients captured by the bridge
+tokscale --no-spinner --offline graph --client 9router
+```
+
+Suppose both sources record a single Pi request with 100 input tokens and
+5 output tokens. Each report shows 105 in `summary.totalTokens`. The combined
+report counts the request twice and shows 210.
+
+```bash
+tokscale --no-spinner --offline graph --client pi,9router
+```
+
+For two independent requests, one recorded in each source, 210 is correct
+even if the model, timestamp, and token counts match.
 
 ## How It Works
 
