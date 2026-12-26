@@ -155,6 +155,7 @@
   - [日期筛选](#日期筛选)
   - [价格查询](#价格查询)
   - [社交平台命令](#社交平台命令)
+    - [缺少价格时如何提交用量](#缺少价格时如何提交用量)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 命令](#cursor-ide-命令)
   - [Antigravity 命令](#antigravity-命令)
@@ -625,20 +626,20 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### 未定价的用量不会提交
+#### 缺少价格时如何提交用量
 
-提交前，每条消息都必须解析到一个能覆盖其所有已填充 token 桶（输入、输出、缓存读、缓存写）的权威价格。无法定价的消息会被跳过，并显示为 `Warning: excluded N unpriced provider/model message(s)` 警告——未知模型绝不会以编造或猜测的价格提交，其余已定价用量仍会正常提交。
+| 定价情况 | `tokscale submit` 的处理方式 |
+| --- | --- |
+| 有可信价格库，但供应商未报告费用，且模型价格或某项所需费率缺失 | 保留全部 token，受影响的每条消息费用暂记为 `$0.00`。仅受影响的日期标记为 `costIsComplete: false`，服务器会保留当天已记录的更高花费。 |
+| 价格库完全不可用，且有用量需要暂记零费用 | 阻止整次提交并报告 `pricing data is unavailable for submission`。 |
+| 每条记录都有供应商提供的权威费用 | 即使没有价格库，也按供应商报告的费用提交。 |
+| 你将所有用到的费率显式设为 `0` | 按已知免费处理，不会因此将当日费用标为不完整。 |
 
-排除原因：
+例如，某条网关消息使用了缓存输入，但缺少缓存读取费率。该消息的 token 仍计入总量，CLI 会提示 `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` 并说明原因。其他已定价消息的费用保持不变。
 
-- `no authoritative model-to-price mapping` — 该模型 ID 在 LiteLLM、OpenRouter、models.dev 以及你的自定义定价中都不存在。
-- `generic routing label has no authoritative model-to-price mapping` — 该 ID 是路由标签（如 `auto`、`gemini-default` 等），其实际底层模型随每次请求变化，因此直接拒绝计价。若你清楚该标签实际对应的费率，可在 `custom-pricing.json` 中为它显式声明一条条目。
-- `pricing does not cover every populated token bucket` — 找到了价格行，但缺少本次用量实际填充的某项费率（最常见的是缓存读或缓存创建）。
-- `model price match does not establish the requested provider` — 仅通过模型 ID 的模型部分或供应商前缀猜测匹配到价格行，无法确定该费率就是你的供应商实际计费的费率。
-- `model price match does not exactly name the requested model` — 通过模糊匹配找到了价格行，但无法证明该键精确对应你实际使用的模型。
-- `model price lookup is ambiguous across non-equivalent candidates` — 匹配到多个候选行，但它们给出的价格并不一致。
+运行 `tokscale pricing explain --json --no-spinner` 查看日志中的原始模型 ID 和计费渠道。在 [custom-pricing.json](#自定义价格覆盖) 中，全局 `models` 条目以精确的模型 ID 为键。若仅针对某个网关，请在 `provider_overrides` 中添加条目，将完整的计费渠道填入 `provider_id`，原始模型 ID 填入 `model_id`，费率填入 `pricing`。
 
-要纳入被排除的用量，请在 `~/.config/tokscale/custom-pricing.json` 中添加精确匹配条目——显式的 `0` 即声明真正免费的模型——然后重新运行 `tokscale submit --dry-run`，直到不再出现警告。可用 `tokscale pricing <model-id>` 确认最终命中的是哪条条目。该文件以模型 ID 单独作为键——即警告中 `provider/model` 的 `model` 部分。
+用 `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner` 核对匹配结果。运行 `tokscale submit --dry-run --no-spinner` 确认警告消失后，重新提交以更新当日费用。
 
 ### Autosubmit
 

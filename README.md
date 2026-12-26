@@ -157,6 +157,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Date Filtering](#date-filtering)
   - [Pricing Lookup](#pricing-lookup)
   - [Social](#social)
+    - [Submitting usage with missing prices](#submitting-usage-with-missing-prices)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE Commands](#cursor-ide-commands)
   - [Antigravity Commands](#antigravity-commands)
@@ -634,20 +635,20 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### Unpriced usage is excluded from submission
+#### Submitting usage with missing prices
 
-Before anything is submitted, every message must resolve to an authoritative price that covers every token bucket the message populated (input, output, cache read, cache write). Messages that cannot be priced are skipped and reported as `Warning: excluded N unpriced provider/model message(s)` — unknown models never submit invented or guessed spend, and all remaining priced usage still submits normally.
+| Pricing situation | What `tokscale submit` does |
+| --- | --- |
+| A trusted catalog is available, but a message has no provider-reported cost and is missing a model price or required rate | Keeps all tokens and counts each affected message at `$0.00`. Only affected days get `costIsComplete: false`, so the server preserves any higher spend already recorded for those days. |
+| No catalog is available and some usage would need that fallback | Blocks the entire submission with `pricing data is unavailable for submission`. |
+| Every record has an authoritative provider-reported cost | Submits those costs even without a catalog. |
+| You explicitly set every required rate to `0` | Counts the usage as free. It does not make the day's cost incomplete. |
 
-The exclusion reasons:
+For example, if a gateway message uses cached input and the cache-read rate is missing, its tokens still count. The CLI warns `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` and gives the reason. Other priced messages keep their costs.
 
-- `no authoritative model-to-price mapping` — the model ID is absent from LiteLLM, OpenRouter, models.dev, and your custom overrides.
-- `generic routing label has no authoritative model-to-price mapping` — the ID is a router label (`auto`, `gemini-default`, …) whose underlying model varies per request, so it is refused outright. An explicit entry for the label in `custom-pricing.json` is the supported way to assert a rate you know applies.
-- `pricing does not cover every populated token bucket` — a price row was found, but it is missing a rate (most often cache read or cache creation) that this usage actually populates.
-- `model price match does not establish the requested provider` — a price row was found only by matching the model part of the ID, or by trying a provider prefix, which does not prove your provider bills at that row's rate.
-- `model price match does not exactly name the requested model` — a fuzzy or provider-scoped match was found, but nothing proves the priced key names the model you actually used.
-- `model price lookup is ambiguous across non-equivalent candidates` — several candidate rows matched and they quote different prices.
+Run `tokscale pricing explain --json --no-spinner` to find the raw model ID and billing channel in your logs. In [custom-pricing.json](#custom-pricing-overrides), key global `models` entries by exact model ID. For a single gateway, add a `provider_overrides` entry with the exact channel as `provider_id`, the raw `model_id`, and rates under `pricing`.
 
-To include previously excluded usage, add an exact-match entry to `custom-pricing.json` (see [Custom Pricing Overrides](#custom-pricing-overrides)) — an explicit `0` declares a genuinely free model — then re-run `tokscale submit --dry-run` until no warnings remain. `tokscale pricing <model-id>` shows which entry matched. The file is keyed by the model ID alone — the `model` half of the `provider/model` pair shown in the warning.
+Check the match with `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner`. Run `tokscale submit --dry-run --no-spinner` to confirm the warning is gone, then resubmit to update the daily cost.
 
 ### Autosubmit
 
