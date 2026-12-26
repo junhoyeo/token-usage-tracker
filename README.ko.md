@@ -1636,7 +1636,7 @@ Tokscale은 다음 위치에 설정을 저장합니다:
 | 플랫폼 | 기본값 | 설정 파일 | 비활성화 설정 | 출처 |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30일** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [문서](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | 비활성화됨 | `$GEMINI_CLI_HOME/settings.json` (폴백: `~/.gemini/settings.json`) | `"general.sessionRetention.enabled": false` | [문서](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | 자동 정리 활성화 (30일 보관) | `~/.gemini/settings.json` 또는 `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [문서](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | 비활성화됨 | N/A | 정리 기능 없음 | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | 비활성화됨 | N/A | 정리 기능 없음 | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1655,9 +1655,10 @@ Tokscale은 다음 위치에 설정을 저장합니다:
 
 ### Gemini CLI
 
-**기본값**: 정리 비활성화됨 (세션이 영구 보존)
+별도로 설정하지 않으면 Gemini CLI v0.74.1은 [기본적으로 30일이 지난 세션을 자동으로 삭제합니다](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419). `general.sessionRetention` 설정을 삭제하면 [기본 자동 정리 설정이 다시 적용될 수 있습니다](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298).
 
-정리를 활성화했다가 비활성화하려면 `$GEMINI_CLI_HOME/settings.json` (폴백: `~/.gemini/settings.json`)에서 제거하거나 `enabled: false`로 설정:
+Tokscale에서 사용할 로컬 기록을 보존하려면 위 표의 설정 파일에서 다른 설정은 그대로 두고 `general.sessionRetention.enabled`를 명시적으로 `false`로 설정하세요.
+
 ```json
 {
   "general": {
@@ -1668,17 +1669,7 @@ Tokscale은 다음 위치에 설정을 저장합니다:
 }
 ```
 
-또는 매우 긴 보존 기간 설정:
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+세션 기록을 많이 보관할수록 로컬 디스크 사용량이 늘어납니다.
 
 ### Codex CLI
 
