@@ -740,7 +740,7 @@ async function fetchDevices(username: string): Promise<SettingsDevice[]> {
 // ============================================================================
 
 export default function SettingsClient() {
-  const router = useRouter();
+  const { push } = useRouter();
   const { timezone, setTimezone, mounted } = useSettings();
   // Use the server-safe UTC label for the first render. The browser's zone can
   // differ from the server's, so reading it before hydration would make the
@@ -777,7 +777,7 @@ export default function SettingsClient() {
         if (cancelled) return;
 
         if (!sessionData.user) {
-          router.push("/api/auth/github?returnTo=/settings");
+          push("/api/auth/github?returnTo=/settings");
           return;
         }
 
@@ -797,7 +797,7 @@ export default function SettingsClient() {
         }
       } catch {
         if (!cancelled) {
-          router.push("/leaderboard");
+          push("/leaderboard");
         }
       }
     }
@@ -806,7 +806,7 @@ export default function SettingsClient() {
     return () => {
       cancelled = true;
     };
-  }, [router]);
+  }, [push]);
 
   const handleRevokeToken = async (tokenId: string) => {
     if (!confirm("Are you sure you want to revoke this token?")) return;
@@ -954,7 +954,7 @@ export default function SettingsClient() {
         typeof data.fallbackAuthUrl === "string" &&
         data.fallbackAuthUrl.startsWith("/")
       ) {
-        router.push(data.fallbackAuthUrl);
+        push(data.fallbackAuthUrl);
         return;
       }
 
