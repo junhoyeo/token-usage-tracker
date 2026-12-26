@@ -8,6 +8,7 @@ mod copilot;
 mod cursor;
 mod devin;
 mod factory;
+mod flatkey;
 mod grok;
 pub mod helpers;
 mod kimi;
@@ -557,6 +558,12 @@ fn usage_providers(codex_fetch: Fetch) -> Vec<UsageProvider> {
             "LiteLLM",
             litellm::has_credentials,
             Fetch::Report(litellm::fetch_report),
+        ),
+        (
+            "flatkey",
+            "Flatkey",
+            flatkey::has_credentials,
+            Fetch::Single(flatkey::fetch),
         ),
     ]
 }
