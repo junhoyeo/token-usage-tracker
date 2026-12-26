@@ -243,7 +243,17 @@ export function planAntigravityTransition(args: {
     ANTIGRAVITY_FAMILY.flatMap((client) => Object.values(layouts[client]))
   );
   if (!covers(previous.total, incoming.total)) {
-    return freeze("the full snapshot does not cover this device's credited Antigravity family usage");
+    // A date or model move can look like a split change at an overlapping
+    // key. Only retry with aligned CLI splits if ordinary coverage failed.
+    const aligned = transitioned && antigravityPriorCoverage(
+      args.existingDays,
+      args.parserStates,
+      undefined,
+      layouts["antigravity-cli"],
+    );
+    if (!aligned || !covers(aligned.total, incoming.total)) {
+      return freeze("the full snapshot does not cover this device's credited Antigravity family usage");
+    }
   }
 
   const pricingIncomplete = args.contributions.some(
