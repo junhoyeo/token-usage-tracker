@@ -451,8 +451,6 @@ const Hero = styled.section`
   position: relative;
   z-index: 1;
   padding: 128px 0 56px;
-  /* The same faint blue glow as the home hero. */
-  background: var(--v2-glow);
 
   @media (max-width: 720px) {
     padding: 112px 0 40px;

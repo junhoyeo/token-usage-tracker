@@ -18,7 +18,7 @@ const Container = styled.div`
   justify-content: center;
   padding-left: 16px;
   padding-right: 16px;
-  background: var(--v2-glow) center top / 100% 720px no-repeat var(--service-canvas);
+  background: var(--service-canvas);
   color: var(--service-text);
 `;
 
@@ -27,7 +27,7 @@ const LoadingContainer = styled.div`
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--v2-glow) center top / 100% 720px no-repeat var(--service-canvas);
+  background: var(--service-canvas);
   color: var(--service-text);
 `;
 
