@@ -3926,6 +3926,7 @@ fn run_hourly_report(
             output: i64,
             cache_read: i64,
             cache_write: i64,
+            reasoning: i64,
             message_count: i32,
             turn_count: i32,
             cost: f64,
@@ -3953,6 +3954,7 @@ fn run_hourly_report(
                     output: e.output,
                     cache_read: e.cache_read,
                     cache_write: e.cache_write,
+                    reasoning: e.reasoning,
                     message_count: e.message_count,
                     turn_count: e.turn_count,
                     cost: e.cost,
@@ -3983,6 +3985,17 @@ fn run_hourly_report(
         table.set_content_arrangement(arrangement);
         table.enforce_styling();
 
+        let cost_per_million = |entry: &tokscale_core::HourlyUsage| {
+            let total = saturating_token_total(
+                entry.input,
+                entry.output,
+                entry.cache_read,
+                entry.cache_write,
+            )
+            .saturating_add(entry.reasoning);
+            format_cost_per_million(entry.cost, total)
+        };
+
         if compact {
             table.set_header(vec![
                 Cell::new("Hour").fg(Color::Cyan),
@@ -4007,12 +4020,6 @@ fn run_hourly_report(
                 } else {
                     "—".to_string()
                 };
-                let total_tokens = saturating_token_total(
-                    entry.input,
-                    entry.output,
-                    entry.cache_read,
-                    entry.cache_write,
-                );
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
                     Cell::new(&clients_col),
@@ -4025,8 +4032,7 @@ fn run_hourly_report(
                     Cell::new(format_currency(entry.cost))
                         .fg(Color::Green)
                         .set_alignment(CellAlignment::Right),
-                    Cell::new(format_cost_per_million(entry.cost, total_tokens))
-                        .set_alignment(CellAlignment::Right),
+                    Cell::new(cost_per_million(entry)).set_alignment(CellAlignment::Right),
                 ]);
             }
         } else {
@@ -4040,6 +4046,7 @@ fn run_hourly_report(
                 Cell::new("Output").fg(Color::Cyan),
                 Cell::new("Cache R").fg(Color::Cyan),
                 Cell::new("Cache W").fg(Color::Cyan),
+                Cell::new("Reasoning").fg(Color::Cyan),
                 Cell::new("Cache×").fg(Color::Cyan),
                 Cell::new("Cost").fg(Color::Cyan),
                 Cell::new("Cost/1M").fg(Color::Cyan),
@@ -4085,13 +4092,6 @@ fn run_hourly_report(
                     "—".to_string()
                 };
 
-                let total_tokens = saturating_token_total(
-                    entry.input,
-                    entry.output,
-                    entry.cache_read,
-                    entry.cache_write,
-                );
-
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
                     Cell::new(&clients_col),
@@ -4106,14 +4106,15 @@ fn run_hourly_report(
                         .set_alignment(CellAlignment::Right),
                     Cell::new(format_tokens_with_commas(entry.cache_write))
                         .set_alignment(CellAlignment::Right),
+                    Cell::new(format_tokens_with_commas(entry.reasoning))
+                        .set_alignment(CellAlignment::Right),
                     Cell::new(&cache_hit)
                         .fg(Color::Cyan)
                         .set_alignment(CellAlignment::Right),
                     Cell::new(format_currency(entry.cost))
                         .fg(Color::Green)
                         .set_alignment(CellAlignment::Right),
-                    Cell::new(format_cost_per_million(entry.cost, total_tokens))
-                        .set_alignment(CellAlignment::Right),
+                    Cell::new(cost_per_million(entry)).set_alignment(CellAlignment::Right),
                 ]);
             }
         }
