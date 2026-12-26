@@ -158,6 +158,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Pricing Lookup](#pricing-lookup)
   - [Social](#social)
   - [Autosubmit](#autosubmit)
+  - [Serve](#serve)
   - [Cursor IDE Commands](#cursor-ide-commands)
   - [Antigravity Commands](#antigravity-commands)
   - [Trae Commands](#trae-commands)
@@ -682,6 +683,22 @@ For Amp, `submit` and autosubmit allow up to 60 seconds for a refresh. Interacti
 
 On macOS, enable autosubmit from a shell that can run `amp`. The LaunchAgent includes that executable’s directory, the standard Homebrew directories, and `~/.local/bin` in its search path. If you move Amp or change Node versions, rerun `tokscale autosubmit enable` with your existing options.
 
+### Serve
+
+Share your usage with a phone or another device you pair, directly from your computer. Nothing is uploaded, and no Tokscale account is needed.
+
+```bash
+# Pair a phone over Tailscale or your home network
+tokscale serve --qr
+
+# Keep sharing in the background, also after a restart
+tokscale serve enable --qr
+tokscale serve status
+tokscale serve disable
+```
+
+The server is read-only, needs its own access token, and accepts only loopback, private network, and Tailscale addresses. See [Serve](docs/serve.md) for options, background sharing, HTTPS, and the routes a client can use.
+
 ### Cursor IDE Commands
 
 Cursor IDE support uses Cursor's account usage and billing APIs. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
@@ -1144,6 +1161,7 @@ The regenerable CLI/TUI/pricing/Wrapped caches now live under `~/.config/tokscal
 
 - `tui-data-cache.json` — TUI startup cache
 - `source-message-cache-v2/` + `source-message-cache.lock` — sharded source-message cache + lock file
+- `serve/` — the same two for `tokscale serve`, which keeps its own copy
 - `pricing-litellm.json` / `pricing-openrouter.json` — pricing caches
 - `opencode-migration.json` — OpenCode migration record
 - `fonts/` and `images/` — Wrapped asset caches

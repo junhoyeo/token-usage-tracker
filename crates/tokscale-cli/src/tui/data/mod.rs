@@ -767,7 +767,12 @@ impl DataLoader {
         let messages = if Handle::try_current().is_ok() {
             std::thread::scope(|s| {
                 s.spawn(|| {
-                    let rt = Runtime::new().map_err(|e| e.to_string())?;
+                    // `tokscale serve` loads this way for as long as it runs. See
+                    // `serve_runtime` for why it must not start worker threads.
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
                     rt.block_on(parse_local_unified_messages_with_factory_session(
                         opts,
                         verified_factory_session,

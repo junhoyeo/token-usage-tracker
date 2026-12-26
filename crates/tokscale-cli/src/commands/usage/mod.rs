@@ -631,6 +631,49 @@ pub fn fetch_all_report_with_intent(intent: UsageFetchIntent) -> UsageFetchRepor
     fetch_all_report_with_codex(codex_fetch)
 }
 
+/// Limits for a report that covers only `clients`. A provider that belongs to none of
+/// them is not probed or asked. `None` covers every provider.
+pub fn fetch_report_for_clients(clients: Option<&[String]>) -> UsageFetchReport {
+    fetch_all_report_from_providers(
+        providers_for_clients(usage_providers(Fetch::Multi(codex::fetch_all)), clients),
+        &disabled_provider_ids(),
+        codex::fetch_all_report,
+    )
+}
+
+fn providers_for_clients(
+    mut providers: Vec<UsageProvider>,
+    clients: Option<&[String]>,
+) -> Vec<UsageProvider> {
+    if let Some(clients) = clients {
+        providers.retain(|(id, ..)| {
+            clients
+                .iter()
+                .any(|client| provider_id_for_client(client) == Some(*id))
+        });
+    }
+    providers
+}
+
+/// The provider whose limits can only be about `client`. Providers that several clients
+/// can use, such as Z.ai and OpenRouter, belong to none.
+fn provider_id_for_client(client: &str) -> Option<&'static str> {
+    Some(match client {
+        "claude" => "claude",
+        "codex" => "codex",
+        "amp" => "amp",
+        "antigravity" | "antigravity-cli" | "antigravity-extension" => "antigravity",
+        "copilot" => "copilot",
+        "cursor" => "cursor",
+        "devin-cli" | "devin-desktop" | "devin-cloud" => "devin",
+        "droid" | "factory-cloud" => "factory",
+        "grok" => "grok",
+        "kimi" => "kimi",
+        "warp" => "warp",
+        _ => return None,
+    })
+}
+
 fn fetch_all_report_with_codex(codex_fetch: fn() -> UsageFetchReport) -> UsageFetchReport {
     let disabled = disabled_provider_ids();
     fetch_all_report_from_providers(
@@ -1065,6 +1108,62 @@ mod tests {
         assert!(report.outputs.is_empty());
         assert!(report.diagnostics.is_empty());
         assert_eq!(*counters().lock().unwrap(), (0, 0));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_provider_of_an_unselected_client_is_neither_called_nor_returned() {
+        fn codex_fetch() -> UsageFetchReport {
+            UsageFetchReport::from_outputs(vec![sample_output("Codex")])
+        }
+        let fetch = |clients: Option<&[&str]>| {
+            *counters().lock().unwrap() = (0, 0);
+            let clients: Option<Vec<String>> =
+                clients.map(|clients| clients.iter().map(|id| id.to_string()).collect());
+            // Both are signed in.
+            let providers: Vec<UsageProvider> = vec![
+                ("codex", "Codex", || true, Fetch::Multi(|| Ok(Vec::new()))),
+                (
+                    "copilot",
+                    "Copilot",
+                    counted_has_credentials,
+                    Fetch::Single(counted_fetch),
+                ),
+            ];
+            let report = fetch_all_report_from_providers(
+                providers_for_clients(providers, clients.as_deref()),
+                &std::collections::HashSet::new(),
+                codex_fetch,
+            );
+            assert!(report.diagnostics.is_empty());
+            let names: Vec<String> = report.outputs.into_iter().map(|o| o.provider).collect();
+            (names, *counters().lock().unwrap())
+        };
+
+        assert_eq!(fetch(Some(&["codex"])), (vec!["Codex".to_string()], (0, 0)));
+        assert_eq!(
+            fetch(Some(&["copilot"])),
+            (vec!["Copilot".to_string()], (1, 1))
+        );
+        // Nothing says whose limits an OpenCode user would see.
+        assert_eq!(fetch(Some(&["opencode"])), (Vec::new(), (0, 0)));
+        assert_eq!(fetch(None).0, ["Codex", "Copilot"]);
+    }
+
+    #[test]
+    fn clients_name_only_known_providers() {
+        use clap::ValueEnum;
+
+        let known: Vec<_> = usage_providers(Fetch::Multi(codex::fetch_all))
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        let matched: std::collections::BTreeSet<_> = crate::ClientFilter::value_variants()
+            .iter()
+            .filter_map(|client| provider_id_for_client(client.as_filter_str()))
+            .collect();
+        assert_eq!(matched.len(), 11);
+        assert!(matched.iter().all(|id| known.contains(id)), "{matched:?}");
     }
 
     #[test]

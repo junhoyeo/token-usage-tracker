@@ -4,5 +4,7 @@ pub mod codex_activity;
 pub mod config;
 pub mod import;
 pub mod report;
+pub mod serve;
+pub mod serve_background;
 pub mod usage;
 pub mod wrapped;

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-const CACHE_TTL_SECS: u64 = 3600;
+pub(super) const CACHE_TTL_SECS: u64 = 3600;
 
 pub fn get_cache_dir() -> PathBuf {
     crate::paths::get_cache_dir()

@@ -244,6 +244,77 @@ impl ScanResult {
         result
     }
 
+    /// Every path this scan found, for noticing that a source changed without
+    /// parsing it. All fields are named so a new one has to be considered here.
+    pub fn source_paths(self) -> Vec<PathBuf> {
+        let Self {
+            files,
+            opencode_dbs,
+            copilot_desktop_db,
+            copilot_session_store_db,
+            copilot_session_state_files,
+            synthetic_db,
+            kilo_db,
+            hermes_db,
+            goose_db,
+            zed_db,
+            kiro_db,
+            crush_dbs,
+            zcode_db,
+            cherrystudio_db,
+            openclaw_dbs,
+            micode_dbs,
+            opencode_json_dir,
+            devin_dbs,
+            devin_session_logs,
+            devin_session_metas,
+            devin_session_unreadable: _,
+            copilot_vscode_sessions,
+            bb_dbs,
+            qoder_migration_dbs,
+            antigravity_cli_transcripts,
+            antigravity_extension_transcripts,
+        } = self;
+        let mut paths: Vec<PathBuf> = files.into_iter().flatten().collect();
+        for group in [
+            opencode_dbs,
+            copilot_session_state_files,
+            openclaw_dbs,
+            micode_dbs,
+            devin_dbs,
+            devin_session_logs,
+            devin_session_metas,
+            copilot_vscode_sessions,
+            bb_dbs,
+            qoder_migration_dbs,
+            antigravity_cli_transcripts,
+            antigravity_extension_transcripts,
+        ] {
+            paths.extend(group);
+        }
+        paths.extend(crush_dbs.into_iter().map(|source| source.db_path));
+        paths.extend(
+            [
+                copilot_desktop_db,
+                copilot_session_store_db,
+                synthetic_db,
+                kilo_db,
+                hermes_db,
+                goose_db,
+                zed_db,
+                kiro_db,
+                zcode_db,
+                cherrystudio_db,
+                opencode_json_dir,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     /// Return every Hermes SQLite database that should be parsed.
     ///
     /// Hermes has a default `state.db` path plus optional profile databases

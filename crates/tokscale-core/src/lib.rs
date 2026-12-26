@@ -30,7 +30,7 @@ pub use aggregator::*;
 pub use bucket_tz::BucketTimezone;
 pub use clients::{ClientCounts, ClientDef, ClientId, PathRoot};
 pub use legacy_graph::*;
-pub use message_cache::parser_generation;
+pub use message_cache::{parser_generation, use_own_source_cache};
 pub use model_alias::ModelAliasMap;
 pub use parser::*;
 pub use scanner::*;

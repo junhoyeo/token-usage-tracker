@@ -278,6 +278,14 @@ enum Commands {
         #[arg(long, help = "Disable spinner")]
         no_spinner: bool,
     },
+    #[command(about = "Share the graph report with a paired device on a private network")]
+    #[command(args_conflicts_with_subcommands = true)]
+    Serve {
+        #[command(subcommand)]
+        command: Option<commands::serve_background::ServeCommand>,
+        #[command(flatten)]
+        args: commands::serve::ServeArgs,
+    },
     #[command(
         about = "Import historical usage from an aggregate export (clawdboard, ccusage) into tokscale JSON"
     )]
@@ -825,6 +833,7 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     match command {
         None | Some(Commands::Models { .. } | Commands::Monthly { .. }
             | Commands::Hourly { .. } | Commands::Clients { .. } | Commands::Graph { .. }
+            | Commands::Serve { command: None, .. }
             | Commands::Tui { .. } | Commands::TimeMetrics { .. } | Commands::Sessions { .. }
             | Commands::WarmTuiCache
             | Commands::Wrapped { .. } | Commands::Config { .. }) => Ok(()),
@@ -1095,6 +1104,7 @@ fn main() -> Result<()> {
                 no_spinner,
             )
         }
+        Some(Commands::Serve { command, args }) => run_serve_command(command, args, cli.home),
         Some(Commands::Import {
             file,
             format,
@@ -6823,6 +6833,450 @@ fn run_graph_command(
     Ok(())
 }
 
+fn run_serve_command(
+    command: Option<commands::serve_background::ServeCommand>,
+    mut args: commands::serve::ServeArgs,
+    home_dir: Option<String>,
+) -> Result<()> {
+    use commands::serve_background::{self, ServeCommand};
+
+    let Some(command) = command else {
+        let clients = build_client_filter(std::mem::take(&mut args.clients), &home_dir);
+        let reports = serve_reports(home_dir, clients, args.titles);
+        return commands::serve::run(args, reports);
+    };
+    reject_unsupported_home_override(&home_dir, "serve in the background")?;
+    match command {
+        ServeCommand::Enable(args) => serve_background::enable(args),
+        ServeCommand::Status(args) => serve_background::status(args),
+        ServeCommand::Disable => serve_background::disable(),
+        ServeCommand::Run {
+            detach: true,
+            config_dir,
+        } => serve_background::run_detached(config_dir.as_deref()),
+        ServeCommand::Run { .. } => serve_background::run(|clients, titles| {
+            let clients = ClientFlags {
+                clients: clients
+                    .iter()
+                    .filter_map(|client| ClientFilter::from_filter_str(client))
+                    .collect(),
+            };
+            serve_reports(None, build_client_filter(clients, &None), titles)
+        }),
+    }
+}
+
+fn serve_reports(
+    home_dir: Option<String>,
+    clients: Option<Vec<String>>,
+    titles: bool,
+) -> commands::serve::Reports {
+    let graph = {
+        let (home_dir, clients) = (home_dir.clone(), clients.clone());
+        move || {
+            let context = LocalReportContext::new(
+                home_dir.clone(),
+                clients.clone(),
+                &DateRangeFlags::default(),
+                None,
+            );
+            let graph = serve_runtime()?
+                .block_on(context.report().graph())
+                .map_err(|e| anyhow::anyhow!(e))?;
+            serve_report(to_ts_token_contribution_data(&graph, None, None))
+        }
+    };
+    let sources = {
+        let (home_dir, clients) = (home_dir.clone(), clients.clone());
+        move || serve_sources(&home_dir, clients.as_deref().unwrap_or_default())
+    };
+    let hourly = {
+        let (home_dir, clients) = (home_dir.clone(), clients.clone());
+        move || serve_hourly(&home_dir, &clients)
+    };
+    let no_home = home_dir.is_none();
+    let selected = clients.clone();
+    let usage = move || {
+        // Limits come from the providers, for the accounts signed in on this computer.
+        anyhow::ensure!(no_home, "limits do not support --home");
+        anyhow::ensure!(
+            !tokscale_core::network::is_offline(),
+            "limits are not requested with --offline"
+        );
+        serve_usage(selected.as_deref())
+    };
+    let sessions = move || {
+        // The session loader reads the real home only, like `tokscale sessions`.
+        anyhow::ensure!(home_dir.is_none(), "sessions do not support --home");
+        serve_sessions(clients.clone(), titles)
+    };
+    commands::serve::Reports {
+        graph: std::sync::Arc::new(graph),
+        sources: std::sync::Arc::new(sources),
+        usage: std::sync::Arc::new(usage),
+        sessions: std::sync::Arc::new(sessions),
+        hourly: std::sync::Arc::new(hourly),
+    }
+}
+
+/// A runtime on the current thread only. A multi-thread one starts its workers for
+/// every scan, and when the system refuses one, dropping it waits forever for the
+/// others. The server would then keep sharing its last report until it is restarted.
+fn serve_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+/// Identifies the state of every session file and database by path, size, and
+/// modification time. Contents are not read, so this is far cheaper than a report.
+fn serve_sources(home_dir: &Option<String>, clients: &[String]) -> Option<String> {
+    let home = resolve_effective_home_dir(home_dir)?;
+    let scan = tokscale_core::scanner::scan_all_clients_with_scanner_settings(
+        &home.to_string_lossy(),
+        clients,
+        use_env_roots(home_dir),
+        &tui::settings::load_scanner_settings_for_home(home_dir),
+    );
+    Some(source_state(&scan.source_paths()))
+}
+
+fn source_state(paths: &[PathBuf]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut state = Sha256::new();
+    let mut add = |path: &Path| {
+        let Ok(file) = std::fs::metadata(path) else {
+            return;
+        };
+        let modified = file
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos());
+        state.update(path.as_os_str().as_encoded_bytes());
+        state.update([0]);
+        state.update(file.len().to_le_bytes());
+        state.update(modified.to_le_bytes());
+    };
+    for path in paths {
+        add(path);
+        // SQLite keeps recent writes beside the database until a checkpoint.
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        if path
+            .extension()
+            .is_some_and(|kind| kind != "jsonl" && kind != "json")
+        {
+            add(Path::new(&wal));
+        }
+    }
+    format!("{:x}", state.finalize())
+}
+
+fn serve_body(body: Vec<u8>) -> commands::serve::Report {
+    use sha2::{Digest, Sha256};
+
+    commands::serve::Report {
+        revision: format!("{:x}", Sha256::digest(&body)),
+        body,
+        empty_handed: false,
+    }
+}
+
+fn serve_usage(clients: Option<&[String]>) -> Result<commands::serve::Report> {
+    let report = commands::usage::fetch_report_for_clients(clients);
+    let empty_handed = report.outputs.is_empty() && !report.diagnostics.is_empty();
+    Ok(commands::serve::Report {
+        empty_handed,
+        ..serve_body(shared_usage(report)?)
+    })
+}
+
+/// The `tokscale usage --json` array without what identifies the account holder:
+/// a paired device needs to tell accounts apart, not know whose they are. A provider
+/// that is set up but returned nothing keeps a row, so its limits don't just vanish.
+/// The reason stays here because its text can hold local details.
+fn shared_usage(report: commands::usage::UsageFetchReport) -> Result<Vec<u8>> {
+    use commands::usage::UsageOutput;
+    use sha2::{Digest, Sha256};
+
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Row {
+        Read(Box<UsageOutput>),
+        Unavailable {
+            provider: String,
+            metrics: [(); 0],
+            unavailable: bool,
+        },
+    }
+
+    let mut outputs = report.outputs;
+    for output in &mut outputs {
+        output.email = None;
+        output.credential_source = None;
+        if let Some(account) = &mut output.account {
+            let digest = format!("{:x}", Sha256::digest(account.id.as_bytes()));
+            account.id = digest[..12].to_owned();
+            account.label = account.label.take().filter(|label| !label.contains('@'));
+        }
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for diagnostic in report.diagnostics.iter().filter(|d| d.is_issue()) {
+        let provider = &diagnostic.provider;
+        if !failed.contains(provider) && !outputs.iter().any(|o| &o.provider == provider) {
+            failed.push(provider.clone());
+        }
+    }
+    let rows: Vec<Row> = outputs
+        .into_iter()
+        .map(|output| Row::Read(Box::new(output)))
+        .chain(failed.into_iter().map(|provider| Row::Unavailable {
+            provider,
+            metrics: [],
+            unavailable: true,
+        }))
+        .collect();
+    Ok(serde_json::to_vec(&rows)?)
+}
+
+/// A project's name without the folders above it. A label can hold a full path, or
+/// Claude Code's dashed form of one, when its folder is gone or nothing else tells two
+/// projects apart.
+fn shared_project_label<'a>(label: &'a str, group_key: Option<&str>) -> &'a str {
+    let last = |separators: &[char]| {
+        label
+            .rsplit(separators)
+            .find(|part| !part.is_empty())
+            .unwrap_or("project")
+    };
+    if let Some(name) = group_key.and_then(|key| {
+        label
+            .strip_suffix(')')?
+            .strip_suffix(key)?
+            .strip_suffix(" (")
+    }) {
+        return shared_project_label(name, None);
+    }
+    let bytes = label.as_bytes();
+    let drive = bytes.first().is_some_and(u8::is_ascii_alphabetic);
+    if label.starts_with('-') || (drive && bytes[1..].starts_with(b"--")) {
+        return last(&['-', '/', '\\']);
+    }
+    if label.starts_with(['/', '\\', '~'])
+        || (drive && bytes.get(1) == Some(&b':'))
+        || (group_key == Some(label) && label.contains(['/', '\\']))
+    {
+        return last(&['/', '\\']);
+    }
+    label
+}
+
+/// Each project's shared label by group key. Projects left with the same name are
+/// numbered, so a device can still tell them apart.
+fn shared_project_labels<'a>(
+    projects: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> std::collections::BTreeMap<&'a str, String> {
+    let sorted: std::collections::BTreeMap<_, _> = projects.into_iter().collect();
+    let mut used = std::collections::HashSet::new();
+    sorted
+        .into_iter()
+        .map(|(key, label)| {
+            let name = shared_project_label(label, Some(key));
+            let label = std::iter::once(name.to_owned())
+                .chain((2..).map(|number| format!("{name} ({number})")))
+                .find(|label| used.insert(label.clone()))
+                .unwrap_or_default();
+            (key, label)
+        })
+        .collect()
+}
+
+/// The newest sessions and every project total. Titles can quote a prompt, so they
+/// are left out unless `--titles` asks for them; full paths are never sent.
+fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands::serve::Report> {
+    use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
+
+    const MAX_SESSIONS: usize = 500;
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Project<'a> {
+        label: &'a str,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: u64,
+        cost: f64,
+        session_count: u32,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Sessions<'a> {
+        total_sessions: usize,
+        sessions: Vec<SessionReportRow<'a>>,
+        projects: Vec<Project<'a>>,
+    }
+
+    let factory_session = auto_sync_factory_cloud_for_local_report(&None, &clients);
+    let sources = clients.unwrap_or_else(|| {
+        ClientFilter::default_set()
+            .into_iter()
+            .map(|filter| filter.as_filter_str().to_string())
+            .collect()
+    });
+    let data = DataLoader::with_filters(None, None, None, None)
+        .with_projects_enabled(true)
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY, factory_session.as_deref())?;
+
+    let by_key: std::collections::HashMap<_, _> = data
+        .projects
+        .iter()
+        .map(|project| (project.group_key.as_str(), project))
+        .collect();
+    let labels = shared_project_labels(
+        data.projects
+            .iter()
+            .map(|project| (project.group_key.as_str(), project.label.as_str())),
+    );
+    let mut rolled: Vec<_> = data.sessions_rolled.iter().collect();
+    rolled.sort_by(|a, b| {
+        (b.last_active_ms, &a.client, &a.session_id).cmp(&(
+            a.last_active_ms,
+            &b.client,
+            &b.session_id,
+        ))
+    });
+    let total_sessions = rolled.len();
+    let sessions = rolled
+        .into_iter()
+        .take(MAX_SESSIONS)
+        .map(|session| {
+            let project = session
+                .project_group_key
+                .as_deref()
+                .and_then(|key| by_key.get(key).copied());
+            let mut row = SessionReportRow::new(session, project);
+            row.workspace_path = None;
+            row.workspace = match project {
+                Some(project) => labels.get(project.group_key.as_str()).map(String::as_str),
+                None => row
+                    .workspace
+                    .map(|label| shared_project_label(label, session.project_group_key.as_deref())),
+            };
+            row.title = row.title.filter(|_| titles);
+            row
+        })
+        .collect();
+    let mut projects: Vec<_> = data
+        .projects
+        .iter()
+        .map(|project| Project {
+            label: &labels[project.group_key.as_str()],
+            input: project.tokens.input,
+            output: project.tokens.output,
+            cache_read: project.tokens.cache_read,
+            cache_write: project.tokens.cache_write,
+            reasoning: project.tokens.reasoning,
+            cost: project.cost,
+            session_count: project.session_count,
+        })
+        .collect();
+    projects.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(a.label.cmp(b.label)));
+    Ok(serve_body(serde_json::to_vec(&Sessions {
+        total_sessions,
+        sessions,
+        projects,
+    })?))
+}
+
+fn serve_hourly(
+    home_dir: &Option<String>,
+    clients: &Option<Vec<String>>,
+) -> Result<commands::serve::Report> {
+    // Enough for a device to show any of its last 30 days, even when its date
+    // is not this computer's.
+    const DAYS: i64 = 31;
+
+    let since = current_bucket_date(home_dir) - chrono::Duration::days(DAYS - 1);
+    let date = DateRangeFlags {
+        since: Some(since.format("%Y-%m-%d").to_string()),
+        ..Default::default()
+    };
+    let context = LocalReportContext::new(home_dir.clone(), clients.clone(), &date, None);
+    let report = serve_runtime()?
+        .block_on(context.report().hourly())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(serve_body(shared_hourly(&report)?))
+}
+
+/// The totals of `tokscale hourly --json`, plus the reasoning tokens that it leaves
+/// out, so a day's hours can add up to the same total as its graph entry.
+fn shared_hourly(report: &tokscale_core::HourlyReport) -> Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Hour<'a> {
+        hour: &'a str,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+        cache_write: i64,
+        reasoning: i64,
+        message_count: i32,
+        turn_count: i32,
+        cost: f64,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Hourly<'a> {
+        entries: Vec<Hour<'a>>,
+        total_cost: f64,
+    }
+
+    let entries = report
+        .entries
+        .iter()
+        .map(|entry| Hour {
+            hour: &entry.hour,
+            input: entry.input,
+            output: entry.output,
+            cache_read: entry.cache_read,
+            cache_write: entry.cache_write,
+            reasoning: entry.reasoning,
+            message_count: entry.message_count,
+            turn_count: entry.turn_count,
+            cost: entry.cost,
+        })
+        .collect();
+    Ok(serde_json::to_vec(&Hourly {
+        entries,
+        total_cost: report.total_cost,
+    })?)
+}
+
+/// Hash the report without its generation time, and with each day's rows in a
+/// fixed order, so an unchanged rescan keeps its revision and paired devices do
+/// not download it again. The aggregator collects those rows from a `HashMap`.
+fn serve_report(mut data: TsTokenContributionData) -> Result<commands::serve::Report> {
+    use sha2::{Digest, Sha256};
+
+    for day in &mut data.contributions {
+        day.clients.sort_by(|a, b| {
+            (&a.client, &a.model_id, &a.provider_id).cmp(&(&b.client, &b.model_id, &b.provider_id))
+        });
+    }
+    let generated_at = std::mem::take(&mut data.meta.generated_at);
+    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&data)?));
+    data.meta.generated_at = generated_at;
+    Ok(commands::serve::Report {
+        revision,
+        body: serde_json::to_vec(&data)?,
+        empty_handed: false,
+    })
+}
+
 /// Import an aggregate export (clawdboard, or ccusage's own `daily --json`)
 /// and emit it as standard tokscale JSON — the same shape `tokscale graph`
 /// produces.
@@ -9225,6 +9679,133 @@ fn prepare_headless_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_state_follows_files_and_database_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, db) = (dir.path().join("a.jsonl"), dir.path().join("b.db"));
+        std::fs::write(&log, "1").unwrap();
+        std::fs::write(&db, "1").unwrap();
+        let paths = [log.clone(), db];
+        let mut seen = vec![source_state(&paths)];
+        assert_eq!(source_state(&paths), seen[0]);
+        std::fs::write(&log, "12").unwrap();
+        seen.push(source_state(&paths));
+        std::fs::write(dir.path().join("b.db-wal"), "1").unwrap();
+        seen.push(source_state(&paths));
+        std::fs::remove_file(&log).unwrap();
+        seen.push(source_state(&paths));
+        let distinct: std::collections::HashSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len());
+    }
+
+    #[test]
+    fn shared_hourly_includes_reasoning_and_names_no_client_or_model() {
+        let report = tokscale_core::HourlyReport {
+            entries: vec![tokscale_core::HourlyUsage {
+                hour: "2026-12-23 14:00".to_owned(),
+                clients: vec!["claude".to_owned()],
+                models: vec!["private-model".to_owned()],
+                input: 1,
+                output: 2,
+                cache_read: 3,
+                cache_write: 4,
+                message_count: 5,
+                turn_count: 6,
+                reasoning: 7,
+                cost: 0.5,
+            }],
+            total_cost: 0.5,
+            processing_time_ms: 12,
+        };
+        let body: serde_json::Value =
+            serde_json::from_slice(&shared_hourly(&report).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "entries": [{
+                    "hour": "2026-12-23 14:00",
+                    "input": 1,
+                    "output": 2,
+                    "cacheRead": 3,
+                    "cacheWrite": 4,
+                    "reasoning": 7,
+                    "messageCount": 5,
+                    "turnCount": 6,
+                    "cost": 0.5,
+                }],
+                "totalCost": 0.5,
+            })
+        );
+    }
+
+    #[test]
+    fn shared_usage_keeps_a_row_for_a_provider_that_failed() {
+        use crate::commands::usage::{UsageFetchDiagnostic, UsageFetchReport, UsageOutput};
+
+        let output: UsageOutput = serde_json::from_str(
+            r#"{"provider":"Codex","plan":"Pro","email":"person@example.invalid","metrics":[]}"#,
+        )
+        .unwrap();
+        let failed = |provider: &str| {
+            UsageFetchDiagnostic::new(provider, None, "token in /home/example was rejected")
+        };
+        let body = shared_usage(UsageFetchReport {
+            outputs: vec![output],
+            diagnostics: vec![failed("Claude"), failed("Claude"), failed("Codex")],
+        })
+        .unwrap();
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(!text.contains("example"), "{text}");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["provider"], "Codex");
+        assert!(rows[0].get("unavailable").is_none());
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"provider": "Claude", "metrics": [], "unavailable": true})
+        );
+
+        let only = shared_usage(UsageFetchReport {
+            outputs: Vec::new(),
+            diagnostics: vec![failed("Claude")],
+        })
+        .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&only).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["unavailable"], true);
+        assert_eq!(shared_usage(UsageFetchReport::default()).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn shared_project_labels_never_hold_a_path() {
+        let gone = "-Users-example-clients-secret";
+        let windows = "C--Users-example-secret";
+        let real = "/home/example/work/app";
+        let copy = "/mnt/example/work/app";
+        let labels = shared_project_labels([
+            ("/home/example/tokscale", "tokscale ⑃ my-branch"),
+            ("/home/example/a/site", "a/site"),
+            (gone, gone),
+            (windows, windows),
+            (real, "app (/home/example/work/app)"),
+            (copy, "app (/mnt/example/work/app)"),
+            ("/home/example/Codex Chat", "/home/example/Codex Chat"),
+        ]);
+        assert!(
+            labels.values().all(|label| !label.contains("example")),
+            "{labels:?}"
+        );
+        assert_eq!(labels["/home/example/tokscale"], "tokscale ⑃ my-branch");
+        assert_eq!(labels["/home/example/a/site"], "a/site");
+        assert_eq!(labels[real], "app");
+        assert_eq!(labels[copy], "app (2)");
+        assert_eq!(labels["/home/example/Codex Chat"], "Codex Chat");
+        assert_eq!(
+            [&labels[gone], &labels[windows]].map(String::as_str),
+            ["secret", "secret (2)"]
+        );
+    }
     use clap::Parser;
     use reqwest::StatusCode;
     use tokscale_core::{
@@ -9720,6 +10301,37 @@ mod tests {
             recount_proofs: std::collections::BTreeMap::new(),
             source_reads: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn serve_revision_ignores_row_order_and_generation_time() {
+        let mut day = daily_contribution("2026-03-23", 100, 1.0, "claude", "claude-opus-5-5");
+        let mut other = day.clients[0].clone();
+        other.client = "codex".to_string();
+        day.clients.push(other);
+        let first = graph_result_with_contributions(vec![day.clone()]);
+
+        day.clients.reverse();
+        let mut reordered = graph_result_with_contributions(vec![day.clone()]);
+        reordered.meta.generated_at = "2026-03-24T00:01:00Z".to_string();
+
+        day.totals.tokens += 1;
+        let changed = graph_result_with_contributions(vec![day]);
+
+        let revision = |graph: &GraphResultV2| {
+            serve_report(to_ts_token_contribution_data(graph, None, None))
+                .unwrap()
+                .revision
+        };
+        assert_eq!(revision(&first), revision(&reordered));
+        assert_ne!(revision(&first), revision(&changed));
+
+        let body = serve_report(to_ts_token_contribution_data(&reordered, None, None))
+            .unwrap()
+            .body;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["meta"]["generatedAt"], "2026-03-24T00:01:00Z");
+        assert_eq!(body["contributions"][0]["clients"][0]["client"], "claude");
     }
 
     // Tests below call `build_client_filter_with_defaults` directly with
