@@ -6,7 +6,9 @@
 
 use anyhow::{Context, Result};
 use reqwest::StatusCode;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
+use serde_json::Value;
 use std::path::Path;
 
 use super::helpers::{first_non_empty_env, http_client};
@@ -37,7 +39,7 @@ fn is_flatkey_key(key: &str) -> bool {
 
 /// Reads a pasted key from an entry of OpenCode's `auth.json` (type `api`) or
 /// of its credential database (type `key`).
-fn stored_key(entry: &serde_json::Value) -> Option<String> {
+fn stored_key(entry: &Value) -> Option<String> {
     if !matches!(entry["type"].as_str(), Some("api" | "key")) {
         return None;
     }
@@ -45,36 +47,35 @@ fn stored_key(entry: &serde_json::Value) -> Option<String> {
     is_flatkey_key(key).then(|| key.to_string())
 }
 
-/// Only the entry named `flatkey` counts: `sk-` alone does not tell whose key
-/// it is.
-fn opencode_db_key(path: &Path) -> Result<Option<String>> {
+/// The entry that OpenCode's database has selected for the provider id
+/// `flatkey`. No other entry counts: `sk-` alone does not tell whose key it is.
+///
+/// The row is resolved before its value is looked at, so a selection that
+/// cannot be used never turns into an older account's key.
+fn database_entry(path: &Path) -> Result<Option<Value>> {
     let Some(db) = opencode_go::open_credential_db(path)? else {
         return Ok(None);
     };
-    let mut query = db
-        .prepare(
-            "SELECT value FROM credential
-             WHERE integration_id = 'flatkey' AND (active = 1 OR active IS NULL)
-             ORDER BY active DESC, time_created DESC, id DESC",
+    let value: Option<String> = db
+        .query_row(
+            "SELECT value FROM credential WHERE id = (
+                SELECT id FROM credential
+                WHERE integration_id = 'flatkey' AND (active = 1 OR active IS NULL)
+                ORDER BY active DESC, time_created DESC, id DESC LIMIT 1
+            )",
+            [],
+            |row| row.get(0),
         )
+        .optional()
         .map_err(opencode_go::credential_db_error)?;
-    let values = query
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(opencode_go::credential_db_error)?;
-    for value in values {
-        let value = value.map_err(opencode_go::credential_db_error)?;
-        let entry = serde_json::from_str(&value).unwrap_or_default();
-        if let Some(key) = stored_key(&entry) {
-            return Ok(Some(key));
-        }
-    }
-    Ok(None)
+    Ok(value.map(|value| serde_json::from_str(&value).unwrap_or_default()))
 }
 
-fn opencode_auth_key(path: &Path) -> Option<String> {
+/// The `flatkey` entry of `auth.json`, which older OpenCode versions write.
+fn legacy_entry(path: &Path) -> Option<Value> {
     let content = std::fs::read_to_string(path).ok()?;
-    let entries: serde_json::Value = serde_json::from_str(&content).ok()?;
-    stored_key(&entries["flatkey"])
+    let entries: Value = serde_json::from_str(&content).ok()?;
+    entries.get("flatkey").cloned()
 }
 
 fn credential_from(env_key: Option<String>, auth_path: &Path) -> Result<Option<FlatkeyCredential>> {
@@ -88,24 +89,32 @@ fn credential_from(env_key: Option<String>, auth_path: &Path) -> Result<Option<F
             source: KEY_ENV,
         }));
     }
-    let key = match opencode_db_key(&auth_path.with_file_name("opencode.db")) {
-        Ok(Some(key)) => Some(key),
-        other => opencode_auth_key(auth_path).map_or(other, |key| Ok(Some(key)))?,
+    // Only a database without a selection leaves the choice to `auth.json`.
+    let selected = database_entry(&auth_path.with_file_name("opencode.db"))?;
+    let Some(entry) = selected.or_else(|| legacy_entry(auth_path)) else {
+        return Ok(None);
     };
-    Ok(key.map(|key| FlatkeyCredential {
+    let key = stored_key(&entry).context(
+        "The Flatkey entry selected in OpenCode is not a Flatkey API key; run '/connect' in OpenCode",
+    )?;
+    Ok(Some(FlatkeyCredential {
         key,
         source: "opencode",
     }))
 }
 
-fn credential() -> Result<Option<FlatkeyCredential>> {
-    credential_from(first_non_empty_env(&[KEY_ENV]), &opencode_go::auth_path())
+fn opencode_has_entry(auth_path: &Path) -> bool {
+    legacy_entry(auth_path).is_some()
+        || matches!(
+            database_entry(&auth_path.with_file_name("opencode.db")),
+            Ok(Some(_))
+        )
 }
 
 pub fn has_credentials() -> bool {
-    // An explicit but invalid value must reach the error in `fetch`. An
-    // unreadable OpenCode store alone says nothing about Flatkey.
-    first_non_empty_env(&[KEY_ENV]).is_some() || matches!(credential(), Ok(Some(_)))
+    // A value or an entry that cannot be used must reach the error in `fetch`.
+    // An unreadable OpenCode database alone says nothing about Flatkey.
+    first_non_empty_env(&[KEY_ENV]).is_some() || opencode_has_entry(&opencode_go::auth_path())
 }
 
 /// Credits are a balance, not a quota: as on the OpenRouter card, any positive
@@ -170,11 +179,19 @@ fn fetch_at(api_url: &str, credential: &FlatkeyCredential) -> Result<UsageOutput
     })
 }
 
-pub fn fetch() -> Result<UsageOutput> {
-    let credential = credential()?.context(
+fn fetch_from(api_url: &str, env_key: Option<String>, auth_path: &Path) -> Result<UsageOutput> {
+    let credential = credential_from(env_key, auth_path)?.context(
         "No Flatkey API key found. Set FLATKEY_API_KEY, or run '/connect' in OpenCode with the provider id 'flatkey'.",
     )?;
-    fetch_at(API_URL, &credential)
+    fetch_at(api_url, &credential)
+}
+
+pub fn fetch() -> Result<UsageOutput> {
+    fetch_from(
+        API_URL,
+        first_non_empty_env(&[KEY_ENV]),
+        &opencode_go::auth_path(),
+    )
 }
 
 #[cfg(test)]
@@ -265,39 +282,92 @@ mod tests {
     #[test]
     fn opencode_db_uses_only_the_active_flatkey_entry() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let path = tmp.path().join("opencode.db");
+        let auth_path = tmp.path().join("auth.json");
         write_credential_db(
-            &path,
+            &auth_path.with_file_name("opencode.db"),
             &[
                 ("flatkey", Some(1), r#"{"type":"key","key":"sk-active"}"#),
+                ("flatkey", Some(0), r#"{"type":"key","key":"sk-inactive"}"#),
+                ("flatkey", None, r#"{"type":"key","key":"sk-unmarked"}"#),
+                ("openai", Some(1), r#"{"type":"key","key":"sk-openai"}"#),
+            ],
+        );
+        let credential = credential_from(None, &auth_path).unwrap().unwrap();
+        assert_eq!(credential.key, "sk-active");
+        assert_eq!(credential.source, "opencode");
+    }
+
+    #[test]
+    fn unusable_selection_never_switches_to_another_account() {
+        for selected in [
+            r#"{"type":"key","key":"sk-ant-secret"}"#,
+            r#"{"type":"key","key":" "}"#,
+            r#"{"type":"oauth","access":"secret","expires":0}"#,
+            "not JSON, secret",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let auth_path = tmp.path().join("auth.json");
+            std::fs::write(
+                &auth_path,
+                r#"{"flatkey":{"type":"api","key":"sk-legacy"}}"#,
+            )
+            .unwrap();
+            write_credential_db(
+                &auth_path.with_file_name("opencode.db"),
+                &[
+                    ("flatkey", Some(1), r#"{"type":"key","key":"sk-older"}"#),
+                    ("flatkey", None, r#"{"type":"key","key":"sk-unmarked"}"#),
+                    ("flatkey", Some(1), selected),
+                ],
+            );
+            let (url, seen) = spawn_server(|_, _| (200, r#"{"remaining":34.18}"#.to_string()));
+
+            let message = format!("{:#}", fetch_from(&url, None, &auth_path).unwrap_err());
+            assert!(message.contains("run '/connect'"), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+            assert!(seen.lock().unwrap().is_empty(), "{selected}");
+            assert!(opencode_has_entry(&auth_path), "{selected}");
+        }
+    }
+
+    #[test]
+    fn auth_json_counts_only_without_a_selection_in_the_database() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let auth_path = tmp.path().join("auth.json");
+        let db_path = auth_path.with_file_name("opencode.db");
+        std::fs::write(
+            &auth_path,
+            r#"{"openai":{"type":"api","key":"sk-openai"},"flatkey":{"type":"api","key":" sk-legacy "}}"#,
+        )
+        .unwrap();
+        let key = || Ok::<_, anyhow::Error>(credential_from(None, &auth_path)?.unwrap().key);
+        assert_eq!(key().unwrap(), "sk-legacy");
+
+        write_credential_db(
+            &db_path,
+            &[
                 ("flatkey", Some(0), r#"{"type":"key","key":"sk-inactive"}"#),
                 ("openai", Some(1), r#"{"type":"key","key":"sk-openai"}"#),
             ],
         );
-        assert_eq!(
-            opencode_db_key(&path).unwrap().as_deref(),
-            Some("sk-active")
-        );
+        assert_eq!(key().unwrap(), "sk-legacy");
 
-        std::fs::remove_file(&path).unwrap();
-        write_credential_db(
-            &path,
-            &[
-                ("openai", Some(1), r#"{"type":"key","key":"sk-openai"}"#),
-                ("flatkey", Some(1), r#"{"type":"oauth","key":"sk-token"}"#),
-                ("flatkey", Some(1), r#"{"type":"key","key":"sk-ant-x"}"#),
-            ],
-        );
-        assert_eq!(opencode_db_key(&path).unwrap(), None);
+        // Nobody can tell what an unreadable database has selected.
+        std::fs::write(&db_path, "invalid database").unwrap();
+        assert!(key().is_err());
+        assert!(opencode_has_entry(&auth_path));
+
+        std::fs::remove_file(&auth_path).unwrap();
+        assert!(!opencode_has_entry(&auth_path));
     }
 
     #[test]
-    fn environment_key_is_checked_before_falling_back_to_opencode() {
+    fn environment_key_comes_before_opencode() {
         let tmp = tempfile::TempDir::new().unwrap();
         let auth_path = tmp.path().join("auth.json");
         std::fs::write(
             &auth_path,
-            r#"{"openai":{"type":"api","key":"sk-openai"},"flatkey":{"type":"api","key":" sk-auth "}}"#,
+            r#"{"flatkey":{"type":"api","key":"sk-legacy"}}"#,
         )
         .unwrap();
         std::fs::write(auth_path.with_file_name("opencode.db"), "invalid database").unwrap();
@@ -313,21 +383,25 @@ mod tests {
         };
         assert!(error.to_string().contains(KEY_ENV));
         assert!(!error.to_string().contains("foreign"));
-
-        let from_opencode = credential_from(None, &auth_path).unwrap().unwrap();
-        assert_eq!(from_opencode.key, "sk-auth");
-        assert_eq!(from_opencode.source, "opencode");
     }
 
     #[test]
     fn keys_of_other_providers_are_never_used() {
         let tmp = tempfile::TempDir::new().unwrap();
         let auth_path = tmp.path().join("auth.json");
+        std::fs::write(&auth_path, r#"{"openai":{"type":"api","key":"sk-openai"}}"#).unwrap();
+        assert!(credential_from(None, &auth_path).unwrap().is_none());
+        assert!(!opencode_has_entry(&auth_path));
+
         std::fs::write(
             &auth_path,
             r#"{"openai":{"type":"api","key":"sk-openai"},"flatkey":{"type":"api","key":"sk-or-other"}}"#,
         )
         .unwrap();
-        assert!(credential_from(None, &auth_path).unwrap().is_none());
+        let Err(error) = credential_from(None, &auth_path) else {
+            panic!("a key for another provider must not be sent");
+        };
+        assert!(error.to_string().contains("run '/connect'"));
+        assert!(!error.to_string().contains("other"));
     }
 }
