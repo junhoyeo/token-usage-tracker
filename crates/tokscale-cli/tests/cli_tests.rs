@@ -10005,6 +10005,92 @@ fn offline_reports_and_stale_pricing_make_no_network_connections() {
 }
 
 #[test]
+fn rejects_filters_before_subcommands() {
+    let tmp = TempDir::new().unwrap();
+    for (args, flag) in [
+        (&["-c", "codex", "models", "--json"][..], "--client"),
+        (&["--since", "2026-01-03", "models", "--json"], "--since"),
+        (&["--year", "2025", "graph"], "--year"),
+        (&["-c", "codex", "models", "--json", "-c", "pi"], "--client"),
+        (&["--until=2026-01-02", "sessions", "--json"], "--until"),
+        (&["--today", "monthly", "--json"], "--today"),
+        (&["--yesterday", "hourly", "--json"], "--yesterday"),
+        (&["--week", "time-metrics", "--json"], "--week"),
+        (&["--month", "tui"], "--month"),
+    ] {
+        cmd_with_home(tmp.path())
+            .args(["--no-spinner", "--offline"])
+            .args(args)
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(
+                predicate::str::contains(flag)
+                    .and(predicate::str::contains("after the subcommand")),
+            );
+    }
+    assert!(!sandbox_config_dir(tmp.path()).exists());
+}
+
+#[test]
+fn report_filter_placement() {
+    let tmp = TempDir::new().unwrap();
+    prime_pricing_cache(tmp.path());
+    let codex = tmp.path().join(".codex/sessions");
+    let pi = tmp.path().join(".pi/agent/sessions/--fixture--");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&pi).unwrap();
+    fs::write(
+        codex.join("codex.jsonl"),
+        concat!(
+            r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":95,"output_tokens":5}}}}"#,
+        ),
+    ).unwrap();
+    fs::write(
+        pi.join("pi.jsonl"),
+        concat!(
+            r#"{"type":"session","id":"pi","cwd":"/fixture"}"#,
+            "\n",
+            r#"{"type":"message","id":"msg","timestamp":"2026-01-03T12:00:00Z","message":{"role":"assistant","model":"gpt-4o-mini","provider":"openai","usage":{"input":395,"output":5}}}"#,
+        ),
+    ).unwrap();
+
+    let run = |args: &[&str]| {
+        let result = cmd_with_home(tmp.path())
+            .env("TZ", "UTC")
+            .args(["--no-spinner", "--offline"])
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
+    };
+    for (args, expected) in [
+        (&["models", "--json"][..], 500),
+        (&["models", "--json", "-c", "codex"], 100),
+        (&["models", "--json", "--since", "2026-01-03"], 400),
+        (&["--json", "-c", "codex"], 100),
+        (&["models", "--json", "-c", "codex", "-c", "pi"], 500),
+        (&["models", "--json", "-c", "codex,pi"], 500),
+    ] {
+        let report = run(args);
+        assert_eq!(
+            report["totalInput"].as_u64().unwrap() + report["totalOutput"].as_u64().unwrap(),
+            expected,
+            "{args:?}"
+        );
+    }
+    let sessions = run(&["sessions", "--json", "-c", "codex"]);
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["client"], "codex");
+    assert_eq!(
+        run(&["graph", "--year", "2025"])["summary"]["totalTokens"],
+        0
+    );
+}
+
+#[test]
 fn offline_rejects_network_commands_before_mutating_configuration() {
     let tmp = TempDir::new().unwrap();
     let commands: &[&[&str]] = &[
