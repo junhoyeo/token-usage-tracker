@@ -1750,7 +1750,7 @@ By default, some AI coding assistants automatically delete old session files. To
 | Platform | Default | Config File | Setting to Disable | Source |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30 days** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [Docs](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | Disabled | `$GEMINI_CLI_HOME/settings.json` (fallback: `~/.gemini/settings.json`) | `"general.sessionRetention.enabled": false` | [Docs](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | Cleanup enabled (30 days) | `~/.gemini/settings.json` or `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [Docs](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | Disabled | N/A | No cleanup feature | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | Disabled | N/A | No cleanup feature | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1769,9 +1769,10 @@ Add to `~/.claude/settings.json`:
 
 ### Gemini CLI
 
-**Default**: Cleanup disabled (sessions persist forever)
+Without an explicit setting, Gemini CLI v0.74.1 [automatically deletes sessions older than 30 days](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419). Removing a `general.sessionRetention` override can [restore these defaults](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298).
 
-If you've enabled cleanup and want to disable it, remove or set `enabled: false` in `$GEMINI_CLI_HOME/settings.json` (fallback: `~/.gemini/settings.json`):
+To keep local history for Tokscale, edit the settings file listed above. Set `general.sessionRetention.enabled` explicitly to `false`, preserving all other settings.
+
 ```json
 {
   "general": {
@@ -1782,17 +1783,7 @@ If you've enabled cleanup and want to disable it, remove or set `enabled: false`
 }
 ```
 
-Or set an extremely long retention period:
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+Keeping more session history uses more local disk space.
 
 ### Codex CLI
 

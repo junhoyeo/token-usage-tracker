@@ -1637,7 +1637,7 @@ Tokscaleは以下の場所に設定を保存します：
 | プラットフォーム | デフォルト | 設定ファイル | 無効化設定 | ソース |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30日** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [ドキュメント](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | 無効 | `$GEMINI_CLI_HOME/settings.json`（フォールバック: `~/.gemini/settings.json`） | `"general.sessionRetention.enabled": false` | [ドキュメント](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | 自動削除が有効（30 日間保持） | `~/.gemini/settings.json` または `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [ドキュメント](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | 無効 | N/A | クリーンアップ機能なし | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | 無効 | N/A | クリーンアップ機能なし | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1656,9 +1656,10 @@ Tokscaleは以下の場所に設定を保存します：
 
 ### Gemini CLI
 
-**デフォルト**: クリーンアップ無効（セッションは永久に保持）
+設定を指定しない場合、Gemini CLI v0.74.1 は[デフォルトで 30 日を過ぎたセッションを自動削除します](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419)。`general.sessionRetention` の設定を削除すると、[デフォルトの自動削除が再び有効になることがあります](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298)。
 
-クリーンアップを有効にしてから無効にしたい場合は、`$GEMINI_CLI_HOME/settings.json`（フォールバック: `~/.gemini/settings.json`）で削除するか`enabled: false`に設定：
+Tokscale 用にローカル履歴を残すには、上の表にある設定ファイルで、他の設定を残したまま `general.sessionRetention.enabled` を明示的に `false` に設定します。
+
 ```json
 {
   "general": {
@@ -1669,17 +1670,7 @@ Tokscaleは以下の場所に設定を保存します：
 }
 ```
 
-または非常に長い保持期間を設定：
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+セッション履歴を多く残すほど、ローカルのディスク使用量が増えます。
 
 ### Codex CLI
 
