@@ -761,6 +761,49 @@ describe("planAntigravityTransition generation boundary", () => {
     },
   };
 
+  describe("same-generation CLI transcript.jsonl fallback", () => {
+    const count = (output: number, reasoning: number): Count => ({
+      tokens: { input: 100, output, cacheRead: 0, cacheWrite: 0, reasoning },
+      cost: 1,
+      messages: 1,
+    });
+    const split = count(20, 10);
+    const folded = count(30, 0);
+    const missingToken = count(29, 0);
+
+    it.each([
+      ["unchanged split", split, split, false, "replace"],
+      ["unchanged split with new extension usage", split, split, true, "replace"],
+      ["conserved total with reasoning folded into output", split, folded, false, "freeze"],
+      ["conserved total with folded reasoning and new extension usage", split, folded, true, "freeze"],
+      ["conserved total with the split restored", folded, split, false, "freeze"],
+      ["actual loss of one CLI token", split, missingToken, false, "freeze"],
+      ["actual loss of one CLI token despite 105 new extension tokens", split, missingToken, true, "freeze"],
+    ] as const)("%s", (_, before, after, addExtension, mode) => {
+      const contributions = snapshot(after);
+      if (addExtension) {
+        contributions[0].clients.push({
+          client: "antigravity-extension",
+          modelId: MODEL,
+          ...count(5, 0),
+        });
+      }
+
+      const plan = planAntigravityTransition({
+        ...baseArgs(),
+        submittedClients: new Set(FAMILY),
+        persistedVersions: fullTrioVersions(),
+        existingDays: stored(before),
+        contributions,
+      });
+
+      expect(plan.mode).toBe(mode);
+      if (mode === "freeze") {
+        expect(plan.warning).toContain("does not cover this device's credited Antigravity family usage");
+      }
+    });
+  });
+
   it("keeps accepting the previous generation from a device that has not moved on", () => {
     // Every CLI released before the registered generation declares the
     // previous one, and the receiver deploys before the next CLI ships.
