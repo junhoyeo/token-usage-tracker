@@ -73,6 +73,15 @@ describe("local viewer data input", () => {
     expect(onDataLoaded).toHaveBeenCalledWith(data, "paste");
   });
 
+  it("discards MCP server names in older exports before passing data to the viewer", () => {
+    const { onDataLoaded, textarea } = setup();
+    const data = localExport();
+    const legacy = { ...data, mcpServers: ["private-tool"] };
+    fireEvent.change(textarea, { target: { value: JSON.stringify(legacy) } });
+    fireEvent.click(screen.getByRole("button", { name: "Parse JSON" }));
+    expect(onDataLoaded).toHaveBeenCalledWith(data, "paste");
+  });
+
   it("parses with Ctrl+Enter or Cmd+Enter", () => {
     const { onDataLoaded, textarea } = setup();
     fireEvent.change(textarea, { target: { value: JSON.stringify(localExport()) } });

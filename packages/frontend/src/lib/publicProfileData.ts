@@ -259,7 +259,6 @@ async function getPublicProfileData(
           updatedAt: submissions.updatedAt,
           cliVersion: submissions.cliVersion,
           schemaVersion: submissions.schemaVersion,
-          mcpServers: submissions.mcpServers,
           hasBackfill: submissions.hasBackfill,
         })
         .from(submissions)
@@ -922,7 +921,6 @@ async function getPublicProfileData(
     }),
     clients: isPeriodFiltered ? periodClients : lifetimeClients,
     models: isPeriodFiltered ? periodModels : lifetimeModels,
-    mcpServers: latestSubmission?.mcpServers || [],
     // Sticky per-user flag: true once any accepted submission carried a
     // backfill provenance tag (badge-only; ranking is unaffected).
     hasBackfill: latestSubmission?.hasBackfill ?? false,
@@ -962,7 +960,8 @@ export async function loadPublicProfileForPage(
     const data = await unstable_cache(
       () => getPublicProfileData(user, period, customRange, now, privacyRevision),
       [
-        "public-profile-page",
+        // The previous cache namespace contains profiles with MCP server names.
+        "public-profile-page-v2",
         user.id,
         user.username,
         period,

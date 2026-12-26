@@ -40,6 +40,7 @@ const mockState = vi.hoisted(() => {
       dateEnd: "submissions.dateEnd",
       sourcesUsed: "submissions.sourcesUsed",
       modelsUsed: "submissions.modelsUsed",
+      mcpServers: "submissions.mcpServers",
       updatedAt: "submissions.updatedAt",
       cliVersion: "submissions.cliVersion",
       schemaVersion: "submissions.schemaVersion",
@@ -214,6 +215,38 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("public profile privacy", () => {
+  it("omits historical MCP server names from the API and page hydration data", async () => {
+    const username = "test-user";
+    function queueProfile() {
+      mockState.pushSelectResult([{ id: "user-1", username, createdAt: "2026-01-01" }]);
+      mockState.pushSelectResult([{ totalTokens: 42 }]);
+      mockState.pushSelectResult([{
+        sourcesUsed: ["codex"], modelsUsed: ["gpt-5"], mcpServers: ["private-tool"],
+      }]);
+      mockState.pushSelectResult([]);
+    }
+
+    queueProfile();
+    const response = await GET(new Request(`http://localhost/api/users/${username}`), {
+      params: Promise.resolve({ username }),
+    });
+    expect(response.status).toBe(200);
+
+    queueProfile();
+    const page = await loadPublicProfileForPage(username, "all");
+    if (page.kind !== "data") throw new Error("Expected profile data");
+    for (const data of [await response.json(), page.data]) {
+      expect(data).toMatchObject({ clients: ["codex"], models: ["gpt-5"], stats: { totalTokens: 42 } });
+      expect(data).not.toHaveProperty("mcpServers");
+      expect(JSON.stringify(data)).not.toContain("private-tool");
+    }
+    expect(mockState.db.select).not.toHaveBeenCalledWith(
+      expect.objectContaining({ mcpServers: mockState.tables.submissions.mcpServers }),
+    );
+  });
+});
+
 describe("public profile page cache", () => {
   it("rolls finite-period keys over at UTC midnight", async () => {
     unstableCacheMock.mockImplementation(
@@ -231,13 +264,13 @@ describe("public profile page cache", () => {
     expect(unstableCacheMock).toHaveBeenNthCalledWith(
       1,
       expect.any(Function),
-      ["public-profile-page", "user-alice", "alice", "this-month", "2026-01-31"],
+      ["public-profile-page-v2", "user-alice", "alice", "this-month", "2026-01-31"],
       expect.any(Object),
     );
     expect(unstableCacheMock).toHaveBeenNthCalledWith(
       2,
       expect.any(Function),
-      ["public-profile-page", "user-alice", "alice", "this-month", "2026-02-01"],
+      ["public-profile-page-v2", "user-alice", "alice", "this-month", "2026-02-01"],
       expect.any(Object),
     );
   });
@@ -271,7 +304,7 @@ describe("public profile page cache (custom range)", () => {
 
     expect(unstableCacheMock).toHaveBeenCalledWith(
       expect.any(Function),
-      ["public-profile-page", "user-alice", "alice", "custom", "2026-01-31", "2026-01-01", "2026-01-15"],
+      ["public-profile-page-v2", "user-alice", "alice", "custom", "2026-01-31", "2026-01-01", "2026-01-15"],
       expect.any(Object),
     );
   });

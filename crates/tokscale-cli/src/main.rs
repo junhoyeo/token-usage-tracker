@@ -5948,8 +5948,6 @@ struct TsTokenContributionData {
     #[serde(skip_serializing_if = "Option::is_none")]
     time_metrics: Option<TsTimeMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mcp_servers: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     provenance: Option<TsSubmissionProvenance>,
 }
 
@@ -6079,14 +6077,6 @@ fn to_ts_token_contribution_data(
             max_concurrent_sessions: tm.max_concurrent_sessions,
             session_count: tm.session_count,
         }),
-        mcp_servers: {
-            let servers = tokscale_core::mcp::discover_mcp_server_names(None);
-            if servers.is_empty() {
-                None
-            } else {
-                Some(servers)
-            }
-        },
         provenance: None,
     }
 }
@@ -7157,13 +7147,7 @@ fn run_import_command(
         return Ok(());
     }
 
-    let mut payload = to_ts_token_contribution_data(graph, None, None);
-    // The imported data has no MCP provenance of its own — it's derived
-    // purely from a third-party clawdboard export. Reusing the graph/submit
-    // converter would otherwise embed the *local* machine's configured MCP
-    // server names, leaking unrelated metadata into a file that should only
-    // reflect the export's contents.
-    payload.mcp_servers = None;
+    let payload = to_ts_token_contribution_data(graph, None, None);
     let json_output = serde_json::to_string_pretty(&payload)?;
 
     if let Some(output_path) = output {
@@ -7345,9 +7329,6 @@ fn normalize_graph_after_row_removal(graph: &mut tokscale_core::GraphResultV2) {
     }
 }
 
-/// The submit payload for an imported graph. MCP names stay the local ones, as
-/// `submit` sends them: the server stores the latest list per profile, and an
-/// empty one would clear it.
 fn backfill_payload(
     graph: &tokscale_core::GraphResultV2,
     importer: &str,
@@ -11389,19 +11370,7 @@ mod tests {
         );
     }
 
-    /// Both payload builders call `discover_mcp_server_names(None)`, which falls
-    /// back to `dirs::home_dir()` and reads the developer's own
-    /// `~/.claude/.mcp.json`. That made the `mcpServers` assertion below depend
-    /// on ambient state: on a machine with configured MCP servers the two
-    /// payloads were compared while a *concurrent* test swapped `HOME` between
-    /// the two calls, so the lists disagreed and the test failed — while
-    /// passing alone and under a clean `HOME`.
-    ///
-    /// `serial_test` plus an isolated `HOME` makes the list empty and stable on
-    /// every machine, which is what the assertion actually wants: the two
-    /// payloads agree, whatever the list is.
     #[test]
-    #[serial_test::serial]
     fn imported_graph_submits_as_backfill_without_device_or_scope() {
         let graph = graph_result_with_contributions(vec![daily_contribution(
             "2026-05-01",
@@ -11410,22 +11379,6 @@ mod tests {
             "claude",
             "claude-opus-4-8",
         )]);
-
-        struct HomeRestore(Option<std::ffi::OsString>);
-        impl Drop for HomeRestore {
-            fn drop(&mut self) {
-                unsafe {
-                    match self.0.take() {
-                        Some(value) => std::env::set_var("HOME", value),
-                        None => std::env::remove_var("HOME"),
-                    }
-                }
-            }
-        }
-
-        let home = tempfile::TempDir::new().unwrap();
-        let _restore = HomeRestore(std::env::var_os("HOME"));
-        unsafe { std::env::set_var("HOME", home.path()) };
 
         let json = serde_json::to_value(backfill_payload(&graph, "ccusage")).unwrap();
         assert_eq!(
@@ -11442,21 +11395,9 @@ mod tests {
             Some(&serde_json::json!("2026-05-01"))
         );
 
-        // An ordinary scan payload stays unlabelled, and both carry the same
-        // (local) MCP list, so a backfill doesn't clear the profile's.
         let scanned =
             serde_json::to_value(to_ts_token_contribution_data(&graph, None, None)).unwrap();
         assert!(scanned.get("provenance").is_none());
-        assert_eq!(json.get("mcpServers"), scanned.get("mcpServers"));
-        // The isolated home configures no MCP servers, so the agreed-on value
-        // is absent rather than whatever this machine happens to have. Asserting
-        // it pins the isolation itself: a future `HOME` leak shows up here
-        // instead of as an intermittent inequality above.
-        assert!(
-            json.get("mcpServers").is_none(),
-            "mcpServers leaked from outside the isolated HOME: {:?}",
-            json.get("mcpServers")
-        );
     }
 
     #[test]

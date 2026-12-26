@@ -562,14 +562,6 @@ export async function POST(request: Request) {
 
     normalizeSubmissionData(rawData);
 
-    const mcpServers: string[] | null =
-      rawData != null && typeof rawData === "object" &&
-      Array.isArray((rawData as Record<string, unknown>).mcpServers)
-        ? ((rawData as Record<string, unknown>).mcpServers as unknown[]).filter(
-            (s): s is string => typeof s === "string" && s.length > 0
-          )
-        : null;
-
     const validation = validateSubmission(rawData);
 
     if (!validation.valid || !validation.data) {
@@ -1796,7 +1788,9 @@ export async function POST(request: Request) {
           longestContinuousMs: mergedLongestContinuousMs,
           maxConcurrentSessions: mergedMaxConcurrentSessions,
           sessionCount: mergedSessionCount,
-          mcpServers: mcpServers && mcpServers.length > 0 ? mcpServers : null,
+          // Older CLIs may still send this field. Validation strips it; clear
+          // any names left by an earlier submission rather than retaining them.
+          mcpServers: null,
           updatedAt: new Date(),
         })
         .where(eq(submissions.id, submissionId));

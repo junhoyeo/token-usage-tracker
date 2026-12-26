@@ -10,7 +10,6 @@ pub mod fs_atomic;
 pub mod http;
 mod legacy_graph;
 pub mod machine_label;
-pub mod mcp;
 mod message_cache;
 pub mod model_alias;
 pub mod network;

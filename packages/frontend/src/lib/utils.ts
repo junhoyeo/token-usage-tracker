@@ -389,7 +389,8 @@ export function normalizeContributionData(data: unknown): unknown {
       })
     : data.contributions;
 
-  return { ...data, summary, contributions };
+  // Keep only graph fields, not incidental metadata from older exports.
+  return { meta: data.meta, summary, years: data.years, contributions };
 }
 
 function isClientType(value: unknown): value is ClientType {

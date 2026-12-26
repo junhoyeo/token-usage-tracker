@@ -175,6 +175,26 @@ describeWithPostgres("submission security PostgreSQL integration", () => {
     await expectNoSubmission(victim);
   });
 
+  it("accepts legacy usage without storing MCP names and clears old names on resubmit", async () => {
+    const a = await account();
+    const sql = database();
+    const legacy = { ...payload(), mcpServers: ["private-tool"] };
+    expect(validateSubmission(legacy).data).toEqual(payload());
+
+    const submitAndCheck = async () => {
+      const response = await submit(a.token, legacy);
+      expect(response.status).toBe(200);
+      expect(await response.text()).not.toContain("private-tool");
+      const [row] = await sql`SELECT mcp_servers, total_tokens FROM submissions WHERE user_id = ${a.id}`;
+      expect(row.mcp_servers).toBeNull();
+      expect(Number(row.total_tokens)).toBe(legacy.summary.totalTokens);
+    };
+
+    await submitAndCheck();
+    await sql`UPDATE submissions SET mcp_servers = '["old-tool"]'::jsonb WHERE user_id = ${a.id}`;
+    await submitAndCheck();
+  });
+
   it("stores SQL and HTML model names literally without executing them", async () => {
     const a = await account();
     const model = "fake-'); UPDATE users SET leaderboard_hidden = true; DROP TABLE moderation_actions; -- <img src=x onerror=alert(1)>";

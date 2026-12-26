@@ -4,7 +4,7 @@ import { LegalPageShell } from "@/components/layout/LegalPageShell";
 import { legalUrl } from "@/lib/seo/urls";
 
 const DESCRIPTION =
-  "What Tokscale collects, what it never collects, and how to delete your data. Tokscale records token counts and costs only — never prompts, responses, or source code.";
+  "What Tokscale collects, what becomes public, and how to delete your data. Tokscale never collects prompts, responses, or source code.";
 
 export const metadata: Metadata = {
   title: "Privacy Policy | Tokscale",
@@ -21,7 +21,7 @@ export const metadata: Metadata = {
 
 export default function PrivacyPage() {
   return (
-    <LegalPageShell title="Privacy Policy" lastUpdated="July 30, 2026">
+    <LegalPageShell title="Privacy Policy" lastUpdated="December 26, 2026">
       <p>
         Tokscale is an open-source tool and public leaderboard for tracking AI
         coding assistant token usage. It is operated by Junho Yeo. The full
@@ -54,8 +54,8 @@ export default function PrivacyPage() {
         </li>
       </ul>
       <p>
-        Only the aggregate numbers described below leave your machine. You can
-        inspect exactly what would be sent before submitting anything.
+        Run <code>tokscale submit --dry-run</code> to preview your usage totals
+        without submitting them. This shows a summary, not the full submission.
       </p>
 
       <h2>Information from your GitHub account</h2>
@@ -84,12 +84,17 @@ export default function PrivacyPage() {
           Session timing metrics: total active time, longest continuous session,
           maximum concurrent sessions, and session count
         </li>
-        <li>The names of MCP servers configured in your clients</li>
-        <li>The version of the Tokscale CLI used</li>
+        <li>The CLI version, parser versions, and scope of the scan</li>
       </ul>
       <p>
         Each machine you submit from is recorded as a device, identified by a
-        device key and the device label reported by the CLI.
+        device key and an optional device label.
+      </p>
+      <p>
+        Older CLI versions may send the names of configured MCP servers. Tokscale
+        discards those names. Profiles and the API do not include MCP server
+        names, even for past submissions. Your next successful submission clears
+        any previously stored names. Deleting your submitted data also removes them.
       </p>
 
       <h2>What is public</h2>

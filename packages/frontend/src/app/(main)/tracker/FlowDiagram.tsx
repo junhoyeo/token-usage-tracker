@@ -70,7 +70,7 @@ export function FlowDiagram({ agents }: { agents: SupportedAgent[] }) {
           <StepTitle>Your public profile</StepTitle>
           <StepBody>
             Sign in with GitHub once, then submit, or let your scheduler submit every 24 hours. Add{" "}
-            <InlineCode>--dry-run</InlineCode> to preview the payload first. Your profile lives at{" "}
+            <InlineCode>--dry-run</InlineCode> to preview your usage totals first. Your profile lives at{" "}
             <Nowrap>tokscale.ai/u/your-username</Nowrap>.
           </StepBody>
           <Commands>

@@ -92,7 +92,8 @@ describe("local viewer day breakdown", () => {
 
 describe("local viewer statistics", () => {
   it("lists the export's totals, streaks and clients", () => {
-    render(<StatsPanel data={localExport()} mcpServers={["github", "linear"]} />);
+    const legacyProps = { data: localExport(), mcpServers: ["private-tool"] };
+    render(<StatsPanel {...legacyProps} />);
     const panel = screen.getByRole("region", { name: "Statistics" });
     for (const label of ["Total cost", "Total tokens", "Active days", "Avg / day", "Current streak", "Longest streak", "Best day", "Models"]) {
       expect(within(panel).getByText(label)).toBeTruthy();
@@ -103,6 +104,6 @@ describe("local viewer statistics", () => {
       "claude",
       "codex",
     ]);
-    expect(screen.getByRole("list", { name: "MCPs" }).textContent).toContain("linear");
+    expect(panel.outerHTML).not.toContain("private-tool");
   });
 });
