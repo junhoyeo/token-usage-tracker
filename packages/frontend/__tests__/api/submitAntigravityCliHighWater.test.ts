@@ -682,6 +682,50 @@ describe("POST /api/submit Antigravity family high-water", () => {
     expect(storedTokens(store)).toBe(260_000);
   });
 
+  it("credits extension growth once after a lossless CLI transcript fallback", async () => {
+    const store = newStore();
+    const submit = async (output: number, reasoning: number, expected: number) => {
+      const body = submissionBody("antigravity-cli", [
+        { date: "2026-08-07", tokens: 100, messages: 1 },
+      ]);
+      body.scanScope.parserVersions = Object.fromEntries(
+        ANTIGRAVITY_FAMILY.map((client) => [client, SUPPORTED_VERSIONED_PARSERS[client]]),
+      );
+      const clients = body.contributions[0].clients;
+      const cli = clients[0];
+      cli.cost = 1;
+      cli.tokens.output = output;
+      cli.tokens.reasoning = reasoning;
+      if (reasoning === 0) {
+        body.summary.clients.push("antigravity-extension");
+        clients.push({
+          ...cli,
+          client: "antigravity-extension",
+          tokens: { ...cli.tokens, output: 5 },
+        });
+      }
+
+      installTx(store);
+      mockSubmit(body);
+      const response = await post(body);
+      expect(response.status).toBe(200);
+      expect((await response.json()).metrics.totalTokens).toBe(expected);
+      expect(storedTokens(store)).toBe(expected);
+    };
+
+    await submit(20, 10, 130);
+    await submit(29, 0, 130);
+    expect(store.days[0].sourceBreakdown["antigravity-cli"]).toMatchObject({
+      output: 20, reasoning: 10,
+    });
+    await submit(30, 0, 235);
+    expect(store.days[0].sourceBreakdown).toMatchObject({
+      "antigravity-cli": { output: 30, reasoning: 0, tokens: 130 },
+      "antigravity-extension": { tokens: 105 },
+    });
+    await submit(30, 0, 235);
+  });
+
   it("reports the deficit when the store ages history out from under the high-water", async () => {
     const store = newStore();
     installTx(store);
