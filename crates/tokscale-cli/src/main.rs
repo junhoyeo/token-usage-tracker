@@ -6944,6 +6944,7 @@ fn serve_reports(
         move || serve_hourly(&home_dir, &clients)
     };
     let no_home = home_dir.is_none();
+    let selected = clients.clone();
     let usage = move || {
         // Limits come from the providers, for the accounts signed in on this computer.
         anyhow::ensure!(no_home, "limits do not support --home");
@@ -6951,7 +6952,7 @@ fn serve_reports(
             !tokscale_core::network::is_offline(),
             "limits are not requested with --offline"
         );
-        serve_usage()
+        serve_usage(selected.as_deref())
     };
     let sessions = move || {
         // The session loader reads the real home only, like `tokscale sessions`.
@@ -7032,10 +7033,8 @@ fn serve_body(body: Vec<u8>) -> commands::serve::Report {
     }
 }
 
-fn serve_usage() -> Result<commands::serve::Report> {
-    use commands::usage::{fetch_all_report_with_intent, UsageFetchIntent};
-
-    let report = fetch_all_report_with_intent(UsageFetchIntent::CliReadOnly);
+fn serve_usage(clients: Option<&[String]>) -> Result<commands::serve::Report> {
+    let report = commands::usage::fetch_report_for_clients(clients);
     let empty_handed = report.outputs.is_empty() && !report.diagnostics.is_empty();
     Ok(commands::serve::Report {
         empty_handed,

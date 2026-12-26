@@ -18,7 +18,7 @@ tokscale serve enable --qr
 | `--bind <IP:PORT>` | `127.0.0.1:17425`, or found automatically with `--qr` or `enable` | Address to listen on. Repeat it to add another. |
 | `--url <HTTPS_URL>` | none | Address of your own HTTPS reverse proxy, shown for pairing. See [HTTPS](#https). |
 | `--interval <SECONDS>` | `10` | Time between usage checks while a device is connected, from 5 to 3600. |
-| `--client <CLIENTS>` | your default clients | Share only these clients. |
+| `--client <CLIENTS>` | your default clients | Share only these clients, including their [limits](#routes). |
 | `--qr` | off | Show the addresses and access token as text and a QR code. |
 | `--titles` | off | Include session titles. They can quote your prompts. |
 | `--reset-token` | off | Replace the access token. Existing devices must pair again. While background sharing is on, pass it to `enable`. |
@@ -103,7 +103,9 @@ The server keeps its own copy of the parsed sessions, in the `cache/serve` folde
 
 When the last check is older than that, such as after the computer slept, `/v1/graph` waits for a new scan, which can take many seconds with a large history. A device that would rather show the last report meanwhile sends `Cache-Control: max-stale`, or `max-stale=<seconds>` for a limit. An older report then comes at once with `tokscale-checking: true` and its age in seconds in `Age`. `/v1/events` always answers at once: `checking` is `true` in the first status, and another status follows when the scan ends.
 
-`/v1/usage`, `/v1/sessions`, and `/v1/hourly` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, sessions are scanned at most once a minute, and hours at most every 5 minutes. They use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. A failure counts as a read, so the next request waits for the same interval. Limits are not available with `--offline` or `--home`. `routes` in `/v1/health` lists what this version can share.
+`/v1/usage`, `/v1/sessions`, and `/v1/hourly` are read only when a device asks for them. Limits are asked from each provider at most every 15 minutes, sessions are scanned at most once a minute, and hours at most every 5 minutes. They use `ETag` like `/v1/graph`. If a refresh fails, the last result is sent with a `tokscale-stale: true` header. A failure counts as a read, so the next request waits for the same interval. Limits are not available with `--offline` or `--home`. With `--client` or default clients set, only the providers of those clients are asked. A provider that several clients can use, such as Z.ai, MiniMax, OpenCode Go or OpenRouter, is then left out.
+
+`routes` in `/v1/health` lists what this version can share.
 
 A provider that is set up but could not be read, for example because its sign-in expired, is sent as `{"provider": "Claude", "metrics": [], "unavailable": true}`. The reason is not sent; `tokscale usage` shows it on the computer.
 
