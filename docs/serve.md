@@ -21,7 +21,7 @@ tokscale serve enable --qr
 | `--client <CLIENTS>` | your default clients | Share only these clients, including their [limits](#routes). |
 | `--qr` | off | Show the addresses and access token as text and a QR code. |
 | `--titles` | off | Include session titles. They can quote your prompts. |
-| `--reset-token` | off | Replace the access token. Existing devices must pair again. While background sharing is on, pass it to `enable`. |
+| `--reset-token` | off | Replace the access token. Existing devices must pair again. While background sharing is on, pass it to `enable`. It is refused while `tokscale serve` runs in another terminal, which would keep accepting the old token. |
 
 `tokscale serve enable` takes the same options.
 

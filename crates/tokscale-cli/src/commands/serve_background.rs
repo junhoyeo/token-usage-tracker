@@ -324,6 +324,10 @@ pub fn enable(args: ServeArgs) -> Result<()> {
         windows_add_command(&store.executable_path(), custom_config_dir().as_deref())?;
     }
     ensure_registered_here(&store)?;
+    let reset = args
+        .reset_token
+        .then(|| serve::lock_token_for_reset(&serve::token_path()))
+        .transpose()?;
     store.stop(unregister)?;
 
     let state = Background {
@@ -346,6 +350,8 @@ pub fn enable(args: ServeArgs) -> Result<()> {
     };
     let started = (|| {
         let token = serve::load_or_create_token(&serve::token_path(), args.reset_token)?;
+        // The background server waits for this before it reads the token.
+        drop(reset);
         let executable = store.install_executable()?;
         store.write_state(&state)?;
         register(&executable, &store.log_path())?;

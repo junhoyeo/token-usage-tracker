@@ -9,6 +9,7 @@
 //! submit and delete usage, which a device that only displays it must not hold.
 
 use std::convert::Infallible;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+
+use super::autosubmit::is_lock_contention;
 
 const DEFAULT_PORT: u16 = 17425;
 const DEFAULT_INTERVAL_SECS: u64 = 10;
@@ -754,6 +757,52 @@ pub(super) fn token_path() -> PathBuf {
     crate::paths::get_config_dir().join(TOKEN_FILE)
 }
 
+fn open_token_lock(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path = path.with_extension("lock");
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("Could not open {}", path.display()))
+}
+
+/// The token, and a lock that keeps it from being replaced until it is dropped.
+fn use_token(path: &Path) -> Result<(String, File)> {
+    let lock = open_token_lock(path)?;
+    fs2::FileExt::lock_shared(&lock).context("Could not lock the access token")?;
+    Ok((load_or_create_token(path, false)?, lock))
+}
+
+/// Fails while a server started with `tokscale serve` runs, because it would keep
+/// accepting the token it read. No server reads the token until the lock is dropped.
+pub(super) fn lock_token_for_reset(path: &Path) -> Result<File> {
+    let lock = open_token_lock(path)?;
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(lock),
+        Err(error) if is_lock_contention(&error) => anyhow::bail!(
+            "`tokscale serve` is running in another terminal and would keep accepting the current token. Stop it there first, then reset the token"
+        ),
+        Err(error) => Err(error).context("Could not lock the access token"),
+    }
+}
+
+/// Like [`lock_token_for_reset`], and also fails while a background server runs. That
+/// one takes its own lock before it reads the token, so one that starts meanwhile is
+/// seen here or reads the new token.
+pub(super) fn lock_unused_token(path: &Path, background: impl Fn() -> bool) -> Result<File> {
+    let lock = lock_token_for_reset(path)?;
+    anyhow::ensure!(
+        !background(),
+        "Background sharing is on. Replace its token with `tokscale serve enable --reset-token`"
+    );
+    Ok(lock)
+}
+
 pub(super) fn load_or_create_token(path: &Path, reset: bool) -> Result<String> {
     if !reset {
         match std::fs::read(path) {
@@ -910,7 +959,9 @@ async fn follow_addresses(
             // A new address can take a moment to become usable; the next look tries again.
             if let Ok(listener) = TcpListener::bind(address).await {
                 known.push(address);
-                listeners.push((listener, address));
+                // The system chooses the port when `address` asks for port 0.
+                let bound = listener.local_addr().unwrap_or(address);
+                listeners.push((listener, bound));
             }
         }
         if !listeners.is_empty() {
@@ -935,11 +986,10 @@ fn start(reports: Reports, interval: Duration, token: String) -> (Arc<Server>, A
 }
 
 pub fn run(args: ServeArgs, reports: Reports) -> Result<()> {
-    // The background server would keep accepting the token it started with.
-    anyhow::ensure!(
-        !args.reset_token || !super::serve_background::is_running(),
-        "Background sharing is on. Replace its token with `tokscale serve enable --reset-token`"
-    );
+    if args.reset_token {
+        // First, because an address in use would otherwise be the only error shown.
+        lock_unused_token(&token_path(), super::serve_background::is_running)?;
+    }
     // Only addresses found automatically are followed; `--bind` is an exact choice.
     let shared = args.qr && args.url.is_none();
     let follow = shared && args.bind.is_empty();
@@ -964,7 +1014,12 @@ pub fn run(args: ServeArgs, reports: Reports) -> Result<()> {
             .map(TcpListener::local_addr)
             .collect::<std::io::Result<Vec<_>>>()?;
         // After listening, so a failed start does not replace the token.
-        let token = load_or_create_token(&token_path(), args.reset_token)?;
+        if args.reset_token {
+            let _lock =
+                lock_unused_token(&token_path(), super::serve_background::is_running)?;
+            load_or_create_token(&token_path(), true)?;
+        }
+        let (token, _in_use) = use_token(&token_path())?;
         print_pairing(&addresses, args.url.as_deref(), &token, args.qr)?;
         let (server, connections) = start(reports, Duration::from_secs(args.interval), token);
         if follow {
@@ -1009,7 +1064,8 @@ pub(super) fn run_background(
         bind.iter().all(|address| is_private_address(address.ip())),
         "Background sharing accepts only loopback, private network, and Tailscale addresses"
     );
-    let token = load_or_create_token(&token_path(), false)?;
+    // The caller holds the background lock, which already prevents a reset.
+    let (token, _) = use_token(&token_path())?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let (server, connections) = start(reports, interval, token);
@@ -1780,6 +1836,53 @@ mod tests {
         let replaced = load_or_create_token(&path, true).unwrap();
         assert_ne!(replaced, first);
         assert_eq!(load_or_create_token(&path, false).unwrap(), replaced);
+    }
+
+    #[test]
+    fn a_token_in_use_is_not_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join(TOKEN_FILE);
+        let (token, first) = use_token(&path).unwrap();
+        let (same, second) = use_token(&path).unwrap();
+        assert_eq!(same, token);
+
+        for server in [first, second] {
+            let refused = lock_token_for_reset(&path).unwrap_err().to_string();
+            assert!(refused.contains("another terminal"), "{refused}");
+            drop(server);
+        }
+        let refused = lock_unused_token(&path, || true).unwrap_err().to_string();
+        assert!(refused.contains("Background sharing is on"), "{refused}");
+
+        let lock = lock_unused_token(&path, || false).unwrap();
+        let replaced = load_or_create_token(&path, true).unwrap();
+        // A server that starts during the reset waits, then reads the new token.
+        let starting = {
+            let path = path.clone();
+            std::thread::spawn(move || use_token(&path).unwrap().0)
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!starting.is_finished());
+        drop(lock);
+        assert_eq!(starting.join().unwrap(), replaced);
+        assert_ne!(replaced, token);
+    }
+
+    #[tokio::test]
+    async fn a_port_chosen_by_the_system_is_reported() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let follow = follow_addresses(
+            Vec::new(),
+            Duration::from_millis(5),
+            || vec!["127.0.0.1:0".parse().unwrap()],
+            |listeners| sender.send(listeners).unwrap(),
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(100), follow).await;
+        let listeners = receiver.try_recv().unwrap();
+        let (listener, address) = &listeners[0];
+        assert_ne!(address.port(), 0);
+        assert_eq!(listener.local_addr().unwrap(), *address);
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
