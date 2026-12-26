@@ -17,6 +17,7 @@ interface StatsPanelProps {
   data: TokenContributionData;
   totalActiveTimeMs?: number | null;
   sessionCount?: number | null;
+  mcpServers?: string[];
 }
 
 const Container = styled.section`
@@ -166,7 +167,7 @@ function BadgeList({ label, items }: { label: string; items: string[] }) {
   );
 }
 
-export function StatsPanel({ data, totalActiveTimeMs, sessionCount }: StatsPanelProps) {
+export function StatsPanel({ data, totalActiveTimeMs, sessionCount, mcpServers }: StatsPanelProps) {
   const { summary, contributions } = data;
   const currentStreak = calculateCurrentStreak(contributions);
   const longestStreak = calculateLongestStreak(contributions);
@@ -199,6 +200,7 @@ export function StatsPanel({ data, totalActiveTimeMs, sessionCount }: StatsPanel
         </Grid>
 
         <BadgeList label="Clients" items={summary.clients} />
+        {mcpServers && mcpServers.length > 0 && <BadgeList label="MCPs" items={mcpServers} />}
       </Body>
     </Container>
   );

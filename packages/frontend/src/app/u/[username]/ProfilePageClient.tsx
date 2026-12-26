@@ -93,6 +93,7 @@ export interface ProfileData {
   updatedAt: string | null;
   clients: string[];
   models: string[];
+  mcpServers?: string[];
   /** True once any accepted submission carried a backfill provenance tag. */
   hasBackfill?: boolean;
   modelUsage?: ModelUsage[];
@@ -464,6 +465,7 @@ export default function ProfilePageClient({
                         onModelRankByChange={commitModelRankBy}
                         clients={data.clients}
                         models={data.models}
+                        mcpServers={data.mcpServers ?? []}
                         period={period}
                         customRange={customRange}
                       />
@@ -544,6 +546,7 @@ function ProfileInsights({
   onModelRankByChange,
   clients,
   models,
+  mcpServers,
   period,
   customRange,
 }: {
@@ -553,6 +556,7 @@ function ProfileInsights({
   onModelRankByChange: (next: ModelRankBy) => void;
   clients: string[];
   models: string[];
+  mcpServers: string[];
   period: ProfilePeriod;
   customRange: ReportDateRange | null;
 }) {
@@ -639,6 +643,9 @@ function ProfileInsights({
           }
           items={clients}
         />
+      )}
+      {mcpServers.length > 0 && (
+        <MetadataList label="MCP servers (latest)" items={mcpServers} />
       )}
     </InsightsPanel>
   );

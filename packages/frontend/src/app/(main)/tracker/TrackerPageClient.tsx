@@ -47,7 +47,7 @@ export const TRACKER_FAQ: TrackerFaq[] = [
   {
     question: "Does Tokscale read my prompts or code?",
     answer:
-      "It reads your agents' local session files to count tokens, but it never sends prompts, responses, code, file names, or API keys. Run tokscale submit --dry-run to preview your usage totals without submitting them.",
+      "It reads your agents' local session files to count tokens, but it never sends prompts, responses, code, file names, or API keys. Run tokscale submit --dry-run to preview usage totals, not the full list of metadata.",
   },
   {
     question: "How is cost estimated?",
@@ -147,7 +147,7 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
           <Container>
             <Header>
               <SectionTitle id="tracker-flow-title">From your logs to your profile.</SectionTitle>
-              <Lead>Tokscale runs on your machine. It shares usage and device information with tokscale.ai only when you submit.</Lead>
+              <Lead>Tokscale runs on your machine. Submitting shares usage totals and metadata, including configured MCP server names.</Lead>
             </Header>
             <FlowDiagram agents={agents} />
           </Container>
@@ -199,7 +199,7 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
         <Section aria-labelledby="tracker-data-title">
           <Container>
             <Header>
-              <SectionTitle id="tracker-data-title">Counts leave your machine. Content does not.</SectionTitle>
+              <SectionTitle id="tracker-data-title">What leaves your machine when you submit?</SectionTitle>
             </Header>
             <Ledger>
               <LedgerSide aria-labelledby="tracker-data-sends">
@@ -208,7 +208,8 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
                   <li>Daily token counts per client and model: input, output, cache, and reasoning</li>
                   <li>Estimated cost, from public list prices</li>
                   <li>Message counts and session timing, never message content</li>
-                  <li>CLI and parser versions, scan scope, a device key, and an optional device label</li>
+                  <li>The names of MCP servers configured in your clients</li>
+                  <li>Your CLI version and a device label</li>
                 </ul>
               </LedgerSide>
               <LedgerSide aria-labelledby="tracker-data-never" $never>
@@ -226,6 +227,10 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
                 <li>
                   Inspect an export in your browser with the <Link href="/local">local viewer</Link>. Nothing is
                   uploaded.
+                </li>
+                <li>
+                  MCP server names are public by default. In <Link href="/settings">Settings</Link>, you can
+                  hide individual names or all current and future names without stopping collection.
                 </li>
                 <li>
                   Delete submitted data or your whole account in <Link href="/settings">Settings</Link>.

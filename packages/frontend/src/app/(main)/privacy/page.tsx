@@ -4,7 +4,7 @@ import { LegalPageShell } from "@/components/layout/LegalPageShell";
 import { legalUrl } from "@/lib/seo/urls";
 
 const DESCRIPTION =
-  "What Tokscale collects, what becomes public, and how to delete your data. Tokscale never collects prompts, responses, or source code.";
+  "What Tokscale collects, what appears on your public profile, and how to hide or delete data.";
 
 export const metadata: Metadata = {
   title: "Privacy Policy | Tokscale",
@@ -54,8 +54,8 @@ export default function PrivacyPage() {
         </li>
       </ul>
       <p>
-        Run <code>tokscale submit --dry-run</code> to preview your usage totals
-        without submitting them. This shows a summary, not the full submission.
+        <code>tokscale submit --dry-run</code> previews usage totals without
+        uploading them. It does not list all the metadata in a submission.
       </p>
 
       <h2>Information from your GitHub account</h2>
@@ -84,17 +84,12 @@ export default function PrivacyPage() {
           Session timing metrics: total active time, longest continuous session,
           maximum concurrent sessions, and session count
         </li>
-        <li>The CLI version, parser versions, and scope of the scan</li>
+        <li>The names of configured MCP servers, even if you have not used them</li>
+        <li>The version of the Tokscale CLI used</li>
       </ul>
       <p>
         Each machine you submit from is recorded as a device, identified by a
-        device key and an optional device label.
-      </p>
-      <p>
-        Older CLI versions may send the names of configured MCP servers. Tokscale
-        discards those names. Profiles and the API do not include MCP server
-        names, even for past submissions. Your next successful submission clears
-        any previously stored names. Deleting your submitted data also removes them.
+        device key and the device label reported by the CLI.
       </p>
 
       <h2>What is public</h2>
@@ -104,6 +99,13 @@ export default function PrivacyPage() {
         not signed in. That covers your username, avatar, display name, total
         tokens and cost, contribution graph, per-client and per-model breakdown,
         your devices, and any groups you join.
+      </p>
+      <p>
+        MCP server names are public by default. In <Link href="/settings">Settings</Link>,
+        choose which names to hide from your profile and the public API. You can
+        also hide all current and future names, even before your first submission.
+        The CLI still sends the names, and Tokscale stores them for analysis.
+        Your usage totals and rank do not change.
       </p>
       <p>
         These profile pages are also listed in the Tokscale sitemap, which means

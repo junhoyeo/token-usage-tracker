@@ -591,7 +591,7 @@ describe("POST /api/submit auth path", () => {
         body: JSON.stringify({
           meta: {},
           contributions: [],
-          mcpServers: ["private-tool", "", 123, null],
+          mcpServers: ["github", "", "slack", 123, null],
         }),
       })
     );
@@ -640,8 +640,11 @@ describe("POST /api/submit auth path", () => {
         "2026-04-30",
       ]),
     );
-    expect(submissionUpdateValues).toHaveProperty("mcpServers", null);
-    expect(await response.text()).not.toContain("private-tool");
+    expect(submissionUpdateValues).toEqual(
+      expect.objectContaining({
+        mcpServers: ["github", "slack"],
+      })
+    );
     expect(mockState.revalidateTag).toHaveBeenNthCalledWith(1, "leaderboard", "max");
     expect(mockState.revalidateTag).toHaveBeenNthCalledWith(2, "user:alice", "max");
     expect(mockState.revalidateTag).toHaveBeenNthCalledWith(3, "user-rank", "max");

@@ -135,6 +135,7 @@ function createProfileData(overrides: Partial<ProfileData> = {}): ProfileData {
     updatedAt: "2026-11-27T15:12:34.201Z",
     clients: ["claude", "droid"],
     models: ["claude-opus-5-5", "glm-5-3", "swe-2-high"],
+    mcpServers: ["web"],
     modelUsage: SAMPLE_USAGE,
     contributions: [
       {
@@ -332,15 +333,6 @@ describe("ProfileModels ranking toggle", () => {
 });
 
 describe("ProfilePageClient favorite model ranking", () => {
-  it("ignores legacy MCP server names when rendering usage details", () => {
-    const data = { ...createProfileData(), mcpServers: ["private-tool"] };
-    const html = renderToStaticMarkup(
-      <ProfilePageClient initialData={data} username={data.user.username} />,
-    );
-    expect(html).toContain("Usage details");
-    expect(html).not.toContain("private-tool");
-  });
-
   it("renders cost ranking on SSR regardless of stored preference", () => {
     window.localStorage.setItem(MODEL_RANK_BY_STORAGE_KEY, "tokens");
 

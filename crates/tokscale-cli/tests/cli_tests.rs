@@ -1401,13 +1401,12 @@ fn client_scan_path(home: &Path, relative: &str) -> String {
 }
 
 /// Writes a minimal clawdboard account export to `<dir>/export.json` and
-/// includes a legacy field that must not be forwarded by `tokscale import`.
+/// returns its path, for exercising `tokscale import`.
 fn write_clawdboard_export_fixture(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("export.json");
     fs::write(
         &path,
         r#"{
-          "mcpServers": ["import-only-test-server"],
           "dailyAggregates": [
             {
               "date": "2026-05-11",
@@ -1431,6 +1430,9 @@ fn write_clawdboard_export_fixture(dir: &Path) -> std::path::PathBuf {
     path
 }
 
+/// Writes a `.claude/.mcp.json` under `home` declaring a locally configured
+/// MCP server, so tests can verify that data derived purely from an
+/// external export (e.g. `tokscale import`) does not leak it.
 fn write_local_mcp_config(home: &Path) {
     let dir = home.join(".claude");
     fs::create_dir_all(&dir).unwrap();
@@ -1439,14 +1441,6 @@ fn write_local_mcp_config(home: &Path) {
         r#"{"mcpServers":{"local-only-test-server":{"command":"echo"}}}"#,
     )
     .unwrap();
-}
-
-fn assert_no_mcp_servers(payload: &serde_json::Value) {
-    assert!(payload["summary"]["totalTokens"].as_i64().unwrap() > 0);
-    assert!(payload.get("mcpServers").is_none());
-    let json = payload.to_string();
-    assert!(!json.contains("local-only-test-server"));
-    assert!(!json.contains("import-only-test-server"));
 }
 
 fn write_codex_token_session(dir: &Path, name: &str, model: &str, input: i64, output: i64) {
@@ -2323,13 +2317,16 @@ fn test_import_submit_still_drops_a_day_a_real_transcript_covers() {
 }
 
 #[test]
-fn test_import_and_backfill_omit_local_and_legacy_mcp_servers() {
+fn test_import_does_not_leak_local_mcp_servers() {
+    // Reusing the graph/submit converter must not embed the local
+    // machine's configured MCP server names into data derived purely from
+    // a third-party clawdboard export.
     let home = TempDir::new().unwrap();
     write_local_mcp_config(home.path());
     let export_path = write_clawdboard_export_fixture(home.path());
 
     let output = cmd_with_home(home.path())
-        .args(["--no-spinner", "import", export_path.to_str().unwrap()])
+        .args(["import", export_path.to_str().unwrap()])
         .output()
         .unwrap();
 
@@ -2340,24 +2337,11 @@ fn test_import_and_backfill_omit_local_and_legacy_mcp_servers() {
     );
 
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_no_mcp_servers(&json);
-
-    let output_path = home.path().join("payload.json");
-    let (_, submitted) = submit_to_fixture(
-        home.path(),
-        &[
-            "import",
-            export_path.to_str().unwrap(),
-            "--submit",
-            "--output",
-            output_path.to_str().unwrap(),
-        ],
-        r#"{"success":true}"#.into(),
+    assert!(
+        json.get("mcpServers").is_none() || json["mcpServers"].is_null(),
+        "import output should not carry mcpServers: {json}"
     );
-    assert_eq!(submitted["provenance"]["origin"], "backfill");
-    assert_no_mcp_servers(&submitted);
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(output_path).unwrap()).unwrap();
-    assert_eq!(saved, submitted);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("local-only-test-server"));
 }
 
 #[test]
@@ -5085,14 +5069,12 @@ fn test_monthly_json_with_client_filter() {
 #[test]
 fn test_graph_json_output() {
     let tmp = create_temp_fixture_dir();
-    write_local_mcp_config(tmp.path());
     let output = cmd_with_home(tmp.path())
         .args(["graph", "--client", "opencode", "--no-spinner"])
         .output()
         .unwrap();
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_no_mcp_servers(&json);
 
     assert!(json.get("meta").is_some(), "Missing meta field");
     assert!(json.get("summary").is_some(), "Missing summary field");
@@ -7435,14 +7417,22 @@ fn test_submit_stealth_preview_shorthands_upload_without_warnings() {
     );
 }
 
-fn submit_to_fixture(
-    home: &Path,
-    args: &[&str],
-    body: String,
-) -> (std::process::Output, serde_json::Value) {
+#[test]
+fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_details() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
+    let tmp = create_temp_fixture_dir();
+    write_fake_credentials(tmp.path());
+    let warnings: Vec<String> = (1..=9)
+        .map(|day| format!("Day 2026-05-{day:02}: Preserved hermes because this same-device resubmit would reduce 1,000 tokens to {day}00."))
+        .chain([
+            "Ignored Amp changes because this snapshot cannot advance the device high-water.".to_string(),
+            "Day 2026-06-01: Preserved workbuddy because this same-device resubmit would reduce 90 tokens to 80.".to_string(),
+            "Day 2026-06-02: Preserved unrelated warning with a different format.".to_string(),
+        ])
+        .collect();
+    let body = serde_json::json!({"success":true,"warnings":warnings}).to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
@@ -7465,7 +7455,7 @@ fn submit_to_fixture(
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        let request = {
+        {
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
             let mut content_length = 0;
@@ -7483,61 +7473,24 @@ fn submit_to_fixture(
             }
             let mut request = vec![0; content_length];
             reader.read_exact(&mut request).unwrap();
-            request
-        };
+        }
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-        request
     });
 
-    let output = cmd_with_home(home)
+    let output = cmd_with_home(tmp.path())
         .env("TOKSCALE_API_URL", api)
         .env("TOKSCALE_API_TOKEN", "fixture-token")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .arg("--no-spinner")
-        .args(args)
+        .args(["--no-spinner", "submit", "--client", "opencode"])
         .output()
         .unwrap();
-    let request = server.join().unwrap();
+    server.join().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    (output, serde_json::from_slice(&request).unwrap())
-}
-
-#[test]
-fn test_submit_and_autosubmit_omit_mcp_servers() {
-    for args in [
-        ["submit", "--client", "opencode"],
-        ["autosubmit", "run", "--force"],
-    ] {
-        let home = create_temp_fixture_dir();
-        write_local_mcp_config(home.path());
-        write_settings_json(
-            home.path(),
-            r#"{"autosubmit":{"enabled":true,"clients":["opencode"]}}"#,
-        );
-        let (_, payload) = submit_to_fixture(home.path(), &args, r#"{"success":true}"#.into());
-        assert_no_mcp_servers(&payload);
-    }
-}
-
-#[test]
-fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_details() {
-    let tmp = create_temp_fixture_dir();
-    write_fake_credentials(tmp.path());
-    let warnings: Vec<String> = (1..=9)
-        .map(|day| format!("Day 2026-05-{day:02}: Preserved hermes because this same-device resubmit would reduce 1,000 tokens to {day}00."))
-        .chain([
-            "Ignored Amp changes because this snapshot cannot advance the device high-water.".to_string(),
-            "Day 2026-06-01: Preserved workbuddy because this same-device resubmit would reduce 90 tokens to 80.".to_string(),
-            "Day 2026-06-02: Preserved unrelated warning with a different format.".to_string(),
-        ])
-        .collect();
-    let body = serde_json::json!({"success":true,"warnings":warnings}).to_string();
-    let (output, _) = submit_to_fixture(tmp.path(), &["submit", "--client", "opencode"], body);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains(
