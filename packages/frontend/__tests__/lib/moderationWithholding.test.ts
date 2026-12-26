@@ -100,7 +100,7 @@ describe("ledger volume withholding", () => {
         tokens: 10_000,
         outputTokens: 5_000,
         sourceBreakdown: {
-          cursor: { tokens: 10_000, messages: 1_000 },
+          gemini: { tokens: 10_000, messages: 1_000 },
         },
       },
     ]);
@@ -354,6 +354,7 @@ describe("ledger volume withholding", () => {
     ...new Set([
       ...NON_PER_INFERENCE_MESSAGE_CLIENTS,
       "capy",
+      "cursor",
       "devin-cloud",
       "factory-cloud",
       "cc-mirror/custom",
@@ -425,7 +426,7 @@ describe("ledger volume withholding", () => {
         outputTokens: 500,
         sourceBreakdown: {
           opencode: { tokens: 1_000_000_000, messages: -5 },
-          cursor: { tokens: 1_000_000_000, messages: null },
+          pi: { tokens: 1_000_000_000, messages: null },
           gemini: { tokens: 1_000_000_000, messages: "not-a-number" as unknown as number },
         },
       },
@@ -506,7 +507,7 @@ describe("ledger volume withholding", () => {
             output: 0,
             messages: 1,
           },
-          cursor: {
+          gemini: {
             tokens: 10_000,
             messages: 1_000,
           },

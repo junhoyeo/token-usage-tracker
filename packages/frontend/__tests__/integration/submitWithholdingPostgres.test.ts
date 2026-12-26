@@ -672,6 +672,23 @@ describeWithPostgres("submission withholding PostgreSQL integration", () => {
     expect(action.reason).toBe("Under investigation");
   });
 
+  it("keeps a large Cursor billing event in totals without treating it as one inference", async () => {
+    const a = await account();
+    // The large event is only visible to the per-model check, not the client average.
+    const data = payload([
+      client("cursor", "gpt-5", tokens(1_000, 1_000, 200_000_000), 20, 1),
+      client("cursor", "auto", tokens(10_000, 500), 1, 100),
+    ]);
+    await submit(a, data);
+    const [row] = await database()`SELECT total_tokens FROM submissions WHERE user_id = ${a.id}`;
+    expect(Number(row.total_tokens)).toBe(data.summary.totalTokens);
+    expect(await hidden(a)).toBe(false);
+    expect(await getModerationHistory(a.id)).toHaveLength(0);
+    const flags = await signals(a);
+    expect(flags).not.toContain("usageLimit");
+    expect(flags).not.toContain("tokensPerMessage");
+  });
+
   it("keeps a 200M-token count-neutral Droid fragment visible alongside a 1-message OpenCode contribution on the same day or across devices", async () => {
     const sameDayAccount = await account();
     await submit(sameDayAccount, payload([
