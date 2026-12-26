@@ -1,18 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "nextjs-toploader/app";
-import {
-  RiArrowRightUpLine,
-  RiComputerLine,
-  RiDatabase2Line,
-  RiEyeLine,
-  RiKey2Line,
-  RiUser3Line,
-} from "@remixicon/react";
-import { settingsPath, settingsSection, settingsSections, type SettingsSection } from "@/lib/settingsSections";
-import { Notice, Tab, TabList, TabPanel, Tabs } from "@/components/boardui";
+import { settingsPath, settingsSection, type SettingsSection } from "@/lib/settingsSections";
+import { Notice } from "@/components/boardui";
+import { SettingsFrame } from "./SettingsFrame";
 import board from "@/components/boardui/board.module.css";
 import { PublicFooter } from "@/components/layout/PublicFooter";
 import { Navigation } from "@/components/layout/Navigation";
@@ -21,14 +13,6 @@ import { DevicesPanel, TokensPanel, type ApiToken, type SettingsDevice } from ".
 import { DataPanel } from "./DataPanel";
 import { HiddenUsageSection } from "./HiddenUsageSection";
 import styles from "./Settings.module.css";
-
-const sections = {
-  account: { label: "Account", icon: RiUser3Line },
-  visibility: { label: "Visibility", icon: RiEyeLine },
-  devices: { label: "Devices", icon: RiComputerLine },
-  tokens: { label: "API tokens", icon: RiKey2Line },
-  data: { label: "Data", icon: RiDatabase2Line },
-};
 
 function currentSection() {
   return settingsSection(new URLSearchParams(window.location.search).get("section"));
@@ -67,8 +51,8 @@ export default function SettingsClient() {
 
   useEffect(() => {
     let cancelled = false;
-    const restoreTab = () => setActive(currentSection());
-    window.addEventListener("popstate", restoreTab);
+    const restoreSection = () => setActive(currentSection());
+    window.addEventListener("popstate", restoreSection);
 
     async function loadSettings() {
       try {
@@ -85,7 +69,7 @@ export default function SettingsClient() {
           fetchDevices(owner.username).catch(() => null),
         ]);
         if (cancelled) return;
-        restoreTab();
+        restoreSection();
         setUser(owner);
         setTokens(loadedTokens ?? []);
         setDevices(loadedDevices ?? []);
@@ -98,7 +82,7 @@ export default function SettingsClient() {
     void loadSettings();
     return () => {
       cancelled = true;
-      window.removeEventListener("popstate", restoreTab);
+      window.removeEventListener("popstate", restoreSection);
     };
   }, [push]);
 
@@ -106,46 +90,35 @@ export default function SettingsClient() {
     <div className="service-page-shell">
       <Navigation />
       <main id="main-content" className={`${board.theme} ${styles.main}`}>
-        <header className={styles.titleRow}>
-          <h1>Settings</h1>
-          {user && (
-            <Link className={styles.profileLink} href={`/u/${encodeURIComponent(user.username)}`} prefetch={false}>
-              View profile <RiArrowRightUpLine size={17} aria-hidden />
-            </Link>
-          )}
-        </header>
         {!user ? (
           <div className={styles.loading} role="status">Loading settings...</div>
         ) : (
-          <Tabs selectedKey={active} onSelectionChange={(key) => chooseSection(settingsSection(String(key)))}>
-            <TabList label="Settings">
-              {settingsSections.map((id) => {
-                const count = id === "devices" && !failed.devices ? devices.length
-                  : id === "tokens" && !failed.tokens ? tokens.length : undefined;
-                return (
-                  <Tab key={id} id={id} icon={sections[id].icon} count={count}>
-                    {sections[id].label}
-                  </Tab>
-                );
-              })}
-            </TabList>
-            <TabPanel id="account" shouldForceMount>
+          <SettingsFrame
+            username={user.username}
+            active={active}
+            onSelect={chooseSection}
+            counts={{
+              devices: failed.devices ? undefined : devices.length,
+              tokens: failed.tokens ? undefined : tokens.length,
+            }}
+          >
+            <div className={styles.panel} hidden={active !== "account"}>
               <AccountPanel user={user} onUserChange={setUser} onManage={() => chooseSection("visibility")} />
-            </TabPanel>
-            <TabPanel id="visibility" shouldForceMount>
+            </div>
+            <div className={styles.panel} hidden={active !== "visibility"}>
               <HiddenUsageSection key={dataVersion} />
-            </TabPanel>
-            <TabPanel id="devices" shouldForceMount>
+            </div>
+            <div className={styles.panel} hidden={active !== "devices"}>
               {failed.devices
                 ? <Notice tone="error">Could not load devices. Refresh the page to try again.</Notice>
                 : <DevicesPanel devices={devices} setDevices={setDevices} />}
-            </TabPanel>
-            <TabPanel id="tokens" shouldForceMount>
+            </div>
+            <div className={styles.panel} hidden={active !== "tokens"}>
               {failed.tokens
                 ? <Notice tone="error">Could not load API tokens. Refresh the page to try again.</Notice>
                 : <TokensPanel tokens={tokens} setTokens={setTokens} active={active === "tokens"} />}
-            </TabPanel>
-            <TabPanel id="data">
+            </div>
+            {active === "data" && (
               <DataPanel
                 onDataDeleted={() => {
                   setDevices([]);
@@ -153,8 +126,8 @@ export default function SettingsClient() {
                   setDataVersion((version) => version + 1);
                 }}
               />
-            </TabPanel>
-          </Tabs>
+            )}
+          </SettingsFrame>
         )}
       </main>
       <PublicFooter />

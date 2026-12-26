@@ -2,19 +2,11 @@
 
 /**
  * BoardUI (MIT), adapted from application/settings/settings-rows and the
- * button, input, switch and tabs primitives. See NOTICES.txt. The styling
+ * button, input and switch primitives. See NOTICES.txt. The styling
  * is scoped to this surface rather than installing Tailwind's global reset.
  */
 import type { ComponentPropsWithRef, ComponentType, ReactNode } from "react";
 import { Switch as AriaSwitch, type SwitchProps } from "react-aria-components/Switch";
-import {
-  Tabs as AriaTabs,
-  Tab as AriaTab,
-  TabList as AriaTabList,
-  TabPanel as AriaTabPanel,
-  type TabsProps,
-  type TabPanelProps,
-} from "react-aria-components/Tabs";
 import styles from "./board.module.css";
 
 function cx(...classes: (string | undefined | false)[]) {
@@ -127,34 +119,4 @@ export function Switch({ className, children, ...props }: Omit<SwitchProps, "chi
       {children != null && <span>{children}</span>}
     </AriaSwitch>
   );
-}
-
-export function Tabs({ children, className, ...props }: Omit<TabsProps, "className" | "children"> & Block) {
-  return <AriaTabs className={cx(styles.tabs, className)} {...props}>{children}</AriaTabs>;
-}
-
-export function TabList({ label, children, className }: Block & { label: string }) {
-  return (
-    <AriaTabList aria-label={label} className={cx(styles.tabList, className)}>
-      {children}
-    </AriaTabList>
-  );
-}
-
-export function Tab({ id, children, icon: Icon, count, className }: Block & {
-  id: string;
-  icon: IconComponent;
-  count?: number;
-}) {
-  return (
-    <AriaTab id={id} className={cx(styles.tab, className)}>
-      <Icon className={styles.icon} aria-hidden />
-      <span>{children}</span>
-      {count != null && <span aria-hidden="true" className={styles.count}>{count}</span>}
-    </AriaTab>
-  );
-}
-
-export function TabPanel({ className, ...props }: Omit<TabPanelProps, "className"> & { className?: string }) {
-  return <AriaTabPanel {...props} className={cx(styles.panel, className)} />;
 }

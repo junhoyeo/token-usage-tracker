@@ -5,7 +5,8 @@ Source: https://github.com/BoardUI/boardui/tree/8190cb4318307e7c3ed193e2a6bc6c18
 
 Adapted from the public MIT distribution: components/application/settings/settings-rows.tsx,
 components/base/buttons/button.tsx, components/base/switch/switch.tsx,
-components/base/tabs/tabs.tsx, components/base/input/input.tsx and styles/theme.css.
+components/application/settings/settings-modal.tsx (navigation rail),
+components/base/input/input.tsx and styles/theme.css.
 The local implementation uses scoped CSS modules, Tokscale tokens and React Aria.
 
 MIT License

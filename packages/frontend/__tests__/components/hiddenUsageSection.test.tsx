@@ -153,7 +153,11 @@ describe("HiddenUsageSection", () => {
       mcp: { names: ["Docs"], hidden: [], hideAll: false },
     }));
     const filter = await screen.findByRole("searchbox", { name: "Filter models" });
+    const list = screen.getByRole("group", { name: "Models" });
+    list.scrollTop = 160;
     fireEvent.change(filter, { target: { value: "MODEL-19" } });
+    expect(list.scrollTop).toBe(0);
+    expect(screen.getByText("1 of 21")).toBeTruthy();
     expect(screen.queryByText("model-1")).toBeNull();
     expect(screen.getByText("10 tokens · $1.00 · Claude Code")).toBeTruthy();
     expect(visibility("model old-model").checked).toBe(false);

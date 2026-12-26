@@ -184,8 +184,15 @@ export function AccountPanel({ user, onUserChange, onManage }: {
                 <span>@{user.username}</span>
               </div>
             </div>
-            <Button variant="secondary" leadingIcon={RiRefreshLine} disabled={busy} onClick={handleSyncGitHubProfile}>
-              {isSyncingProfile ? "Syncing..." : "Sync from GitHub"}
+            <Button
+              variant="secondary"
+              leadingIcon={RiRefreshLine}
+              aria-label={isSyncingProfile ? "Syncing..." : "Sync from GitHub"}
+              aria-busy={isSyncingProfile}
+              disabled={busy}
+              onClick={handleSyncGitHubProfile}
+            >
+              {isSyncingProfile ? "Syncing..." : <>Sync<span className={styles.syncSource}> from GitHub</span></>}
             </Button>
           </div>
           {profileSyncError && <Notice tone="error">{profileSyncError}</Notice>}

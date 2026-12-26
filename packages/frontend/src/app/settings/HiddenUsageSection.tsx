@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { RiServerLine } from "@remixicon/react";
+import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { RiSearchLine, RiServerLine } from "@remixicon/react";
 import { Button, Input, Notice, SettingsGroup, SettingsRow, Switch } from "@/components/boardui";
 import { SOURCE_DISPLAY_NAMES } from "@/lib/constants";
 import { mcpNameKey, type McpVisibility } from "@/lib/hiddenUsage/mcp";
@@ -47,7 +47,7 @@ function draftFrom(data: HiddenUsageResponse | null) {
 
 type Kind = keyof HiddenLists | "mcp";
 
-const FILTER_THRESHOLD = 12;
+const FILTER_THRESHOLD = 6;
 const lists = {
   mcp: { title: "MCP server names", filter: "Filter MCP server names", item: "MCP server" },
   clients: { title: "Clients", filter: "Filter clients", item: "client" },
@@ -110,6 +110,7 @@ function VisibilityList({ kind, entries, hidden, hideAll, isSaving, onChange }: 
   onChange: (key: string, isPublic: boolean) => void;
 }) {
   const [filter, setFilter] = useState("");
+  const list = useRef<HTMLDivElement>(null);
   const searchable = entries.length > FILTER_THRESHOLD;
   const query = searchable ? filter.trim().toLowerCase() : "";
   const { title, filter: placeholder, item } = lists[kind];
@@ -124,7 +125,7 @@ function VisibilityList({ kind, entries, hidden, hideAll, isSaving, onChange }: 
   function renderEntry({ key, name, detail }: Entry) {
     const isPublic = !hideAll && !hidden.has(key);
     return (
-      <SettingsRow key={key} label={name} description={detail}>
+      <SettingsRow key={key} className={styles.entry} label={name} description={detail}>
         <Switch
           className={styles.visibility}
           aria-label={`Show ${item} ${name} publicly`}
@@ -142,16 +143,25 @@ function VisibilityList({ kind, entries, hidden, hideAll, isSaving, onChange }: 
     <>
       {searchable && (
         <SettingsRow>
-          <Input
-            type="search"
-            aria-label={placeholder}
-            placeholder={placeholder}
-            value={filter}
-            onChange={(event) => setFilter(event.target.value)}
-          />
+          <div className={styles.search}>
+            <RiSearchLine size={17} aria-hidden />
+            <Input
+              type="search"
+              aria-label={placeholder}
+              placeholder={placeholder}
+              value={filter}
+              onChange={(event) => {
+                setFilter(event.target.value);
+                if (list.current) list.current.scrollTop = 0;
+              }}
+            />
+            <span aria-live="polite" aria-atomic="true">
+              {query ? `${results.length} of ${entries.length}` : `${entries.length} total`}
+            </span>
+          </div>
         </SettingsRow>
       )}
-      <div className={styles.list} role="group" aria-label={title}>
+      <div ref={list} className={styles.list} role="group" aria-label={title}>
         {!results.length && <SettingsRow>No matches found.</SettingsRow>}
         {results.map(renderEntry)}
         {otherHidden.length > 0 && <p className={styles.otherHidden}>Other hidden models</p>}
@@ -172,6 +182,7 @@ export function HiddenUsageSection() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const toolbar = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -275,37 +286,19 @@ export function HiddenUsageSection() {
   const usageDescription =
     "Your profile groups hidden clients and models under “Hidden by owner.” Your totals, ranks and submitted data stay the same.";
 
-  return (
-    <>
-      {isDirty && (
-        <div className={styles.toolbar}>
-          <div className={styles.actions}>
-            <span>Save applies to all visibility changes.</span>
-            <div className={styles.buttons}>
-              <Button
-                variant="ghost"
-                size="small"
-                disabled={isSaving}
-                onClick={() => editDraft(draftFrom(data))}
-              >
-                Undo changes
-              </Button>
-              <Button size="small" disabled={isSaving} onClick={save}>
-                {isSaving ? "Saving..." : "Save visibility"}
-              </Button>
-            </div>
-          </div>
-          {data.mcp.hideAll && !draft.hideAllMcp && (
-            <Notice tone="error">
-              Saving makes all current and future names public except those you hide individually,
-              even when a filter is active.
-            </Notice>
-          )}
-          {saveError && <Notice tone="error">{saveError}</Notice>}
-        </div>
-      )}
-      {message && <Notice className={styles.toolbar} tone="success">{message}</Notice>}
+  // Let native focus scrolling and the first dirty render finish before checking the sticky bar.
+  function revealControl({ target }: SyntheticEvent) {
+    if (!(target instanceof HTMLInputElement)) return;
+    const control = target.closest("label") ?? target;
+    requestAnimationFrame(() => {
+      if (!toolbar.current || !control.isConnected) return;
+      const overlap = control.getBoundingClientRect().bottom - toolbar.current.getBoundingClientRect().top;
+      if (overlap > 0) window.scrollBy(0, overlap + 8);
+    });
+  }
 
+  return (
+    <div className={styles.section} onFocusCapture={revealControl} onChangeCapture={revealControl}>
       <SettingsGroup
         title={lists.mcp.title}
         description="MCP server names are public by default. Tokscale still collects hidden names for analytics."
@@ -345,6 +338,39 @@ export function HiddenUsageSection() {
       {!entries.clients.length && !entries.models.length && (
         <p className={styles.empty}>No clients or models submitted yet.</p>
       )}
-    </>
+
+      {isDirty && (
+        <div ref={toolbar} className={styles.toolbar}>
+          {data.mcp.hideAll && !draft.hideAllMcp && (
+            <Notice tone="error">
+              Saving makes all current and future names public except those you hide individually,
+              even when a filter is active.
+            </Notice>
+          )}
+          {saveError && <Notice tone="error">{saveError}</Notice>}
+          <div className={styles.actions}>
+            <span>Save applies to all visibility changes.</span>
+            <div className={styles.buttons}>
+              <Button
+                variant="ghost"
+                size="small"
+                disabled={isSaving}
+                onClick={() => editDraft(draftFrom(data))}
+              >
+                Undo changes
+              </Button>
+              <Button size="small" disabled={isSaving} onClick={save}>
+                {isSaving ? "Saving..." : "Save visibility"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+      {message && (
+        <div ref={toolbar} className={styles.toolbar}>
+          <Notice tone="success">{message}</Notice>
+        </div>
+      )}
+    </div>
   );
 }

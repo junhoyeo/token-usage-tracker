@@ -1,8 +1,29 @@
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+
+.section :is(input, label) { scroll-margin-block-start: 64px; }
+
 .toolbar {
-  padding: 10px 14px;
+  position: sticky;
+  inset-block-end: max(8px, env(safe-area-inset-bottom));
+  z-index: 2;
+  padding: 9px 12px;
   border-radius: 14px;
-  border: 1px solid var(--board-hairline);
+  border: 1px solid var(--board-outline);
   background: var(--board-raised);
+  box-shadow: 0 6px 20px #0003;
+}
+
+.toolbar [role="status"] { padding: 0; }
+.toolbar [role="alert"] {
+  padding: 0;
+  margin-bottom: 8px;
+  max-block-size: 26dvh;
+  overflow-y: auto;
 }
 
 .actions,
@@ -26,12 +47,48 @@
   justify-content: flex-end;
 }
 
+.search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--board-subtle);
+}
+
+.search svg {
+  position: absolute;
+  inset-inline-start: 11px;
+  pointer-events: none;
+}
+
+.search input { padding-inline-start: 35px; }
+.search > span {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .visibility { flex-direction: row-reverse; }
+.visibility > span:last-child { min-width: 44px; text-align: end; }
 
 .list {
   min-width: 0;
-  max-height: min(22rem, 46dvh);
+  max-block-size: calc(6 * var(--board-row-height));
   overflow-y: auto;
+  scrollbar-width: thin;
+  border-end-end-radius: 15px;
+  /* Local covers hide each fixed shadow when that edge is reached. */
+  background:
+    linear-gradient(var(--board-surface) 50%, transparent) top / 100% 24px no-repeat local,
+    linear-gradient(to top, var(--board-surface) 50%, transparent) bottom / 100% 24px no-repeat local,
+    radial-gradient(farthest-side at 50% 0, #0006, transparent) top / 100% 12px no-repeat scroll,
+    radial-gradient(farthest-side at 50% 100%, #0006, transparent) bottom / 100% 12px no-repeat scroll;
+}
+
+.list:first-child { border-start-end-radius: 15px; }
+
+.list .entry {
+  padding-block: 6px;
 }
 
 .otherHidden {
@@ -39,20 +96,16 @@
   border-bottom: 1px solid var(--board-hairline);
 }
 
-@media (min-height: 580px) {
-  .toolbar {
-    /* Allow 8px below the fixed 56px navigation bar. */
-    position: sticky;
-    top: 64px;
-    z-index: 2;
-    max-height: 26dvh;
-    overflow-y: auto;
-  }
+@media (max-height: 640px) {
+  .list { max-block-size: calc(4 * var(--board-row-height)); }
+}
 
-  .toolbar ~ section :is(input, label) { scroll-margin-block-start: calc(26dvh + 72px); }
+@media (max-width: 400px) {
+  .search > span { display: none; }
 }
 
 @media (max-width: 540px) {
+  .list .entry { padding-block: 9px; }
   .toolbar { padding-inline: 10px; }
   .buttons { width: 100%; }
   .buttons button { flex: 1 1 auto; }
