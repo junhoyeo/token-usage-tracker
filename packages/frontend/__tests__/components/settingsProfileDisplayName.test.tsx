@@ -11,10 +11,10 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockPush = vi.fn();
-const mockRouter = { push: mockPush };
 
 vi.mock("nextjs-toploader/app", () => ({
-  useRouter: () => mockRouter,
+  // The wrapper creates a new router object each render but memoizes push.
+  useRouter: () => ({ push: mockPush }),
 }));
 
 vi.mock("@/components/layout/Navigation", () => ({
@@ -37,6 +37,7 @@ import SettingsClient from "@/app/settings/SettingsClient";
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -128,6 +129,39 @@ function mockSettingsFetch(options: {
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
+
+describe("SettingsClient loading", () => {
+  it("loads the session, tokens, and devices only once across rerenders", async () => {
+    const fetchMock = mockSettingsFetch();
+    const { rerender } = render(<SettingsClient />);
+
+    const input = await screen.findByLabelText("Display name");
+    fireEvent.change(input, { target: { value: "Unsaved draft" } });
+    rerender(<SettingsClient />);
+
+    for (const url of [
+      "/api/auth/session",
+      "/api/settings/tokens",
+      "/api/users/miguel/devices",
+    ]) {
+      const calls = fetchMock.mock.calls.filter(([path]) => path === url);
+      expect(calls, url).toHaveLength(1);
+    }
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it("redirects signed-out visitors without fetching account settings", async () => {
+    const fetchMock = mockSettingsFetch().mockResolvedValueOnce(
+      Response.json({ user: null }),
+    );
+    render(<SettingsClient />);
+
+    await waitFor(() => {
+      expect(mockPush).toHaveBeenCalledWith("/api/auth/github?returnTo=/settings");
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("SettingsClient profile display name editor", () => {
   it("saves a custom display name and allows resetting back to GitHub", async () => {
