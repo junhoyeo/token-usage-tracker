@@ -5201,6 +5201,14 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     }
                 }
             }
+            if client == ClientId::Pi {
+                for root in tokscale_core::scanner::pi_roam_roots(&home_dir_str, use_env_roots) {
+                    additional_paths.push(AdditionalPath {
+                        path: root.to_string_lossy().into_owned(),
+                        exists: true,
+                    });
+                }
+            }
             if client == ClientId::DevinDesktop {
                 for root in tokscale_core::scanner::devin_desktop_additional_roots(
                     &home_dir_str,

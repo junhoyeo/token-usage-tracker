@@ -372,7 +372,7 @@ pub struct PiUsageCost {
 }
 
 impl PiUsage {
-    fn reported_cost(&self) -> Option<f64> {
+    pub(crate) fn reported_cost(&self) -> Option<f64> {
         self.cost
             .as_ref()
             .and_then(|cost| cost.total)
@@ -391,7 +391,7 @@ impl PiUsage {
         self.to_breakdown_inner(false)
     }
 
-    fn to_operation_breakdown(&self) -> TokenBreakdown {
+    pub(crate) fn to_operation_breakdown(&self) -> TokenBreakdown {
         self.to_breakdown_inner(true)
     }
 
@@ -429,7 +429,7 @@ impl PiUsage {
     }
 }
 
-fn is_generated_id(value: &str) -> bool {
+pub(crate) fn is_generated_id(value: &str) -> bool {
     (value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         || (value.len() == 36
             && value.bytes().enumerate().all(|(index, byte)| {
@@ -701,7 +701,7 @@ struct PiEmittedRecord<'a> {
     uses_reported_cost: bool,
 }
 
-const PI_TOOLS_SUMMARIES_MODEL: &str = "tools/summaries";
+pub(crate) const PI_TOOLS_SUMMARIES_MODEL: &str = "tools/summaries";
 
 /// Trimmed field value, or `None` when it is absent or only whitespace.
 /// Applied to the record types this parser newly counts, whose identifiers
