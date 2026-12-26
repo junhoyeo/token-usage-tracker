@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { advanceExploreCacheRevision, getExploreCacheGeneration, withExploreRevision } from "@/lib/explore/revision";
-import { refreshSnapshot } from "@/lib/explore/snapshot";
+import { advanceExploreCacheRevision, ExploreRevisionChanged, getExploreCacheGeneration, withExploreRevision } from "@/lib/explore/revision";
+import { ExploreRefreshUnavailable, previousPeriodSnapshot, refreshSnapshot } from "@/lib/explore/snapshot";
 import { db } from "@/lib/db";
 import { computeCatalogEntries, computeFacts, computePeriodRollup, computeWindow } from "@/lib/explore/db";
 
@@ -104,6 +104,44 @@ describe.skipIf(!isolatedLocal)("Explore refresh coordination (PostgreSQL)", () 
     expect(await load()).toEqual({ n: 1 });
     await db.execute(sql`UPDATE explore_snapshots SET refreshed_at = '2000-01-01' WHERE version = ${version}`);
     expect(await load()).toEqual({ n: 2 });
+  });
+
+  it("keeps the last matching period available to followers without extending its lifetime", async () => {
+    const revision = await getExploreCacheGeneration();
+    const previous = () => previousPeriodSnapshot("30d", version, revision);
+    await refreshSnapshot("30d", version, revision, async () => "first");
+    await db.execute(sql`UPDATE explore_snapshots SET refreshed_at = now() - interval '11 minutes' WHERE version = ${version}`);
+    // A second connection holds the slot while a follower arrives.
+    await db.transaction(async (tx) => {
+      const key = `explore:${version}:${revision}:30d`;
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+      await expect(refreshSnapshot("30d", version, revision, async () => "follower")).rejects.toBeInstanceOf(ExploreRefreshUnavailable);
+      expect(await previous()).toBe("first");
+    });
+    // A canceled refresh rolls back before recovery reads on another connection.
+    await expect(refreshSnapshot("30d", version, revision, async (reader) => {
+      await reader.execute(sql`DO $$ BEGIN RAISE EXCEPTION 'scan canceled' USING ERRCODE = '57014'; END $$`);
+    })).rejects.toBeInstanceOf(ExploreRefreshUnavailable);
+    expect(await previous()).toBe("first");
+    expect(await refreshSnapshot("30d", version, revision, async () => "second")).toBe("second");
+  });
+
+  it("rejects recovery across slots, versions, age limits, previews and privacy revisions", async () => {
+    const revision = await getExploreCacheGeneration();
+    const previous = () => previousPeriodSnapshot("30d", version, revision);
+    expect(await previous()).toBeNull();
+    await refreshSnapshot("30d", version, revision, async () => "first");
+    expect(await previousPeriodSnapshot("7d", version, revision)).toBeNull();
+    expect(await previousPeriodSnapshot("30d", "another-version", revision)).toBeNull();
+    vi.stubEnv("VERCEL_ENV", "preview");
+    expect(await previous()).toBeNull();
+    vi.unstubAllEnvs();
+    await db.execute(sql`UPDATE explore_snapshots SET refreshed_at = now() - interval '21 minutes' WHERE version = ${version}`);
+    expect(await previous()).toBeNull();
+    await refreshSnapshot("30d", version, revision, async () => "second");
+    await db.transaction(advanceExploreCacheRevision);
+    await expect(previous()).rejects.toBeInstanceOf(ExploreRevisionChanged);
+    expect(await previousPeriodSnapshot("30d", version, await getExploreCacheGeneration())).toBeNull();
   });
 
   it("purges even expired snapshots on commit, not on a rolled-back deletion", async () => {

@@ -93,7 +93,8 @@ vi.mock("@/lib/db", async () => {
 
 // Keep these tests focused on Next's cache. PostgreSQL transaction coordination
 // is exercised separately with real independent connections.
-vi.mock("@/lib/explore/snapshot", () => ({
+vi.mock("@/lib/explore/snapshot", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/explore/snapshot")>(),
   refreshSnapshot: async (_slot: string, _version: string, _revision: string, compute: () => Promise<unknown>) => compute(),
 }));
 
@@ -228,6 +229,31 @@ describe("actual Next analytics cache", () => {
     barrier.resume();
     expect(await before).toBe(2);
     expect(await render(load)).toBe(1);
+  });
+
+  it("uses a previous period for a known model only, and retries the refresh on the next request", async () => {
+    const { getModelCatalog, getPeriodRollup, getPeriodModelMixes, getModelDetailCached } = await import("@/lib/explore/db");
+    const snapshot = await import("@/lib/explore/snapshot");
+    state.hidden = true;
+    const [rollup, mixes] = await render(() => Promise.all([getPeriodRollup("30d"), getPeriodModelMixes("30d")]));
+    state.hidden = false; // Ordinary new usage, same privacy revision.
+    await cache.revalidateTag("explore", { expire: 0 });
+    await render(getModelCatalog);
+    const busy = new snapshot.ExploreRefreshUnavailable("refresh in progress");
+    const refresh = vi.spyOn(snapshot, "refreshSnapshot").mockRejectedValue(busy);
+    const previous = vi.spyOn(snapshot, "previousPeriodSnapshot").mockResolvedValue({ rollup, mixes });
+    const detail = () => render(() => getModelDetailCached("gpt-5.5", "30d"));
+    const summary = await render(() => getPeriodRollup("30d", "gpt-5.5"));
+    expect(summary.models.find((m) => m.key === "gpt-5.5")?.activeUsers).toBe(1);
+    // A cold detail would now return two people beside a one-person rollup.
+    state.queries = [];
+    await expect(detail()).rejects.toBe(busy);
+    expect(dataQueries().some((sql) => sql.includes("WITH cells AS MATERIALIZED"))).toBe(false);
+    await expect(render(() => getPeriodRollup("30d", "new-model"))).rejects.toBe(busy);
+    previous.mockResolvedValue(null);
+    await expect(detail()).rejects.toBe(busy);
+    refresh.mockRestore();
+    expect((await detail())?.summary.activeUsers).toBe(2);
   });
 
   it("does not reuse a detail built with stale dependencies after their SWR refresh", async () => {

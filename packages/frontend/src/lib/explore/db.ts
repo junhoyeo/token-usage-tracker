@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto";
 import { getExploreCacheGeneration, withExploreRevision } from "./revision";
 import { partitionedCache } from "./partitionedCache";
-import { refreshSnapshot } from "./snapshot";
+import { ExploreRefreshUnavailable, previousPeriodSnapshot, refreshSnapshot } from "./snapshot";
 import { foldModelMixes, type ModelMixRollup } from "@/lib/benchmarks/usage";
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "@/lib/db";
@@ -449,21 +449,35 @@ export async function getModelCatalog(): Promise<ModelCatalog> {
   return withExploreRevision(getCatalogForGeneration);
 }
 
-async function getPeriodData(period: ExplorePeriod, version: string): Promise<PeriodData> {
+async function getPeriodData(
+  period: ExplorePeriod,
+  revision: string,
+  model?: string,
+): Promise<PeriodData & { refreshError?: ExploreRefreshUnavailable }> {
   // Never put this lookup inside the cached callback: Next bypasses nested
   // unstable_cache reads, even when a catalog entry is already warm.
-  return shareColdLoad(`${version}:period:${period}`, async (once) => {
-    const catalog = await getCatalogForGeneration(version);
-    return partitionedCache(
-      () => once(() => refreshSnapshot(period, CACHE_VERSION, version,
-        (reader) => computePeriodData(period, catalog, new Date(), reader))),
-      ["explore", CACHE_VERSION, version, "period", period],
-    );
+  return shareColdLoad(`${revision}:period:${period}`, async (once) => {
+    const catalog = await getCatalogForGeneration(revision);
+    try {
+      return await partitionedCache(
+        () => once(() => refreshSnapshot(period, CACHE_VERSION, revision,
+          (reader) => computePeriodData(period, catalog, new Date(), reader))),
+        ["explore", CACHE_VERSION, revision, "period", period],
+      );
+    } catch (error) {
+      if (!(error instanceof ExploreRefreshUnavailable)) throw error;
+      // Outside the manifest cache so the next request can pick up a fresh
+      // publication. A missing row in an older rollup cannot prove no usage.
+      const prior = await shareColdLoad<PeriodData | null>(`${revision}:previous:${period}`, (once) =>
+        once(() => previousPeriodSnapshot<PeriodData>(period, CACHE_VERSION, revision)));
+      if (!prior || (model && !hasPeriodUsage(prior.rollup, model))) throw error;
+      return { ...prior, refreshError: error };
+    }
   });
 }
 
-export async function getPeriodRollup(period: ExplorePeriod): Promise<PeriodRollup> {
-  return (await withExploreRevision((revision) => getPeriodData(period, revision))).rollup;
+export async function getPeriodRollup(period: ExplorePeriod, model?: string): Promise<PeriodRollup> {
+  return (await withExploreRevision((revision) => getPeriodData(period, revision, model))).rollup;
 }
 
 /** Pricing uses the same facts as leaderboards; do not scan them a second time. */
@@ -489,7 +503,7 @@ export async function getModelDetailCached(rawKey: string, period: ExplorePeriod
 async function getDetailForGeneration(key: string, period: ExplorePeriod, generation: string): Promise<ModelDetail | null> {
   const catalog = await getCatalogForGeneration(generation);
   if (!catalog.aliases[key]?.length) return null;
-  const { rollup } = await getPeriodData(period, generation);
+  const { rollup, refreshError } = await getPeriodData(period, generation, key);
   // No usage in this period: skip the detail scan and its cache entry.
   if (!hasPeriodUsage(rollup, key)) return null;
   // A dependency can return its previous snapshot during ordinary SWR. Bind
@@ -497,7 +511,12 @@ async function getDetailForGeneration(key: string, period: ExplorePeriod, genera
   // a later fresh rollup cannot hit a detail built with the older summary.
   const dependencies = createHash("sha256").update(JSON.stringify({ catalog, rollup })).digest("hex");
   return shareColdLoad(`${generation}:model:${key}:${period}:${dependencies}`, (once) => partitionedCache(
-    () => once(() => computeModelDetail(key, period, { catalog, rollup })),
+    () => {
+      // Reuse matching cached details, but never mix a recovered summary with
+      // a new scan of users and trends (or publish that mix for another TTL).
+      if (refreshError) throw refreshError;
+      return once(() => computeModelDetail(key, period, { catalog, rollup }));
+    },
     ["explore", CACHE_VERSION, generation, "model", key, period, dependencies],
   ));
 }

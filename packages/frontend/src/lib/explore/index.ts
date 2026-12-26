@@ -114,7 +114,7 @@ export async function getModelSummary(key: string, period: ExplorePeriod = "30d"
   if (!hasDatabase()) return fixtureModels(period).find((m) => m.key === key) ?? null;
   const canonical = modelKey(key);
   if (!isIdentifiedModelKey(canonical)) return null;
-  const rollup = await (await loadDb()).getPeriodRollup(period);
+  const rollup = await (await loadDb()).getPeriodRollup(period, canonical);
   return rollup.models.find((m) => m.key === canonical) ?? null;
 }
 
