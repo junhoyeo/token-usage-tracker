@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import styled from "styled-components";
+import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { RiSearchLine, RiServerLine } from "@remixicon/react";
+import { Button, Input, Notice, SettingsGroup, SettingsRow, Switch } from "@/components/boardui";
 import { SOURCE_DISPLAY_NAMES } from "@/lib/constants";
 import { mcpNameKey, type McpVisibility } from "@/lib/hiddenUsage/mcp";
 import { formatCurrency, formatNumber } from "@/lib/utils";
+import styles from "./Visibility.module.css";
 
 interface UsageEntry {
   key: string;
@@ -43,164 +45,131 @@ function draftFrom(data: HiddenUsageResponse | null) {
   };
 }
 
-type Kind = keyof HiddenLists;
+type Kind = keyof HiddenLists | "mcp";
 
-const MODEL_FILTER_THRESHOLD = 12;
+const FILTER_THRESHOLD = 6;
+const lists = {
+  mcp: { title: "MCP server names", filter: "Filter MCP server names", item: "MCP server" },
+  clients: { title: "Clients", filter: "Filter clients", item: "client" },
+  models: { title: "Models", filter: "Filter models", item: "model" },
+};
 
 function clientLabel(key: string): string {
   return (SOURCE_DISPLAY_NAMES as Record<string, string>)[key] ?? key;
-}
-
-/** Entries from the stored usage, plus hidden keys no longer in it, so they can be unhidden. */
-function withHiddenKeys(entries: UsageEntry[], hidden: string[]): UsageEntry[] {
-  const present = new Set(entries.map((entry) => entry.key));
-  const missing = hidden
-    .filter((key) => !present.has(key))
-    .map((key) => ({ key, tokens: 0, cost: 0 }));
-  return [...entries, ...missing];
 }
 
 function sameSet(a: Set<string>, b: readonly string[]): boolean {
   return a.size === b.length && b.every((key) => a.has(key));
 }
 
-const Section = styled.section`
-  border-radius: 16px;
-  border: 1px solid;
-  padding: 24px;
-  margin-bottom: 24px;
-`;
+interface Entry {
+  key: string;
+  name: string;
+  detail?: string;
+}
 
-const SectionTitle = styled.h2`
-  font-size: 18px;
-  font-weight: 600;
-  margin-bottom: 16px;
-`;
-
-const Description = styled.p`
-  font-size: 14px;
-  margin-bottom: 16px;
-`;
-
-const GroupTitle = styled.h3`
-  font-size: 13px;
-  font-weight: 600;
-  margin: 20px 0 8px;
-`;
-
-const EntryList = styled.ul`
-  max-height: 22rem;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  list-style: none;
-  padding: 0;
-  margin: 0;
-`;
-
-const EntryRow = styled.li`
-  flex-shrink: 0;
-  border-radius: 12px;
-  background: var(--service-surface-muted);
-`;
-
-const EntryLabel = styled.label`
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  cursor: pointer;
-
-  &:has(input:disabled) {
-    cursor: not-allowed;
+function visibilityEntries(data: HiddenUsageResponse, kind: Kind): Entry[] {
+  const entries = new Map<string, Entry>();
+  if (kind === "mcp") {
+    for (const name of data.mcp.names) {
+      const key = mcpNameKey(name);
+      entries.set(key, { key, name });
+    }
+  } else {
+    for (const { key, tokens, cost, clients } of data.entries[kind]) {
+      const totals = `${formatNumber(tokens)} tokens · ${formatCurrency(cost)}`;
+      const sources = clients?.map(clientLabel).join(", ");
+      entries.set(key, {
+        key,
+        name: kind === "clients" ? clientLabel(key) : key,
+        detail: sources ? `${totals} · ${sources}` : totals,
+      });
+    }
   }
-`;
 
-const EntryText = styled.span`
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-`;
-
-const EntryName = styled.span`
-  font-size: 14px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-`;
-
-const EntryMeta = styled.span`
-  font-size: 13px;
-  color: var(--service-text-muted);
-`;
-
-const HideToggle = styled.span`
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  font-size: 13px;
-`;
-
-const FilterInput = styled.input`
-  width: 100%;
-  height: 36px;
-  padding: 0 12px;
-  margin-bottom: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--service-border-strong);
-  background: var(--service-canvas);
-  color: var(--service-text);
-  font-size: 14px;
-`;
-
-const Actions = styled.div`
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  margin-top: 16px;
-`;
-
-const PrimaryButton = styled.button`
-  height: 40px;
-  padding: 0 14px;
-  border-radius: 6px;
-  border: 1px solid var(--v2-accent-strong);
-  background: var(--v2-accent-strong);
-  color: #ffffff;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
+  // Owners can still change a saved choice after its name disappears from their data.
+  const hidden = kind === "mcp" ? data.mcp.hidden : data.hidden[kind];
+  for (const key of hidden) {
+    if (!entries.has(key)) {
+      entries.set(key, {
+        key,
+        name: kind === "clients" ? clientLabel(key) : key,
+        detail: kind === "mcp" ? "Not in your latest submission" : "No submitted usage",
+      });
+    }
   }
-`;
+  return Array.from(entries.values());
+}
 
-const SecondaryButton = styled.button`
-  height: 38px;
-  padding: 0 12px;
-  border-radius: 6px;
-  border: 1px solid var(--service-border-strong);
-  background: var(--service-surface-muted);
-  color: var(--service-text);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
+function VisibilityList({ kind, entries, hidden, hideAll, isSaving, onChange }: {
+  kind: Kind;
+  entries: Entry[];
+  hidden: Set<string>;
+  hideAll: boolean;
+  isSaving: boolean;
+  onChange: (key: string, isPublic: boolean) => void;
+}) {
+  const [filter, setFilter] = useState("");
+  const list = useRef<HTMLDivElement>(null);
+  const searchable = entries.length > FILTER_THRESHOLD;
+  const query = searchable ? filter.trim().toLowerCase() : "";
+  const { title, filter: placeholder, item } = lists[kind];
+  const matches = (entry: Entry) =>
+    entry.name.toLowerCase().includes(query) || entry.key.toLowerCase().includes(query);
+  const results = query ? entries.filter(matches) : entries;
+  // Keep hidden models in reach without pushing a search match down a long list.
+  const otherHidden = query && kind === "models"
+    ? entries.filter((entry) => hidden.has(entry.key) && !matches(entry))
+    : [];
 
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
+  function renderEntry({ key, name, detail }: Entry) {
+    const isPublic = !hideAll && !hidden.has(key);
+    return (
+      <SettingsRow key={key} className={styles.entry} label={name} description={detail}>
+        <Switch
+          className={styles.visibility}
+          aria-label={`Show ${item} ${name} publicly`}
+          isSelected={isPublic}
+          isDisabled={isSaving || hideAll}
+          onChange={(value) => onChange(key, value)}
+        >
+          <span aria-hidden="true">{isPublic ? "Public" : "Hidden"}</span>
+        </Switch>
+      </SettingsRow>
+    );
   }
-`;
 
-const StatusText = styled.p<{ $error?: boolean }>`
-  font-size: 13px;
-  color: ${({ $error }) => ($error ? "#f85149" : "var(--service-text-muted)")};
-`;
+  return (
+    <>
+      {searchable && (
+        <SettingsRow>
+          <div className={styles.search}>
+            <RiSearchLine size={17} aria-hidden />
+            <Input
+              type="search"
+              aria-label={placeholder}
+              placeholder={placeholder}
+              value={filter}
+              onChange={(event) => {
+                setFilter(event.target.value);
+                if (list.current) list.current.scrollTop = 0;
+              }}
+            />
+            <span aria-live="polite" aria-atomic="true">
+              {query ? `${results.length} of ${entries.length}` : `${entries.length} total`}
+            </span>
+          </div>
+        </SettingsRow>
+      )}
+      <div ref={list} className={styles.list} role="group" aria-label={title}>
+        {!results.length && <SettingsRow>No matches found.</SettingsRow>}
+        {results.map(renderEntry)}
+        {otherHidden.length > 0 && <p className={styles.otherHidden}>Other hidden models</p>}
+        {otherHidden.map(renderEntry)}
+      </div>
+    </>
+  );
+}
 
 /**
  * Choose which clients, models and MCP server names to hide publicly.
@@ -209,11 +178,11 @@ const StatusText = styled.p<{ $error?: boolean }>`
 export function HiddenUsageSection() {
   const [data, setData] = useState<HiddenUsageResponse | null>(null);
   const [draft, setDraft] = useState(() => draftFrom(null));
-  const [modelFilter, setModelFilter] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const toolbar = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -235,41 +204,19 @@ export function HiddenUsageSection() {
     };
   }, []);
 
-  const clients = useMemo(
-    () => (data ? withHiddenKeys(data.entries.clients, data.hidden.clients) : []),
-    [data],
-  );
-  const models = useMemo(
-    () => (data ? withHiddenKeys(data.entries.models, data.hidden.models) : []),
-    [data],
-  );
-  const visibleModels = useMemo(() => {
-    const query = modelFilter.trim().toLowerCase();
-    if (!query) return models;
-    return models.filter(
-      (entry) => entry.key.toLowerCase().includes(query) || draft.models.has(entry.key),
-    );
-  }, [models, modelFilter, draft.models]);
+  const entries = useMemo(() => data && ({
+    mcp: visibilityEntries(data, "mcp"),
+    clients: visibilityEntries(data, "clients"),
+    models: visibilityEntries(data, "models"),
+  }), [data]);
 
-  const mcpNames = useMemo(() => {
-    if (!data) return [];
-    const names = new Map<string, string | null>();
-    for (const name of data.mcp.names) names.set(mcpNameKey(name), name);
-    // Keep previously hidden names editable even if the latest submission omitted them.
-    for (const key of data.mcp.hidden) {
-      if (!names.has(key)) names.set(key, null);
-    }
-    return Array.from(names);
-  }, [data]);
+  if (loadError) return <Notice tone="error">{loadError}</Notice>;
+  if (!data || !entries) return <Notice>Loading visibility settings...</Notice>;
 
-  const mcpDirty =
-    data !== null &&
-    (draft.hideAllMcp !== data.mcp.hideAll || !sameSet(draft.mcp, data.mcp.hidden));
-  const isDirty =
-    data !== null &&
-    (mcpDirty ||
-      !sameSet(draft.clients, data.hidden.clients) ||
-      !sameSet(draft.models, data.hidden.models));
+  const mcpDirty = draft.hideAllMcp !== data.mcp.hideAll || !sameSet(draft.mcp, data.mcp.hidden);
+  const isDirty = mcpDirty ||
+    !sameSet(draft.clients, data.hidden.clients) ||
+    !sameSet(draft.models, data.hidden.models);
 
   function editDraft(next: typeof draft) {
     setMessage(null);
@@ -277,15 +224,15 @@ export function HiddenUsageSection() {
     setDraft(next);
   }
 
-  function toggle(kind: Kind | "mcp", key: string) {
+  function changeVisibility(kind: Kind, key: string, isPublic: boolean) {
     const next = new Set(draft[kind]);
-    if (next.has(key)) next.delete(key);
+    if (isPublic) next.delete(key);
     else next.add(key);
     editDraft({ ...draft, [kind]: next });
   }
 
   async function save() {
-    if (!data) return;
+    if (!data || !isDirty || isSaving) return;
     setIsSaving(true);
     setSaveError(null);
     setMessage(null);
@@ -325,134 +272,105 @@ export function HiddenUsageSection() {
     }
   }
 
-  function renderUsageEntry(kind: Kind, entry: UsageEntry) {
-    const name = kind === "clients" ? clientLabel(entry.key) : entry.key;
-    const clientNames = entry.clients?.map(clientLabel).join(", ");
-    const totals = `${formatNumber(entry.tokens)} tokens · ${formatCurrency(entry.cost)}`;
-    return renderEntry(kind, entry.key, name, clientNames ? `${totals} · ${clientNames}` : totals);
-  }
+  const renderList = (kind: Kind) => (
+    <VisibilityList
+      kind={kind}
+      entries={entries[kind]}
+      hidden={draft[kind]}
+      hideAll={kind === "mcp" && draft.hideAllMcp}
+      isSaving={isSaving}
+      onChange={(key, isPublic) => changeVisibility(kind, key, isPublic)}
+    />
+  );
 
-  function renderEntry(kind: Kind | "mcp", key: string, name: string, detail?: string) {
-    const hideAll = kind === "mcp" && draft.hideAllMcp;
-    const hidden = hideAll || draft[kind].has(key);
-    return (
-      <EntryRow key={key}>
-        <EntryLabel>
-          <EntryText>
-            <EntryName style={{ color: "var(--service-text)", opacity: hidden ? 0.6 : 1 }}>
-              {name}
-            </EntryName>
-            {detail && <EntryMeta>{detail}</EntryMeta>}
-          </EntryText>
-          <HideToggle style={{ color: "var(--service-text-muted)" }}>
-            <input
-              type="checkbox"
-              checked={hidden}
-              disabled={isSaving || hideAll}
-              onChange={() => toggle(kind, key)}
-            />
-            Hidden
-          </HideToggle>
-        </EntryLabel>
-      </EntryRow>
-    );
+  const usageDescription =
+    "Your profile groups hidden clients and models under “Hidden by owner.” Your totals, ranks and submitted data stay the same.";
+
+  // Let native focus scrolling and the first dirty render finish before checking the sticky bar.
+  function revealControl({ target }: SyntheticEvent) {
+    if (!(target instanceof HTMLInputElement)) return;
+    const control = target.closest("label") ?? target;
+    requestAnimationFrame(() => {
+      if (!toolbar.current || !control.isConnected) return;
+      const overlap = control.getBoundingClientRect().bottom - toolbar.current.getBoundingClientRect().top;
+      if (overlap > 0) window.scrollBy(0, overlap + 8);
+    });
   }
 
   return (
-    <Section style={{ backgroundColor: "var(--service-surface)", borderColor: "var(--service-border)" }}>
-      <SectionTitle style={{ color: "var(--service-text)" }}>Public visibility</SectionTitle>
-      <Description style={{ color: "var(--service-text-muted)" }}>
-        Choose which names to hide on public pages. Your profile groups hidden clients and models
-        under &quot;Hidden by owner.&quot; Your totals, ranks and submitted data stay the same.
-      </Description>
+    <div className={styles.section} onFocusCapture={revealControl} onChangeCapture={revealControl}>
+      <SettingsGroup
+        title={lists.mcp.title}
+        description="MCP server names are public by default. Tokscale still collects hidden names for analytics."
+      >
+        <SettingsRow
+          icon={RiServerLine}
+          label="Show MCP server names publicly"
+          description={draft.hideAllMcp
+            ? "All current and future names are hidden. Turn on to restore your individual choices."
+            : "Turn off to hide all names, including future submissions."}
+        >
+          <Switch
+            aria-label="Show MCP server names publicly"
+            isSelected={!draft.hideAllMcp}
+            isDisabled={isSaving}
+            onChange={(isPublic) => editDraft({ ...draft, hideAllMcp: !isPublic })}
+          />
+        </SettingsRow>
+        {entries.mcp.length > 0 && renderList("mcp")}
+      </SettingsGroup>
 
-      {loadError && <StatusText $error role="alert">{loadError}</StatusText>}
-      {!data && !loadError && <StatusText>Loading visibility settings...</StatusText>}
-
-      {data && clients.length === 0 && models.length === 0 && (
-        <StatusText>No clients or models submitted yet.</StatusText>
+      {entries.clients.length > 0 && (
+        <SettingsGroup title={lists.clients.title} description={usageDescription}>
+          {renderList("clients")}
+        </SettingsGroup>
+      )}
+      {entries.models.length > 0 && (
+        <SettingsGroup
+          title={lists.models.title}
+          description={entries.clients.length
+            ? "Turning off a model hides its name across all clients."
+            : usageDescription}
+        >
+          {renderList("models")}
+        </SettingsGroup>
+      )}
+      {!entries.clients.length && !entries.models.length && (
+        <p className={styles.empty}>No clients or models submitted yet.</p>
       )}
 
-      {data && clients.length > 0 && (
-        <>
-          <GroupTitle style={{ color: "var(--service-text)" }}>Clients</GroupTitle>
-          <EntryList>{clients.map((entry) => renderUsageEntry("clients", entry))}</EntryList>
-        </>
-      )}
-
-      {data && models.length > 0 && (
-        <>
-          <GroupTitle style={{ color: "var(--service-text)" }}>Models</GroupTitle>
-          {models.length > MODEL_FILTER_THRESHOLD && (
-            <FilterInput
-              type="search"
-              aria-label="Filter models"
-              placeholder="Filter models"
-              value={modelFilter}
-              onChange={(event) => setModelFilter(event.target.value)}
-            />
-          )}
-          <EntryList>{visibleModels.map((entry) => renderUsageEntry("models", entry))}</EntryList>
-        </>
-      )}
-
-      {data && (
-        <>
-          <GroupTitle style={{ color: "var(--service-text)" }}>MCP server names</GroupTitle>
-          <Description style={{ color: "var(--service-text-muted)" }}>
-            MCP server names are public by default. Tokscale still collects hidden names for analytics.
-          </Description>
-          <EntryList aria-label="MCP server names">
-            <EntryRow>
-              <EntryLabel>
-                <EntryText>
-                  <EntryName>Hide all MCP server names</EntryName>
-                  <EntryMeta>
-                    Includes future submissions.
-                    {draft.hideAllMcp && " Turn off to restore individual choices."}
-                  </EntryMeta>
-                </EntryText>
-                <input
-                  type="checkbox"
-                  checked={draft.hideAllMcp}
-                  disabled={isSaving}
-                  onChange={(event) => editDraft({ ...draft, hideAllMcp: event.target.checked })}
-                />
-              </EntryLabel>
-            </EntryRow>
-            {mcpNames.map(([key, name]) =>
-              renderEntry(
-                "mcp",
-                key,
-                name ?? key,
-                name === null ? "Not in your latest submission" : undefined,
-              ),
-            )}
-          </EntryList>
+      {isDirty && (
+        <div ref={toolbar} className={styles.toolbar}>
           {data.mcp.hideAll && !draft.hideAllMcp && (
-            <StatusText role="alert">
-              Saving will make unchecked names and new MCP server names public.
-            </StatusText>
+            <Notice tone="error">
+              Saving makes all current and future names public except those you hide individually,
+              even when a filter is active.
+            </Notice>
           )}
-        </>
+          {saveError && <Notice tone="error">{saveError}</Notice>}
+          <div className={styles.actions}>
+            <span>Save applies to all visibility changes.</span>
+            <div className={styles.buttons}>
+              <Button
+                variant="ghost"
+                size="small"
+                disabled={isSaving}
+                onClick={() => editDraft(draftFrom(data))}
+              >
+                Undo changes
+              </Button>
+              <Button size="small" disabled={isSaving} onClick={save}>
+                {isSaving ? "Saving..." : "Save visibility"}
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
-
-      {data && (
-        <Actions>
-          <PrimaryButton type="button" disabled={!isDirty || isSaving} onClick={save}>
-            {isSaving ? "Saving..." : "Save visibility"}
-          </PrimaryButton>
-          <SecondaryButton
-            type="button"
-            disabled={!isDirty || isSaving}
-            onClick={() => editDraft(draftFrom(data))}
-          >
-            Undo changes
-          </SecondaryButton>
-          {saveError && <StatusText $error role="alert">{saveError}</StatusText>}
-          {message && <StatusText role="status">{message}</StatusText>}
-        </Actions>
+      {message && (
+        <div ref={toolbar} className={styles.toolbar}>
+          <Notice tone="success">{message}</Notice>
+        </div>
       )}
-    </Section>
+    </div>
   );
 }

@@ -1,0 +1,40 @@
+.controls,
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.controls {
+  flex-wrap: wrap;
+}
+
+.controls input {
+  flex: 1 1 140px;
+}
+
+.reveal {
+  margin-top: 8px;
+}
+
+.controls .secret {
+  flex-basis: 280px;
+}
+
+.command,
+.controls .secret {
+  font-family: ui-monospace, monospace;
+}
+
+.command {
+  color: var(--service-text);
+  font-size: 0.95em;
+}
+
+.details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,78 @@
+.main {
+  width: 100%;
+  max-width: 1072px;
+  margin-inline: auto;
+  --settings-top: clamp(88px, 11dvh, 124px);
+  padding: var(--settings-top) 24px 56px;
+  flex: 1;
+}
+.loading { color: var(--board-subtle); padding: 32px 0; }
+.panel:not([hidden]) { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+.panel[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .panel:not([hidden]) { animation: openPanel 140ms ease-out; }
+  @keyframes openPanel { from { opacity: .3; transform: translateY(3px); } }
+}
+.manage {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  font-size: 14px;
+  font-weight: 500;
+  border-radius: 7px;
+  padding: 0;
+  color: var(--board-accent);
+}
+.manage:hover { color: var(--service-focus); }
+.manage:focus-visible { outline: 2px solid var(--service-focus); outline-offset: 3px; }
+.identity, .person, .edit { display: flex; align-items: center; }
+.identity { flex-wrap: wrap; justify-content: space-between; padding: 4px 0; gap: 16px; }
+.person { gap: 14px; min-width: 0; flex: 1 1 160px; }
+.photo { position: relative; flex: none; }
+.photo img { border-radius: 50%; background: var(--board-raised); }
+.photo > span {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  inset-inline-end: -3px;
+  inset-block-end: -2px;
+  background: var(--board-surface);
+  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+}
+.name { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.name strong { font-weight: 600; font-size: 16px; line-height: 22px; letter-spacing: -0.01em; }
+.name span { color: var(--board-subtle); font-size: 13px; line-height: 18px; }
+.edit { gap: 8px; width: 100%; }
+.zone {
+  --select-width: 100%;
+  --select-radius: 10px;
+  --select-background: var(--board-button);
+  --select-border-color: var(--board-outline);
+  --select-height: 36px;
+}
+@media (max-width: 760px) {
+  .main { padding: 72px 18px 48px; max-width: 680px; }
+  .panel:not([hidden]) { gap: 22px; }
+}
+@media (max-width: 540px) {
+  .main { padding-inline: 14px; }
+}
+@container settingsPane (max-width: 540px) {
+  .identity { gap: 12px; }
+  .edit { gap: 6px; }
+  .manage { min-height: 44px; }
+  .zone { --select-height: 44px; }
+}
+@container settingsPane (max-width: 420px) {
+  .syncSource { display: none; }
+  .person { flex-basis: 0; gap: 10px; }
+  .photo img { width: 44px; height: 44px; }
+}
+@container settingsPane (max-width: 375px) {
+  .edit:has(button + button) { flex-wrap: wrap; }
+  .edit:has(button + button) > input { flex-basis: 100%; }
+  .edit:has(button + button) > button { flex: 1; }
+}

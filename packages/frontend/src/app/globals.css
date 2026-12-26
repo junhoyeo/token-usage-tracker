@@ -80,9 +80,6 @@
   /* Headlines use the geometric cut of the same font; text keeps the default, 25. */
   --v2-display-settings: "GEOM" 50;
   --v2-font-mono: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
-  /* Faint blue light from the top edge, as behind the home hero. Paint it in
-     the hero itself or in a 720px band at the top of a page shell. */
-  --v2-glow: radial-gradient(52% 70% at 50% 0%, rgba(22, 64, 160, 0.26), rgba(22, 64, 160, 0) 72%);
   /* Hover background of a row or card header that is one link. */
   --v2-row-hover: rgba(255, 255, 255, 0.04);
 }
@@ -209,7 +206,7 @@ a:hover {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  background: var(--v2-glow) center top / 100% 720px no-repeat var(--service-canvas);
+  background: var(--service-canvas);
   color: var(--service-text);
 }
 

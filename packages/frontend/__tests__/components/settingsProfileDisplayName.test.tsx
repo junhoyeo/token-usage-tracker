@@ -7,22 +7,24 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockPush = vi.fn();
-const mockRouter = { push: mockPush };
 
 vi.mock("nextjs-toploader/app", () => ({
-  useRouter: () => mockRouter,
+  // The wrapper creates a new router object each render but memoizes push.
+  useRouter: () => ({ push: mockPush }),
 }));
 
 vi.mock("@/components/layout/Navigation", () => ({
+  NAV_HEIGHT: 56,
   Navigation: () => <nav data-testid="nav" />,
 }));
 
-vi.mock("@/components/layout/Footer", () => ({
-  Footer: () => <footer data-testid="footer" />,
+vi.mock("@/components/layout/PublicFooter", () => ({
+  PublicFooter: () => <footer data-testid="footer" />,
 }));
 
 vi.mock("@/lib/useSettings", () => ({
@@ -37,11 +39,14 @@ import SettingsClient from "@/app/settings/SettingsClient";
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
 beforeEach(() => {
   mockPush.mockReset();
+  // jsdom has no layout; the frame starts behind the fixed header at y = 0.
+  HTMLElement.prototype.scrollIntoView = vi.fn();
 });
 
 function mockSettingsFetch(options: {
@@ -137,6 +142,127 @@ function mockSettingsFetch(options: {
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
+
+describe("Settings navigation", () => {
+  afterEach(() => {
+    window.history.replaceState(null, "", "/settings");
+  });
+
+  async function expectSection(name: string) {
+    await screen.findByRole("heading", { level: 1, name });
+    const nav = within(screen.getByRole("navigation", { name: "Settings sections" }));
+    const link = nav.getByRole("link", { name });
+    expect(nav.getByRole("link", { current: "page" })).toBe(link);
+    expect(window.location.pathname + window.location.search).toBe(link.getAttribute("href"));
+  }
+
+  async function renderSectionNav() {
+    window.history.replaceState(null, "", "/settings");
+    mockSettingsFetch();
+    render(<SettingsClient />);
+    return within(await screen.findByRole("navigation", { name: "Settings sections" }));
+  }
+
+  it("links to each section and follows browser back and forward", async () => {
+    const nav = await renderSectionNav();
+    for (const [name, path] of [
+      ["Account", "/settings"],
+      ["Visibility", "/settings?section=visibility"],
+      ["Devices", "/settings?section=devices"],
+      ["API tokens", "/settings?section=tokens"],
+      ["Data controls", "/settings?section=data"],
+    ]) {
+      expect(nav.getByRole("link", { name }).getAttribute("href")).toBe(path);
+    }
+    const trigger = screen.getByRole("button", { name: "Choose settings section" });
+    expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await expectSection("Account");
+    fireEvent.click(nav.getByRole("link", { name: "Devices" }));
+    await expectSection("Devices");
+    window.history.back();
+    await expectSection("Account");
+    window.history.forward();
+    await expectSection("Devices");
+  });
+
+  it("moves keyboard focus between section links without changing the active page", async () => {
+    const nav = await renderSectionNav();
+    const account = nav.getByRole("link", { name: "Account" });
+    const visibility = nav.getByRole("link", { name: "Visibility" });
+    const data = nav.getByRole("link", { name: "Data controls" });
+    account.focus();
+    fireEvent.keyDown(account, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(visibility);
+    fireEvent.keyDown(visibility, { key: "End" });
+    expect(document.activeElement).toBe(data);
+    fireEvent.keyDown(data, { key: "Home" });
+    expect(document.activeElement).toBe(account);
+    fireEvent.keyDown(account, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(data);
+    await expectSection("Account");
+  });
+
+  it("supports visibility links and retains unsaved edits when switching sections", async () => {
+    window.history.replaceState(null, "", "/settings?section=visibility");
+    const fetchMock = mockSettingsFetch();
+    render(<SettingsClient />);
+
+    await expectSection("Visibility");
+    const visibility = await screen.findByRole("switch", { name: "Show MCP server names publicly" });
+    fireEvent.click(visibility);
+
+    fireEvent.click(screen.getByRole("link", { name: "Account" }));
+    await expectSection("Account");
+    const input = screen.getByRole("textbox", { name: "Display name" });
+    fireEvent.change(input, { target: { value: "Work in progress" } });
+    fireEvent.click(screen.getByRole("button", { name: "Manage public visibility" }));
+    await expectSection("Visibility");
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Visibility" }));
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledWith({ block: "start" });
+    const restored = screen.getByRole("switch", { name: "Show MCP server names publicly" });
+    expect((restored as HTMLInputElement).checked).toBe(false);
+
+    fireEvent.click(screen.getByRole("link", { name: "Account" }));
+    await expectSection("Account");
+    expect(screen.getByRole("textbox", { name: "Display name" })).toHaveProperty("value", "Work in progress");
+    expect(fetchMock.mock.calls.filter(([path]) => path === "/api/settings/hidden-usage")).toHaveLength(1);
+  });
+});
+
+describe("SettingsClient loading", () => {
+  it("loads the session, tokens, and devices only once across rerenders", async () => {
+    const fetchMock = mockSettingsFetch();
+    const { rerender } = render(<SettingsClient />);
+
+    const input = await screen.findByLabelText("Display name");
+    fireEvent.change(input, { target: { value: "Unsaved draft" } });
+    rerender(<SettingsClient />);
+
+    for (const url of [
+      "/api/auth/session",
+      "/api/settings/tokens",
+      "/api/users/miguel/devices",
+    ]) {
+      const calls = fetchMock.mock.calls.filter(([path]) => path === url);
+      expect(calls, url).toHaveLength(1);
+    }
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it("redirects signed-out visitors without fetching account settings", async () => {
+    const fetchMock = mockSettingsFetch().mockResolvedValueOnce(
+      Response.json({ user: null }),
+    );
+    render(<SettingsClient />);
+
+    await waitFor(() => {
+      expect(mockPush).toHaveBeenCalledWith("/api/auth/github?returnTo=%2Fsettings");
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("SettingsClient profile display name editor", () => {
   it("saves a custom display name and allows resetting back to GitHub", async () => {

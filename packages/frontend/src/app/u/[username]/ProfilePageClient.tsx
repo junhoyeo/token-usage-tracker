@@ -777,7 +777,7 @@ const PageContainer = styled.div`
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  background: var(--v2-glow) center top / 100% 720px no-repeat var(--service-canvas);
+  background: var(--service-canvas);
   color: var(--service-text);
 `;
 

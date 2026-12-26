@@ -21,6 +21,7 @@ const expectedFiles = [
   "packages/frontend/src/content/third-party/models-dev/LICENSE",
   "packages/frontend/src/content/third-party/models-dev/README.md",
   "packages/frontend/src/lib/wrapped/assets/NOTICES.txt",
+  "packages/frontend/src/components/boardui/NOTICES.txt",
 ];
 const modelsNotice = "packages/frontend/src/content/third-party/models-dev";
 const modelsLicenseSha256 = "dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a";

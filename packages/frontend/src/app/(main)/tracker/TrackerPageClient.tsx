@@ -229,11 +229,11 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
                   uploaded.
                 </li>
                 <li>
-                  MCP server names are public by default. In <Link href="/settings">Settings</Link>, you can
+                  MCP server names are public by default. In <Link href="/settings?section=visibility">Settings &gt; Visibility</Link>, you can
                   hide individual names or all current and future names without stopping collection.
                 </li>
                 <li>
-                  Delete submitted data or your whole account in <Link href="/settings">Settings</Link>.
+                  Delete submitted data or your whole account in <Link href="/settings?section=data">Settings &gt; Data</Link>.
                 </li>
                 <li>
                   The CLI is MIT licensed and the web app is AGPL-3.0.{" "}
@@ -451,8 +451,6 @@ const Hero = styled.section`
   position: relative;
   z-index: 1;
   padding: 128px 0 56px;
-  /* The same faint blue glow as the home hero. */
-  background: var(--v2-glow);
 
   @media (max-width: 720px) {
     padding: 112px 0 40px;
